@@ -29,7 +29,12 @@ from lamindb_setup.core._hub_core import (
     get_instance_slug_by_uid,
     select_storage_or_parent,
 )
-from lamindb_setup.core.hashing import HASH_LENGTH, hash_dir, hash_file
+from lamindb_setup.core.hashing import (
+    HASH_LENGTH,
+    hash_dir,
+    hash_file,
+    hash_file_first_last_50MB,
+)
 from lamindb_setup.core.upath import (
     LocalPathClasses,
     UPath,
@@ -489,6 +494,7 @@ def get_stat_or_artifact(
 ) -> Union[tuple[int, str | None, str | None, int | None, Artifact | None], Artifact]:
     """Retrieves file statistics or an existing artifact based on the path, hash, and key."""
     n_files = None
+    first_last_hash = None
     if stats is not None:
         size, hash, hash_type, n_files = _validate_stats(stats)
         if hash is None:
@@ -525,6 +531,9 @@ def get_stat_or_artifact(
             size, hash, hash_type, n_files = hash_dir(path)
         else:
             size, hash, hash_type = hash_file(path)
+            if size > 50 * 1024**2:
+                # earlier versions of hash_file() hashed these with "sha1-fl"
+                first_last_hash = hash_file_first_last_50MB(path, file_size=size)[1]
     if not check_hash:
         return size, hash, hash_type, n_files, None
     # Empty files all share the same content hash; skip cross-artifact hash
@@ -533,6 +542,9 @@ def get_stat_or_artifact(
         skip_hash_lookup = True
     previous_artifact_version = None
     artifacts_qs = Artifact.objects.using(instance)
+    same_hash = Q(hash=hash)
+    if first_last_hash is not None:
+        same_hash |= Q(hash=first_last_hash, _hash_type="sha1-fl")
     # Only run key-based latest version lookup when creating a new artifact version from key.
     # If explicit `revises` was passed in the constructor, this flag is False so that we
     # do not override/validate version from key lookup during init.
@@ -560,7 +572,7 @@ def get_stat_or_artifact(
         # storage locations and keys
         # if this is not desired, set skip_hash_lookup=True
         if key is None or is_replace:
-            queryset_same_hash = artifacts_qs.filter(~Q(branch_id=-1), hash=hash)
+            queryset_same_hash = artifacts_qs.filter(~Q(branch_id=-1), same_hash)
             artifact_with_same_hash_exists = queryset_same_hash.exists()
         else:
             # the following query achieves one more thing beyond hash lookup
@@ -570,13 +582,13 @@ def get_stat_or_artifact(
             # see the `previous_artifact_version` variable below
             queryset_same_hash_or_same_key = artifacts_qs.filter(
                 ~Q(branch_id=-1),
-                (Q(hash=hash) | Q(key=key, storage=storage))
+                (same_hash | Q(key=key, storage=storage))
                 # Key lookup is conditionally included only for inferred latest version. For
                 # explicit `revises`, we only need hash dedup and should skip key latest version lookup.
                 if should_lookup_key_version
-                else Q(hash=hash),
+                else same_hash,
             ).order_by("-created_at", "-id")
-            queryset_same_hash = queryset_same_hash_or_same_key.filter(hash=hash)
+            queryset_same_hash = queryset_same_hash_or_same_key.filter(same_hash)
             artifact_with_same_hash_exists = queryset_same_hash.exists()
     if key is not None and not is_replace:
         if (
@@ -605,13 +617,31 @@ def get_stat_or_artifact(
             if previous_artifact_version is None:
                 previous_artifact_version = queryset_same_key.first()
     if artifact_with_same_hash_exists:
-        artifact_with_same_hash = queryset_same_hash.first()
+        artifact_with_same_hash = (
+            queryset_same_hash.filter(hash=hash).first() or queryset_same_hash.first()
+        )
+        if artifact_with_same_hash.hash != hash:
+            _update_first_last_hash(artifact_with_same_hash, hash, hash_type, instance)
         logger.important(
             f"returning artifact with same hash: {artifact_with_same_hash}; to track this artifact as an input, use: ln.Artifact.get()"
         )
         return artifact_with_same_hash
     else:
         return size, hash, hash_type, n_files, previous_artifact_version
+
+
+def _update_first_last_hash(
+    artifact: Artifact, hash: str, hash_type: str, instance: str | None
+) -> None:
+    """Replace a "sha1-fl" hash of an earlier hash_file() with the full-content hash."""
+    try:
+        Artifact.objects.using(instance).filter(id=artifact.id).update(
+            hash=hash, _hash_type=hash_type
+        )
+    except Exception as e:
+        logger.warning(f"could not update the hash of {artifact}: {e}")
+        return
+    artifact.hash, artifact._hash_type = hash, hash_type
 
 
 def check_path_in_existing_storage(
