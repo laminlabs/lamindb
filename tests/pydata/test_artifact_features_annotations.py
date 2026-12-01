@@ -848,11 +848,12 @@ def test_features_add_with_schema(itype):
     artifact.features.add_values(
         {key(species): "bird", key(split): "train"}, schema=schema
     )
+    artifact.schema = schema
     artifact.save()
 
     assert artifact.features.get_values() == {
-        species.name: "bird",
-        split.name: "train",
+        key(species): "bird",
+        key(split): "train",
     }
 
     artifact.delete(permanent=True)

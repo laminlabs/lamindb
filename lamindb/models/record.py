@@ -216,7 +216,7 @@ def _feature_values_for_type_assignment(
     """Schema-feature values keyed by uid, plus other values keyed by name.
 
     Feature names on a record frame are unique. Callers pass `Feature` objects
-    through ``_features``. String keys and ``get_values()`` use the schema
+    through `_features`. String keys and `get_values()` use the schema
     identifier.
     """
     from lamindb.curators.core import feature_identifier
@@ -820,8 +820,8 @@ def rename_export_columns_to_itype(
 ) -> pd.DataFrame:
     """Rename exported feature columns to the schema identifier.
 
-    Queryset export labels columns by feature name. ``itype="Feature"`` keeps
-    those names. ``itype="Feature.uid"`` renames them to feature uids, including
+    Queryset export labels columns by feature name. `itype="Feature"` keeps
+    those names. `itype="Feature.uid"` renames them to feature uids, including
     the index name.
     """
     from lamindb.curators.core import _feature_column_field, feature_identifier

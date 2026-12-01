@@ -1466,9 +1466,9 @@ def _identifier_keyed_dictionary(
 ) -> dict[str, Any]:
     """Key feature values by the schema identifier.
 
-    Feature objects are read from ``values_by_feature_uid``. String keys are
+    Feature objects are read from `values_by_feature_uid`. String keys are
     kept only when they already are the identifier. A name is not copied onto
-    a ``Feature.uid`` schema. Unrecognized keys stay so validation can reject
+    a `Feature.uid` schema. Unrecognized keys stay so validation can reject
     them.
     """
     from lamindb.curators.core import feature_identifier
@@ -1508,10 +1508,32 @@ def _rekey_name_dict_to_identifier(
     for feature in features:
         ident = feature_identifier(feature, schema)
         if feature.name in dictionary:
-            keyed[ident] = dictionary[feature.name]
+            keyed[ident] = dictionary.pop(feature.name)
         elif ident in dictionary:
             keyed[ident] = dictionary[ident]
+    keyed.update(dictionary)
     return keyed
+
+
+def _schema_for_feature_keys(host: Artifact | Run | Record) -> Schema | None:
+    """Schema whose `itype` chooses the keys of `get_values()`."""
+    from .record import Record
+    from .schema import external_slot_schema
+
+    if isinstance(host, Record):
+        if host._state.adding:
+            return None
+        record_type = host.type
+        if record_type is None:
+            return None
+        return record_type.schema
+    schema = getattr(host, "schema", None)
+    if schema is None:
+        return None
+    external = external_slot_schema(schema)
+    if external is not None:
+        return external
+    return schema
 
 
 def _unknown_feature_keys(
@@ -1570,6 +1592,9 @@ class FeatureManager:
         Null values are returned as `[]` for lists, `{}` for dictionaries,
         and `None` for other types.
 
+        Keys are feature names, or feature uids when the record type schema or
+        the artifact schema has `itype` `Feature.uid`.
+
         Args:
             external_only: If `True`, only return external feature annotations.
         """
@@ -1578,28 +1603,26 @@ class FeatureManager:
         )
         from .record import Record, _required_schema_features
 
-        if isinstance(self._host, Record) and not self._host._state.adding:
-            record_type = self._host.type
-            if record_type is not None and record_type.schema is not None:
-                schema = record_type.schema
-                members = list(schema.members)
-                index_feature = schema.index
-                for feature in _required_schema_features(
-                    schema, members, index_feature
-                ):
-                    if not feature.nullable:
-                        continue
-                    if feature.dtype_as_str.startswith("list["):
-                        dictionary.setdefault(feature.name, [])
-                    elif feature.dtype_as_str == "dict":
-                        dictionary.setdefault(feature.name, {})
-                    else:
-                        dictionary.setdefault(feature.name, None)
-                dictionary = _rekey_name_dict_to_identifier(
-                    dictionary,
-                    _features_for_identifier(members, index_feature),
-                    schema,
-                )
+        schema = _schema_for_feature_keys(self._host)
+        if isinstance(self._host, Record) and schema is not None:
+            members = list(schema.members)
+            index_feature = schema.index
+            for feature in _required_schema_features(schema, members, index_feature):
+                if not feature.nullable:
+                    continue
+                if feature.dtype_as_str.startswith("list["):
+                    dictionary.setdefault(feature.name, [])
+                elif feature.dtype_as_str == "dict":
+                    dictionary.setdefault(feature.name, {})
+                else:
+                    dictionary.setdefault(feature.name, None)
+            features = _features_for_identifier(members, index_feature)
+        elif schema is not None:
+            features = _features_for_identifier(list(schema.members), schema.index)
+        else:
+            features = None
+        if schema is not None and features is not None:
+            dictionary = _rekey_name_dict_to_identifier(dictionary, features, schema)
         return dictionary
 
     def __getitem__(
@@ -1840,7 +1863,7 @@ class FeatureManager:
 
         Returns:
             normalized_values: Values keyed by the passed string, or by feature name
-                for ``Feature`` objects. Callers rekey this to the schema identifier
+                for `Feature` objects. Callers rekey this to the schema identifier
                 before validation.
             string_key_values: Subset of values that came from string keys only.
             explicit_features: Resolved Feature objects passed explicitly as keys.
@@ -2297,7 +2320,7 @@ class FeatureManager:
 
         Args:
             values: A dictionary of keys (features) & values (labels, strings, numbers, booleans, datetimes, etc.).
-                String keys are the schema identifier: feature names, or feature uids when the schema ``itype`` is ``Feature.uid``. ``Feature`` objects are also accepted.
+                String keys are the schema identifier: feature names, or feature uids when the schema `itype` is `Feature.uid`. `Feature` objects are also accepted.
                 Values of `None` are skipped, including for to-one features, and leave
                 existing annotations unchanged. Feature keys are still resolved and validated.
             feature_field: The field of a registry to map the keys of the `values` dictionary in case strings are passed.
@@ -2540,7 +2563,7 @@ class FeatureManager:
 
         Args:
             values: A dictionary of keys (features) & values (labels, strings, numbers, booleans, datetimes, etc.).
-                String keys are the schema identifier: feature names, or feature uids when the schema ``itype`` is ``Feature.uid``. ``Feature`` objects are also accepted.
+                String keys are the schema identifier: feature names, or feature uids when the schema `itype` is `Feature.uid`. `Feature` objects are also accepted.
             feature_field: The field of a registry to map the keys of the `values` dictionary in case strings are passed.
             schema: Schema to validate against.
 
@@ -2581,7 +2604,7 @@ class FeatureManager:
 
         Args:
             values: Schema identifiers, or saved `Feature` objects, mapped to new values.
-                String keys are feature names, or feature uids when the schema ``itype`` is ``Feature.uid``.
+                String keys are feature names, or feature uids when the schema `itype` is `Feature.uid`.
                 Lists replace the entire value collection rather than append to it.
             feature_field: Field used to resolve string feature keys.
             schema: Schema to validate against.

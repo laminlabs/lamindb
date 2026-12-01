@@ -241,8 +241,8 @@ class AnyNaiveDatetime(pandas_engine.DataType):
 class AnyUTCDatetime(pandas_engine.DataType):
     """UTC datetime at any resolution.
 
-    This is the ``datetime[UTC]`` feature dtype. ``datetime64[us, UTC]`` and
-    ``datetime64[ns, UTC]`` are different dtypes and are checked exactly.
+    This is the `datetime[UTC]` feature dtype. `datetime64[us, UTC]` and
+    `datetime64[ns, UTC]` are different dtypes and are checked exactly.
     """
 
     type = np.dtype("datetime64[ns]")
@@ -909,7 +909,7 @@ def convert_dict_to_dataframe_for_validation(
     """Convert a dictionary to a DataFrame for validation against a schema.
 
     Dictionary keys are the schema identifier: feature names, or feature uids
-    when ``itype`` is ``Feature.uid``.
+    when `itype` is `Feature.uid`.
     """
     d = dict(d)
     index_feature = _passed_index(schema, index)
@@ -977,8 +977,8 @@ def convert_dict_to_dataframe_for_validation(
 def _feature_column_field(schema: Schema) -> str:
     """Attribute of a Feature that names its column or dictionary key.
 
-    ``itype="Feature"`` keeps ``name``. ``itype="Feature.uid"`` uses the uid.
-    Other itypes, such as ``bionty.Gene.ensembl_gene_id``, are not Feature
+    `itype="Feature"` keeps `name`. `itype="Feature.uid"` uses the uid.
+    Other itypes, such as `bionty.Gene.ensembl_gene_id`, are not Feature
     fields. Their headers are checked by the columns vector, not here.
     """
     itype = schema.itype
@@ -992,10 +992,10 @@ def _feature_column_field(schema: Schema) -> str:
 
 
 def feature_identifier(feature: Feature, schema: Schema | None) -> str:
-    """Key for this feature in a dataset validated against ``schema``.
+    """Key for this feature in a dataset validated against `schema`.
 
-    With no schema, or when ``itype`` names features by name, this is
-    ``feature.name``. ``itype="Feature.uid"`` returns ``feature.uid``.
+    With no schema, or when `itype` names features by name, this is
+    `feature.name`. `itype="Feature.uid"` returns `feature.uid`.
     """
     if schema is None:
         return feature.name
