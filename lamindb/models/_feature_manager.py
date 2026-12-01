@@ -2361,18 +2361,6 @@ class FeatureManager:
             string_key_values=string_key_values,
             feature_field=feature_field,
         )
-        # Name-keyed schemas still let DictCurator report missing columns.
-        # A uid itype rejects any string key that is not that uid.
-        from lamindb.curators.core import _feature_column_field
-
-        if schema is not None and _feature_column_field(schema) != "name":
-            missing_keys = _unknown_feature_keys(
-                string_key_values, members, index_feature, schema
-            )
-            if missing_keys:
-                raise ValidationError(
-                    f"These feature keys are not in the provided schema: {missing_keys}"
-                )
         dictionary = _identifier_keyed_dictionary(
             dictionary,
             values_by_feature_uid,

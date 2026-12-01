@@ -840,10 +840,7 @@ def test_features_add_with_schema(itype):
 
     with pytest.raises(ln.errors.ValidationError) as e:
         artifact.features.add_values({"doesnot": "exist"}, schema=schema)
-    if itype is ln.Feature.uid:
-        assert "not in the provided schema" in str(e.value)
-    else:
-        assert f"column '{split.name}' not in dataframe" in str(e.value)
+    assert f"column '{key(split)}' not in dataframe" in str(e.value)
 
     artifact.features.add_values(
         {key(species): "bird", key(split): "train"}, schema=schema

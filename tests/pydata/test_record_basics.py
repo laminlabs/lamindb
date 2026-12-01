@@ -1247,7 +1247,7 @@ def test_set_values_does_not_warn_for_schema_index_feature_on_record(ccaplog, it
 
     if itype is ln.Feature.uid:
         with pytest.raises(
-            ln.errors.ValidationError, match="not in the provided schema"
+            ln.errors.ValidationError, match=f"column '{score.uid}' not in dataframe"
         ):
             record.features.add_values({score.name: 5.0})
         with pytest.raises(
