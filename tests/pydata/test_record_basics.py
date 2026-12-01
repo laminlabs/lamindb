@@ -527,8 +527,8 @@ def test_record_from_dataframe_empty_batch():
         feature.delete(permanent=True)
 
 
-@pytest.mark.parametrize("identifier", ["name", "uid"])
-def test_record_from_dataframe_partial_null_bool_int(identifier):
+@pytest.mark.parametrize("itype", [ln.Feature, ln.Feature.uid])
+def test_record_from_dataframe_partial_null_bool_int(itype):
     """Partial-null bool/int features survive the from_dataframe save round-trip.
 
     The user supplies correctly-typed nullable columns (boolean / Int64). On
@@ -542,7 +542,6 @@ def test_record_from_dataframe_partial_null_bool_int(identifier):
     count = ln.Feature(name="from-df-count", dtype=int).save()
     label = ln.Feature(name="from-df-label", dtype=str).save()
     empty = ln.Feature(name="from-df-empty", dtype=str).save()
-    itype = ln.Feature.uid if identifier == "uid" else ln.Feature
     schema = ln.Schema(
         [flag, count, label, empty],
         name="from-df-bool-int-schema",
@@ -550,11 +549,10 @@ def test_record_from_dataframe_partial_null_bool_int(identifier):
         itype=itype,
     ).save()
     sheet = ln.Record(name="from-df-bool-int-sheet", is_type=True, schema=schema).save()
-    key = (
-        (lambda feature: feature.uid)
-        if identifier == "uid"
-        else (lambda feature: feature.name)
-    )
+
+    def key(feature):
+        return feature.uid if itype is ln.Feature.uid else feature.name
+
     names = ["from-df-a", "from-df-b", "from-df-c"]
 
     df = pd.DataFrame(
@@ -1202,13 +1200,10 @@ def test_record_schema_index_name_conflict_resolution():
     score.delete(permanent=True)
 
 
-@pytest.mark.parametrize("identifier", ["name", "uid"])
-def test_set_values_does_not_warn_for_schema_index_feature_on_record(
-    ccaplog, identifier
-):
+@pytest.mark.parametrize("itype", [ln.Feature, ln.Feature.uid])
+def test_set_values_does_not_warn_for_schema_index_feature_on_record(ccaplog, itype):
     sample_id = ln.Feature(name="no_warn_sample_id", dtype=str).save()
     score = ln.Feature(name="no_warn_score", dtype=float).save()
-    itype = ln.Feature.uid if identifier == "uid" else ln.Feature
     schema = ln.Schema(
         features=[score],
         index=sample_id,
@@ -1216,11 +1211,9 @@ def test_set_values_does_not_warn_for_schema_index_feature_on_record(
         itype=itype,
     ).save()
     sheet = ln.Record(name="no-warn-sheet", is_type=True, schema=schema).save()
-    key = (
-        (lambda feature: feature.uid)
-        if identifier == "uid"
-        else (lambda feature: feature.name)
-    )
+
+    def key(feature):
+        return feature.uid if itype is ln.Feature.uid else feature.name
 
     record = ln.Record(
         type=sheet,
@@ -1252,7 +1245,7 @@ def test_set_values_does_not_warn_for_schema_index_feature_on_record(
     batch.save()
     assert ln.Record.get(name="S-002").features.get_values()[key(score)] == 4.0
 
-    if identifier == "uid":
+    if itype is ln.Feature.uid:
         with pytest.raises(
             ln.errors.ValidationError, match="not in the provided schema"
         ):

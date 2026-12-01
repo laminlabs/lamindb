@@ -826,24 +826,21 @@ def test_feature_predicate_is_null():
     perturbation_type.delete(permanent=True)
 
 
-@pytest.mark.parametrize("identifier", ["name", "uid"])
-def test_features_add_with_schema(identifier):
+@pytest.mark.parametrize("itype", [ln.Feature, ln.Feature.uid])
+def test_features_add_with_schema(itype):
     df = mini_immuno.get_dataset1(otype="DataFrame")
     artifact = ln.Artifact.from_dataframe(df, description="test dataset").save()
 
     species = ln.Feature(name="species", dtype="str").save()
     split = ln.Feature(name="split", dtype="str").save()
-    itype = ln.Feature.uid if identifier == "uid" else ln.Feature
     schema = ln.Schema([species, split], itype=itype).save()
-    key = (
-        (lambda feature: feature.uid)
-        if identifier == "uid"
-        else (lambda feature: feature.name)
-    )
+
+    def key(feature):
+        return feature.uid if itype is ln.Feature.uid else feature.name
 
     with pytest.raises(ln.errors.ValidationError) as e:
         artifact.features.add_values({"doesnot": "exist"}, schema=schema)
-    if identifier == "uid":
+    if itype is ln.Feature.uid:
         assert "not in the provided schema" in str(e.value)
     else:
         assert f"column '{split.name}' not in dataframe" in str(e.value)
