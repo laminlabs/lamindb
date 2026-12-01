@@ -538,30 +538,24 @@ def test_record_from_dataframe_partial_null_bool_int(identifier):
     pd.DataFrame re-infer keeps bool/int from degrading to object/float64, so
     validation passes and the values round-trip.
     """
-    flag = ln.Feature(name=f"from-df-flag-{identifier}", dtype=bool).save()
-    count = ln.Feature(name=f"from-df-count-{identifier}", dtype=int).save()
-    label = ln.Feature(name=f"from-df-label-{identifier}", dtype=str).save()
-    empty = ln.Feature(name=f"from-df-empty-{identifier}", dtype=str).save()
+    flag = ln.Feature(name="from-df-flag", dtype=bool).save()
+    count = ln.Feature(name="from-df-count", dtype=int).save()
+    label = ln.Feature(name="from-df-label", dtype=str).save()
+    empty = ln.Feature(name="from-df-empty", dtype=str).save()
     itype = ln.Feature.uid if identifier == "uid" else ln.Feature
     schema = ln.Schema(
         [flag, count, label, empty],
-        name=f"from-df-bool-int-schema-{identifier}",
+        name="from-df-bool-int-schema",
         minimal_set=False,
         itype=itype,
     ).save()
-    sheet = ln.Record(
-        name=f"from-df-bool-int-sheet-{identifier}", is_type=True, schema=schema
-    ).save()
+    sheet = ln.Record(name="from-df-bool-int-sheet", is_type=True, schema=schema).save()
     key = (
         (lambda feature: feature.uid)
         if identifier == "uid"
         else (lambda feature: feature.name)
     )
-    names = [
-        f"from-df-a-{identifier}",
-        f"from-df-b-{identifier}",
-        f"from-df-c-{identifier}",
-    ]
+    names = ["from-df-a", "from-df-b", "from-df-c"]
 
     df = pd.DataFrame(
         {
@@ -605,7 +599,7 @@ def test_record_from_dataframe_partial_null_bool_int(identifier):
     assert RecordJson.objects.filter(feature=empty).count() == 0
 
     ln.Record.filter(name__in=names).delete(permanent=True)
-    ln.Record.filter(name=f"from-df-bool-int-sheet-{identifier}").delete(permanent=True)
+    ln.Record.filter(name="from-df-bool-int-sheet").delete(permanent=True)
     schema.delete(permanent=True)
     flag.delete(permanent=True)
     count.delete(permanent=True)
@@ -1212,18 +1206,16 @@ def test_record_schema_index_name_conflict_resolution():
 def test_set_values_does_not_warn_for_schema_index_feature_on_record(
     ccaplog, identifier
 ):
-    sample_id = ln.Feature(name=f"no_warn_sample_id_{identifier}", dtype=str).save()
-    score = ln.Feature(name=f"no_warn_score_{identifier}", dtype=float).save()
+    sample_id = ln.Feature(name="no_warn_sample_id", dtype=str).save()
+    score = ln.Feature(name="no_warn_score", dtype=float).save()
     itype = ln.Feature.uid if identifier == "uid" else ln.Feature
     schema = ln.Schema(
         features=[score],
         index=sample_id,
-        name=f"no-warn-schema-{identifier}",
+        name="no-warn-schema",
         itype=itype,
     ).save()
-    sheet = ln.Record(
-        name=f"no-warn-sheet-{identifier}", is_type=True, schema=schema
-    ).save()
+    sheet = ln.Record(name="no-warn-sheet", is_type=True, schema=schema).save()
     key = (
         (lambda feature: feature.uid)
         if identifier == "uid"

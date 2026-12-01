@@ -831,12 +831,10 @@ def test_features_add_with_schema(identifier):
     df = mini_immuno.get_dataset1(otype="DataFrame")
     artifact = ln.Artifact.from_dataframe(df, description="test dataset").save()
 
-    species = ln.Feature(name=f"species_{identifier}", dtype="str").save()
-    split = ln.Feature(name=f"split_{identifier}", dtype="str").save()
+    species = ln.Feature(name="species", dtype="str").save()
+    split = ln.Feature(name="split", dtype="str").save()
     itype = ln.Feature.uid if identifier == "uid" else ln.Feature
-    schema = ln.Schema(
-        [species, split], name=f"species_split_{identifier}", itype=itype
-    ).save()
+    schema = ln.Schema([species, split], itype=itype).save()
     key = (
         (lambda feature: feature.uid)
         if identifier == "uid"
