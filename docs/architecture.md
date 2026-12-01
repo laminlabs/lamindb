@@ -75,7 +75,7 @@ For more configuration, see {doc}`/setup`. LaminDB instances work standalone but
 On a high level, LaminDB's architecture has the following properties:
 
 :::{include} ../README.md
-:start-after: Architecture?
+:start-after: Architecture? → [docs](https://docs.lamin.ai/architecture)
 :end-before: <details>
 :::
 
