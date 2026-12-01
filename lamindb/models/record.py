@@ -989,9 +989,6 @@ def strip_index_for_record_persistence(
                 continue
             record_field = record_fields[field_name]
             feature_ident = feature_key(feature)
-            if feature.uid not in values_by_feature_uid:
-                dictionary.pop(feature_ident, None)
-                continue
             value = values_by_feature_uid[feature.uid]
             coerced = _coerce_feature_value_for_record_field(
                 value, feature, record_field
@@ -1016,9 +1013,6 @@ def strip_index_for_record_persistence(
                 filtered_features.append(feature)
                 continue
             feature_ident = feature_key(feature)
-            if feature.uid not in values_by_feature_uid:
-                dictionary.pop(feature_ident, None)
-                continue
             value = values_by_feature_uid[feature.uid]
             source_uid = values_feature_uids[feature.uid]
             inverted_writes.append((feature, source_features[source_uid], value))
@@ -1880,17 +1874,17 @@ class Record(SQLRecord, HasType, HasParents, CanCurate, TracksRun, TracksUpdates
 
     @property
     def is_page(self) -> bool:
-        """Whether this record is a record page (`is_type` and no schema)."""
+        """Whether this object is a record page (`is_type` and no schema)."""
         return bool(self.is_type) and self.schema is None
 
     @property
     def is_frame(self) -> bool:
-        """Whether this record is a record frame (`is_type` and `schema` is set)."""
+        """Whether this object is a record frame (`is_type` and `schema` is set)."""
         return bool(self.is_type) and self.schema is not None
 
     @property
     def is_data(self) -> bool:
-        """Whether this record is a data record (`not is_type`)."""
+        """Whether this object is a data record (`not is_type`)."""
         return not bool(self.is_type)
 
     @property
