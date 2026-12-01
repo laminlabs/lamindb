@@ -937,7 +937,7 @@ def test_schema_recovery_based_on_hash(mini_immuno_schema_flexible: ln.Schema, t
         assert ln.Schema.from_values([f.name for f in features]).uid == schema.uid
         frame = pd.DataFrame({f.name: [] for f in features})
         assert ln.Schema.from_dataframe(frame).uid == schema.uid
-        assert ln.Schema(features, lookup=False)._state.adding
+        assert ln.Schema(features, skip_hash_lookup=True)._state.adding
         with pytest.raises(ValueError, match="saved"):
             ln.Schema(features, type=ln.Schema(name="UnsavedType", is_type=True))
 
