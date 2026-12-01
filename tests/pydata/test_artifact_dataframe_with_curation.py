@@ -110,11 +110,20 @@ def test_create_artifact_with_external_feature_annotations(
         record.delete(permanent=True)
 
 
-def test_artifact_from_dataframe_with_schema(example_dataframe: pd.DataFrame):
+@pytest.mark.parametrize("itype", [ln.Feature, ln.Feature.uid])
+def test_artifact_from_dataframe_with_schema(example_dataframe: pd.DataFrame, itype):
     df = example_dataframe
     schema = ln.examples.schemas._a_feature_type()
     feature_type = ln.Feature.get(name="My features", is_type=True)
     feat1 = ln.Feature(name="feat1", dtype=int, type=feature_type).save()
+    owned_schema = None
+    # The feature-type schema keys columns by name. Feature.uid keys them by uid.
+    if itype is ln.Feature.uid:
+        schema = ln.Schema(itype=itype)
+        owned_schema = schema if schema._state.adding else None
+        if owned_schema is not None:
+            schema.save()
+        df = df.rename(columns={feat1.name: feat1.uid})
     artifact = ln.Artifact.from_dataframe(
         df, key="test_df.parquet", schema=schema
     ).save()
@@ -147,6 +156,8 @@ Artifact: test_df.parquet (0000)
     inferred_schema.delete(permanent=True)
     feat1.delete(permanent=True)
     artifact.delete(permanent=True)
+    if owned_schema is not None:
+        owned_schema.delete(permanent=True)
     ln.examples.schemas._delete_a_feature_type()
 
 
