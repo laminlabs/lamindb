@@ -27,7 +27,7 @@ samples.schema.remove(qc_pass)
 
 As more datasets share a schema, changing it means accounting for data collected under earlier rules. Making an optional column required, for example, may mean updating older datasets so they still validate. Lamin supports declarative plans tracked in Git, allowing us to specify the schema we want, review the change, and preview its effect before applying it.
 
-In this example, we’ll define a `samples` schema with two columns, `sample_id` and a numeric `measurement`. Then we’ll update the plan to allow missing measurements.
+In the walkthrough below, we’ll create a new plan for a `samples` schema with two columns, `sample_id` and a numeric `measurement`. Then we’ll update the plan to allow missing measurements. For more examples and a template you can use as a starting point, see the [Lamin schema templates repository](https://github.com/laminlabs/lamin-schema-templates).
 
 Before you start, you’ll need:
 
