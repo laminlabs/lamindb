@@ -1521,8 +1521,6 @@ def _schema_for_feature_keys(host: Artifact | Run | Record) -> Schema | None:
     from .schema import external_slot_schema
 
     if isinstance(host, Record):
-        if host._state.adding:
-            return None
         record_type = host.type
         if record_type is None:
             return None
@@ -1587,8 +1585,8 @@ class FeatureManager:
         """Get features as a dictionary.
 
         Includes internal and external feature values.
-        For saved records with a type schema, required nullable features are
-        returned even when their values are null.
+        For records with a type schema, required nullable features are returned
+        even when their values are null.
         Null values are returned as `[]` for lists, `{}` for dictionaries,
         and `None` for other types.
 
