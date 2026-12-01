@@ -581,6 +581,33 @@ def test_stats_dedups_by_hash(tmp_path):
     artifact_1.delete(permanent=True)
 
 
+def test_finds_and_updates_first_last_hash(tmp_path):
+    from lamindb_setup.core.hashing import hash_file, hash_file_first_last_50MB
+
+    # earlier versions hashed files over 50 MiB with "sha1-fl"
+    filepath = tmp_path / "big.bin"
+    size = 60 * 1024**2
+    with open(filepath, "wb") as f:
+        f.truncate(size)
+        f.seek(size // 2)
+        f.write(b"a")
+    _, first_last_hash, first_last_type = hash_file_first_last_50MB(filepath)
+    assert first_last_type == "sha1-fl"
+    stats = {"size": size, "hash": first_last_hash, "hash_type": first_last_type}
+    artifact_1 = ln.Artifact(filepath, key="uploads/big.bin", _stats=stats).save()
+
+    artifact_2 = ln.Artifact(filepath, key="uploads/big.bin")
+    assert not artifact_2._state.adding
+    assert artifact_2.id == artifact_1.id
+    _, hash, hash_type = hash_file(filepath)
+    assert hash_type == "md5"
+    assert (artifact_2.hash, artifact_2._hash_type) == (hash, hash_type)
+    artifact_1 = ln.Artifact.get(id=artifact_1.id)
+    assert (artifact_1.hash, artifact_1._hash_type) == (hash, hash_type)
+
+    artifact_1.delete(permanent=True)
+
+
 def test_stats_without_hash_creates_new_artifact(tmp_path):
     filepath = tmp_path / "nohash.txt"
     filepath.write_text("nohash")
