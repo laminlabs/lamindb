@@ -2239,7 +2239,7 @@ class FeatureManager:
         if string_key_values:
             schema = Schema(feature_objects)
         else:
-            schema = Schema(feature_objects, lookup=False)
+            schema = Schema(feature_objects, skip_hash_lookup=True)
         return (
             schema,
             feature_objects,

@@ -114,7 +114,7 @@ def test_create_artifact_with_external_feature_annotations(
 def test_artifact_from_dataframe_with_schema(example_dataframe: pd.DataFrame, itype):
     df = example_dataframe
     feat1 = ln.Feature(name="feat1", dtype=int).save()
-    schema = ln.Schema(itype=itype, lookup=False).save()
+    schema = ln.Schema(itype=itype, skip_hash_lookup=True).save()
     if itype is ln.Feature.uid:
         df = df.rename(columns={feat1.name: feat1.uid})
     artifact = ln.Artifact.from_dataframe(
