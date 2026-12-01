@@ -211,14 +211,19 @@ def _feature_values_for_type_assignment(
     record: Record,
     features: list[Feature],
     index_feature: Feature | None,
+    schema: Schema,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Schema-feature values keyed by uid, plus other values keyed by name.
 
     Feature names on a record frame are unique. Callers pass `Feature` objects
-    through ``_features``; saved values still come back from ``get_values()``
-    keyed by name.
+    through `_features`. String keys and `get_values()` use the schema
+    identifier.
     """
-    features_by_name = {feature.name: feature for feature in features}
+    from lamindb.curators.core import feature_identifier
+
+    features_by_name = {
+        feature_identifier(feature, schema): feature for feature in features
+    }
     values_by_uid: dict[str, Any] = {}
     extra_by_name: dict[str, Any] = {}
     state = getattr(record, "_state", None)
@@ -302,7 +307,7 @@ def validate_data_record_type_assignment(
             f"features {rendered} share a name"
         )
     values_by_uid, extra_by_name = _feature_values_for_type_assignment(
-        record, features, index_feature
+        record, features, index_feature, schema
     )
     missing = [
         feature
@@ -324,19 +329,20 @@ def validate_data_record_type_assignment(
         record, "_skip_type_curator", False
     ):
         return
-    from lamindb.curators.core import DictCurator
+    from lamindb.curators.core import DictCurator, feature_identifier
     from lamindb.models._feature_manager import FeatureManager
 
     # User objects are stored by handle. set_values normalizes them before the
     # curator; do the same here so assignment accepts the same values.
     # Member order is the column order an ordered schema compares against.
+    # Keys are the schema identifier, matching DictCurator.
     dictionary = {
-        feature.name: values_by_uid[feature.uid]
+        feature_identifier(feature, schema): values_by_uid[feature.uid]
         for feature in features
         if feature.uid in values_by_uid
     }
     dictionary.update(extra_by_name)
-    FeatureManager._normalize_user_feature_values(features, dictionary, {})
+    FeatureManager._normalize_user_feature_values(features, dictionary, {}, schema)
     try:
         # An unsaved record still points at the default connection. The schema
         # may already live on another instance when the caller will save(using=...).
@@ -423,10 +429,14 @@ def validate_record_feature_field_mapping(feature: Feature, field_name: str) -> 
                 f"dtype pointing to {remote_model.__name__}"
             )
     elif isinstance(record_field, models.DateTimeField):
-        if dtype not in {"datetime", "datetime64[ns, UTC]"}:
+        # created_at and updated_at are timezone-aware database timestamps.
+        # Postgres stores microseconds. The dtype does not pin a resolution.
+        from lamindb.base.dtypes import is_utc_datetime_dtype
+
+        if not is_utc_datetime_dtype(dtype):
             raise ValueError(
                 f"Feature(..., values_through='{field_name}') requires feature dtype "
-                "'datetime' or 'datetime64[ns, UTC]'"
+                "'datetime[UTC]'"
             )
     elif isinstance(record_field, (models.CharField, models.TextField)):
         if dtype != "str":
@@ -713,10 +723,16 @@ def _assign_export_feature_column(
         [value if value is not None else pd.NA for value in values],
         index=df.index,
     )
-    if column in df.columns:
-        df[column] = series.astype(df[column].dtype, copy=False)
+    if column not in df.columns:
+        df[column] = series
         return
-    df[column] = series
+    target = df[column].dtype
+    # Placeholder cat columns are created with categories=[].
+    # astype(that dtype) turns every new label into NA.
+    if isinstance(target, pd.CategoricalDtype):
+        df[column] = series.astype("category")
+        return
+    df[column] = series.astype(target, copy=False)
 
 
 def pop_index_from_feature_dictionary(
@@ -725,14 +741,16 @@ def pop_index_from_feature_dictionary(
     index_feature: Feature | None = None,
 ) -> tuple[str | None, dict[str, Any]]:
     """Extract index value for `record.name` and remove it from feature payload."""
+    from lamindb.curators.core import feature_identifier
+
     if index_feature is None:
         index_feature = schema.index
     if index_feature is None:
         return None, dictionary
-    index_name = index_feature.name
-    if index_name not in dictionary:
+    index_key = feature_identifier(index_feature, schema)
+    if index_key not in dictionary:
         return None, dictionary
-    value = dictionary.pop(index_name)
+    value = dictionary.pop(index_key)
     return coerce_index_value_to_record_name(value, index_feature), dictionary
 
 
@@ -763,9 +781,12 @@ def apply_schema_index_to_export_dataframe(
     encoded_id: str,
     encoded_name: str,
     include_record_metadata: bool = True,
+    schema: Schema | None = None,
 ) -> pd.DataFrame:
     """Move the schema index feature from columns to `DataFrame.index`."""
-    index_col = index_feature.name
+    from lamindb.curators.core import feature_identifier
+
+    index_col = feature_identifier(index_feature, schema)
     lamin_record_ids = df.index.to_series()
     if index_col in df.columns:
         index_values = df[index_col]
@@ -791,15 +812,49 @@ def apply_schema_index_to_export_dataframe(
     return df
 
 
+def rename_export_columns_to_itype(
+    df: pd.DataFrame,
+    schema: Schema,
+    features: list[Feature],
+    index_feature: Feature | None,
+) -> pd.DataFrame:
+    """Rename exported feature columns to the schema identifier.
+
+    Queryset export labels columns by feature name. `itype="Feature"` keeps
+    those names. `itype="Feature.uid"` renames them to feature uids, including
+    the index name.
+    """
+    from lamindb.curators.core import _feature_column_field, feature_identifier
+
+    if _feature_column_field(schema) == "name":
+        return df
+    rename = {
+        feature.name: feature_identifier(feature, schema)
+        for feature in features
+        if feature.name in df.columns
+    }
+    if rename:
+        df = df.rename(columns=rename)
+    if index_feature is not None and df.index.name == index_feature.name:
+        df = df.copy()
+        df.index.name = feature_identifier(index_feature, schema)
+    return df
+
+
 def dataframe_for_record_batch(
-    df: pd.DataFrame, index_feature: Feature | None
+    df: pd.DataFrame,
+    index_feature: Feature | None,
+    schema: Schema | None = None,
 ) -> pd.DataFrame:
     """Normalize a batch dataframe so the schema index is a column for row iteration."""
     import pandas as pd
 
+    from lamindb.curators.core import feature_identifier
+
     if index_feature is None:
         return df
-    if df.index.name == index_feature.name and not isinstance(df.index, pd.RangeIndex):
+    index_key = feature_identifier(index_feature, schema)
+    if df.index.name == index_key and not isinstance(df.index, pd.RangeIndex):
         return df.reset_index()
     return df
 
@@ -808,12 +863,17 @@ def move_schema_index_column_to_dataframe_index(
     df: pd.DataFrame, schema: Schema
 ) -> pd.DataFrame:
     """Align a validation dataframe with `Schema.index` (index on `df.index`)."""
+    from lamindb.curators.core import feature_identifier
+
     index_feature = schema.index
-    if index_feature is None or index_feature.name not in df.columns:
+    index_key = (
+        feature_identifier(index_feature, schema) if index_feature is not None else None
+    )
+    if index_feature is None or index_key not in df.columns:
         return df
     df = df.copy()
-    df = df.set_index(index_feature.name)
-    df.index.name = index_feature.name
+    df = df.set_index(index_key)
+    df.index.name = index_key
     return df
 
 
@@ -886,6 +946,8 @@ def strip_index_for_record_persistence(
     replace: bool = False,
 ) -> tuple[dict[str, Any], list[Feature], list[tuple[Feature, Feature, Any]]]:
     """Move `values_through` and schema-index values off the forward write path."""
+    from lamindb.curators.core import feature_identifier
+
     if index_feature is None and schema is not None:
         index_feature = schema.index
     record_field_mappings = get_feature_record_field_mappings(feature_objects)
@@ -893,23 +955,25 @@ def strip_index_for_record_persistence(
     if index_feature is None and not record_field_mappings and not values_feature_uids:
         return dictionary, feature_objects, []
 
+    def feature_key(feature: Feature) -> str:
+        return feature_identifier(feature, schema)
+
     index_value = None
+    index_key = feature_key(index_feature) if index_feature is not None else None
     if index_feature is not None:
         if (
             values_by_feature_uid is not None
             and index_feature.uid in values_by_feature_uid
         ):
             index_value = values_by_feature_uid[index_feature.uid]
-        elif index_feature.name in dictionary:
-            index_value = dictionary[index_feature.name]
 
-        if index_value is not None or (replace and index_feature.name in dictionary):
+        if index_value is not None or (replace and index_key in dictionary):
             apply_index_feature_to_record(record, index_feature, index_value)
 
     dictionary = dict(dictionary)
     update_fields = set(getattr(record, "_mapped_feature_update_fields", set()))
     if index_feature is not None:
-        dictionary.pop(index_feature.name, None)
+        dictionary.pop(index_key, None)
         feature_objects = [
             feature for feature in feature_objects if feature.uid != index_feature.uid
         ]
@@ -924,23 +988,15 @@ def strip_index_for_record_persistence(
                 filtered_features.append(feature)
                 continue
             record_field = record_fields[field_name]
-            if (
-                values_by_feature_uid is not None
-                and feature.uid in values_by_feature_uid
-            ):
-                value = values_by_feature_uid[feature.uid]
-            elif feature.name in dictionary:
-                value = dictionary[feature.name]
-            else:
-                dictionary.pop(feature.name, None)
-                continue
+            feature_ident = feature_key(feature)
+            value = values_by_feature_uid[feature.uid]
             coerced = _coerce_feature_value_for_record_field(
                 value, feature, record_field
             )
             if coerced is not None or replace:
                 setattr(record, field_name, coerced)
                 update_fields.add(field_name)
-            dictionary.pop(feature.name, None)
+            dictionary.pop(feature_ident, None)
         feature_objects = filtered_features
     inverted_writes: list[tuple[Feature, Feature, Any]] = []
     if values_feature_uids:
@@ -956,19 +1012,11 @@ def strip_index_for_record_persistence(
             if feature.uid not in values_target_feature_uids:
                 filtered_features.append(feature)
                 continue
-            if (
-                values_by_feature_uid is not None
-                and feature.uid in values_by_feature_uid
-            ):
-                value = values_by_feature_uid[feature.uid]
-            elif feature.name in dictionary:
-                value = dictionary[feature.name]
-            else:
-                dictionary.pop(feature.name, None)
-                continue
+            feature_ident = feature_key(feature)
+            value = values_by_feature_uid[feature.uid]
             source_uid = values_feature_uids[feature.uid]
             inverted_writes.append((feature, source_features[source_uid], value))
-            dictionary.pop(feature.name, None)
+            dictionary.pop(feature_ident, None)
         feature_objects = filtered_features
     if update_fields:
         record._mapped_feature_update_fields = update_fields
@@ -1171,7 +1219,11 @@ class RecordBatch:
     def _build_records(self) -> list[Record]:
         import pandas as pd
 
-        from lamindb.curators.core import ComponentCurator, validate_external_schema
+        from lamindb.curators.core import (
+            ComponentCurator,
+            feature_identifier,
+            validate_external_schema,
+        )
 
         if len(self._df) == 0:
             return []
@@ -1182,13 +1234,18 @@ class RecordBatch:
             validate_external_schema(schema, members=members)
         records: list[Record] = []
         index_only_names: list[str | None] = []
-        work_df = dataframe_for_record_batch(self._df, index_feature)
+        work_df = dataframe_for_record_batch(self._df, index_feature, schema)
         row_dicts = work_df.to_dict(orient="records")
         for row in row_dicts:
             row = dict(row)
             name = None
-            if index_feature is not None and index_feature.name in row:
-                value = row.pop(index_feature.name)
+            index_key = (
+                feature_identifier(index_feature, schema)
+                if index_feature is not None
+                else None
+            )
+            if index_feature is not None and index_key in row:
+                value = row.pop(index_key)
                 if not (pd.api.types.is_scalar(value) and pd.isna(value)):
                     name = coerce_index_value_to_record_name(value, index_feature)
             if name is None:
@@ -1226,7 +1283,10 @@ class RecordBatch:
         if index_only_names:
             # Rows without feature annotations skip bulk feature validation.
             index_df = pd.DataFrame(
-                index=pd.Index(index_only_names, name=index_feature.name)
+                index=pd.Index(
+                    index_only_names,
+                    name=feature_identifier(index_feature, schema),
+                )
             )
             ComponentCurator(
                 index_df,
@@ -1275,6 +1335,18 @@ class RecordBatch:
         return SQLRecordList(self._records)
 
 
+def _default_record_export_key(record: Record, suffix: str) -> str:
+    """Default artifact key for a record-type export.
+
+    The path is the type chain from the root type through `record`, so two
+    types that share a name under different parents do not export to the same key.
+    """
+    # query_types() is nearest-first and excludes the record itself.
+    type_chain = [*reversed(record.query_types()), record]
+    type_path = "/".join(node.name if node.name else node.uid for node in type_chain)
+    return f"lamindb_record_exports/{type_path}{suffix}"
+
+
 class Record(SQLRecord, HasType, HasParents, CanCurate, TracksRun, TracksUpdates):
     """Notes and structured metadata.
 
@@ -1295,6 +1367,7 @@ class Record(SQLRecord, HasType, HasParents, CanCurate, TracksRun, TracksUpdates
         type: `Record | None = None` The type of this record.
         is_type: `bool = False` Whether this record is a type.
         features: `dict[str | Feature, Any] | None = None` Feature annotations.
+        extra_data: `dict | None = None` Extra data in JSON format, not validated as features.
         schema: `Schema | None = None` A schema defining allowed features for data records of this type. Only applicable when `is_type=True`; turns the type into a record frame.
         reference: `str | None = None` For instance, an external ID or a URL.
         reference_type: `str | None = None` For instance, `"url"`.
@@ -1588,6 +1661,7 @@ class Record(SQLRecord, HasType, HasParents, CanCurate, TracksRun, TracksUpdates
         type: Record | None | Unset = UNSET,
         is_type: bool = False,
         features: dict[str | Feature, Any] | None = None,
+        extra_data: dict | None = None,
         description: str | None = None,
         schema: Schema | None = None,
         reference: str | None = None,
@@ -1616,6 +1690,7 @@ class Record(SQLRecord, HasType, HasParents, CanCurate, TracksRun, TracksUpdates
         type: Record | None | Unset = kwargs.pop("type", UNSET)
         is_type: bool = kwargs.pop("is_type", False)
         features: dict[str | Feature, Any] | None = kwargs.pop("features", None)
+        extra_data: dict | None = kwargs.pop("extra_data", None)
         description: str | None = kwargs.pop("description", None)
         schema: Schema | None = kwargs.pop("schema", None)
         reference: str | None = kwargs.pop("reference", None)
@@ -1642,6 +1717,7 @@ class Record(SQLRecord, HasType, HasParents, CanCurate, TracksRun, TracksUpdates
             type=type,
             is_type=is_type,
             description=description,
+            extra_data=extra_data,
             reference=reference,
             reference_type=reference_type,
             schema=schema,
@@ -1798,17 +1874,17 @@ class Record(SQLRecord, HasType, HasParents, CanCurate, TracksRun, TracksUpdates
 
     @property
     def is_page(self) -> bool:
-        """Whether this record is a record page (`is_type` and no schema)."""
+        """Whether this object is a record page (`is_type` and no schema)."""
         return bool(self.is_type) and self.schema is None
 
     @property
     def is_frame(self) -> bool:
-        """Whether this record is a record frame (`is_type` and `schema` is set)."""
+        """Whether this object is a record frame (`is_type` and `schema` is set)."""
         return bool(self.is_type) and self.schema is not None
 
     @property
     def is_data(self) -> bool:
-        """Whether this record is a data record (`not is_type`)."""
+        """Whether this object is a data record (`not is_type`)."""
         return not bool(self.is_type)
 
     @property
@@ -1983,7 +2059,9 @@ class Record(SQLRecord, HasType, HasParents, CanCurate, TracksRun, TracksUpdates
 
         The format defaults to `.csv` unless `suffix` is passed or `key` specifies another format.
 
-        The `key` defaults to `lamindb_record_exports/{self.name}{suffix}` unless a `key` is passed.
+        The `key` defaults to `lamindb_record_exports/{type_path}{suffix}` unless a
+        `key` is passed. `type_path` is this record's full type hierarchy from the
+        root type to this record, joined by `/`.
 
         When the record frame schema defines :attr:`~lamindb.Schema.index`, the CSV is written
         with `index=True` so the index feature is preserved on export.
@@ -2006,7 +2084,7 @@ class Record(SQLRecord, HasType, HasParents, CanCurate, TracksRun, TracksUpdates
         assert key is None or suffix is None, "Only one of key or suffix can be passed."
         if key is None:
             suffix = ".csv" if suffix is None else suffix
-            key = f"lamindb_record_exports/{self.name}{suffix}"
+            key = _default_record_export_key(self, suffix)
         description = f": {self.description}" if self.description is not None else ""
         return Artifact.from_dataframe(
             self.to_dataframe(

@@ -111,7 +111,7 @@ def test_record_initialization():
     with pytest.raises(
         FieldValidationError,
         match=re.escape(
-            "Only name, type, is_type, features, description, schema, reference, reference_type, branch, space are valid keyword arguments"
+            "Only name, type, is_type, features, extra_data, description, schema, reference, reference_type, branch, space are valid keyword arguments"
         ),
     ):
         ln.Record(x=1)
@@ -126,7 +126,12 @@ def test_record_page_frame_data_properties():
     score = ln.Feature(name="kind_test_score", dtype=float).save()
     schema = ln.Schema([score], name="kind_test_samplesheet_schema").save()
     frame = ln.Record(name="KindTestSamples", is_type=True, schema=schema).save()
-    data = ln.Record(name="KindTestSample1", type=frame, features={score: 1.0}).save()
+    data = ln.Record(
+        name="KindTestSample1",
+        type=frame,
+        features={score: 1.0},
+        extra_data={"source": "manual"},
+    ).save()
 
     assert page.is_page is True
     assert page.is_frame is False
@@ -144,6 +149,7 @@ def test_record_page_frame_data_properties():
     assert data.is_frame is False
     assert data.is_data is True
     assert data.is_type is False
+    assert data.extra_data == {"source": "manual"}
 
     with pytest.warns(DeprecationWarning, match="Use is_frame instead of is_sheet"):
         assert frame.is_sheet is True
@@ -163,8 +169,8 @@ def test_record_page_frame_data_properties():
     ("field_name", "dtype", "required"),
     [
         ("description", str, True),
-        ("created_at", "datetime", False),
-        ("updated_at", "datetime", False),
+        ("created_at", "datetime[UTC]", False),
+        ("updated_at", "datetime[UTC]", False),
     ],
 )
 def test_record_type_assignment_requires_schema_features(field_name, dtype, required):
@@ -521,7 +527,8 @@ def test_record_from_dataframe_empty_batch():
         feature.delete(permanent=True)
 
 
-def test_record_from_dataframe_partial_null_bool_int():
+@pytest.mark.parametrize("itype", [ln.Feature, ln.Feature.uid])
+def test_record_from_dataframe_partial_null_bool_int(itype):
     """Partial-null bool/int features survive the from_dataframe save round-trip.
 
     The user supplies correctly-typed nullable columns (boolean / Int64). On
@@ -539,55 +546,57 @@ def test_record_from_dataframe_partial_null_bool_int():
         [flag, count, label, empty],
         name="from-df-bool-int-schema",
         minimal_set=False,
+        itype=itype,
     ).save()
     sheet = ln.Record(name="from-df-bool-int-sheet", is_type=True, schema=schema).save()
 
+    def key(feature):
+        return feature.uid if itype is ln.Feature.uid else feature.name
+
+    names = ["from-df-a", "from-df-b", "from-df-c"]
+
     df = pd.DataFrame(
         {
-            "__lamindb_record_name__": ["from-df-a", "from-df-b", "from-df-c"],
-            "from-df-flag": pd.array([True, None, False], dtype="boolean"),
-            "from-df-count": pd.array([1, None, 3], dtype="Int64"),
-            "from-df-label": ["a", "b", "c"],
-            "from-df-empty": pd.array([None, None, None], dtype="object"),
+            "__lamindb_record_name__": names,
+            key(flag): pd.array([True, None, False], dtype="boolean"),
+            key(count): pd.array([1, None, 3], dtype="Int64"),
+            key(label): ["a", "b", "c"],
+            key(empty): pd.array([None, None, None], dtype="object"),
         }
     )
 
     # the supplied dtypes are genuinely correct/nullable
-    assert df["from-df-flag"].dtype.name == "boolean"
-    assert df["from-df-count"].dtype.name == "Int64"
-    assert df["from-df-empty"].isna().all()
+    assert df[key(flag)].dtype.name == "boolean"
+    assert df[key(count)].dtype.name == "Int64"
+    assert df[key(empty)].isna().all()
 
     records = ln.Record.from_dataframe(df, type=sheet)
     assert len(records) == 3
     records.save()
 
     # non-null values round-trip
-    assert ln.Record.get(name="from-df-a").features.get_values()["from-df-flag"] is True
-    assert ln.Record.get(name="from-df-a").features.get_values()["from-df-count"] == 1
+    assert ln.Record.get(name=names[0]).features.get_values()[key(flag)] is True
+    assert ln.Record.get(name=names[0]).features.get_values()[key(count)] == 1
     # the None row drops the fragile keys entirely
-    assert "from-df-flag" not in ln.Record.get(name="from-df-b").features.get_values()
-    assert "from-df-count" not in ln.Record.get(name="from-df-b").features.get_values()
-    assert (
-        ln.Record.get(name="from-df-c").features.get_values()["from-df-flag"] is False
-    )
-    assert ln.Record.get(name="from-df-c").features.get_values()["from-df-count"] == 3
+    assert key(flag) not in ln.Record.get(name=names[1]).features.get_values()
+    assert key(count) not in ln.Record.get(name=names[1]).features.get_values()
+    assert ln.Record.get(name=names[2]).features.get_values()[key(flag)] is False
+    assert ln.Record.get(name=names[2]).features.get_values()[key(count)] == 3
 
     # dtypes survive the export round-trip: the columns come back as the nullable
     # extension dtypes, not degraded object / float64
     exported = sheet.to_dataframe()
-    assert exported["from-df-flag"].dtype.name == "boolean"
-    assert exported["from-df-count"].dtype.name == "Int64"
+    assert exported[key(flag)].dtype.name == "boolean"
+    assert exported[key(count)].dtype.name == "Int64"
 
     # entirely-null column: present in export but nothing stored in RecordJson
     from lamindb.models.record import RecordJson
 
-    assert "from-df-empty" in exported.columns
-    assert exported["from-df-empty"].isna().all()
+    assert key(empty) in exported.columns
+    assert exported[key(empty)].isna().all()
     assert RecordJson.objects.filter(feature=empty).count() == 0
 
-    ln.Record.filter(name__in=["from-df-a", "from-df-b", "from-df-c"]).delete(
-        permanent=True
-    )
+    ln.Record.filter(name__in=names).delete(permanent=True)
     ln.Record.filter(name="from-df-bool-int-sheet").delete(permanent=True)
     schema.delete(permanent=True)
     flag.delete(permanent=True)
@@ -1191,21 +1200,69 @@ def test_record_schema_index_name_conflict_resolution():
     score.delete(permanent=True)
 
 
-def test_set_values_does_not_warn_for_schema_index_feature_on_record(ccaplog):
+@pytest.mark.parametrize("itype", [ln.Feature, ln.Feature.uid])
+def test_set_values_does_not_warn_for_schema_index_feature_on_record(ccaplog, itype):
     sample_id = ln.Feature(name="no_warn_sample_id", dtype=str).save()
     score = ln.Feature(name="no_warn_score", dtype=float).save()
-    schema = ln.Schema(features=[score], index=sample_id, name="no-warn-schema").save()
+    schema = ln.Schema(
+        features=[score],
+        index=sample_id,
+        name="no-warn-schema",
+        itype=itype,
+    ).save()
     sheet = ln.Record(name="no-warn-sheet", is_type=True, schema=schema).save()
+
+    def key(feature):
+        return feature.uid if itype is ln.Feature.uid else feature.name
 
     record = ln.Record(
         type=sheet,
-        features={"no_warn_sample_id": "S-001", "no_warn_score": 1.0},
+        features={key(sample_id): "S-001", key(score): 1.0},
     ).save()
     ccaplog.clear()
-    record.features.set_values({"no_warn_sample_id": "S-001", "no_warn_score": 2.0})
-    assert "no feature 'no_warn_sample_id' found on record" not in ccaplog.text
+    record.features.set_values({key(sample_id): "S-001", key(score): 2.0})
+    assert f"no feature '{sample_id.name}' found on record" not in ccaplog.text
     assert record.name == "S-001"
-    assert record.features["no_warn_score"] == 2.0
+    assert record.features[score.name] == 2.0
+    assert record.features.get_values() == {key(sample_id): "S-001", key(score): 2.0}
+
+    # Feature objects identify the feature; the stored key follows itype.
+    record.features.update_values({score: 3.0})
+    assert record.features.get_values()[key(score)] == 3.0
+
+    exported = sheet.to_dataframe()
+    assert exported.index.name == key(sample_id)
+    assert key(sample_id) not in exported.columns
+    assert exported[key(score)].tolist() == [3.0]
+
+    batch = ln.Record.from_dataframe(
+        pd.DataFrame(
+            {key(score): [4.0]},
+            index=pd.Index(["S-002"], name=key(sample_id)),
+        ),
+        type=sheet,
+    )
+    batch.save()
+    assert ln.Record.get(name="S-002").features.get_values()[key(score)] == 4.0
+
+    if itype is ln.Feature.uid:
+        with pytest.raises(
+            ln.errors.ValidationError, match=f"column '{score.uid}' not in dataframe"
+        ):
+            record.features.add_values({score.name: 5.0})
+        with pytest.raises(
+            ln.errors.ValidationError, match="not in the provided schema"
+        ):
+            ln.Record.from_dataframe(
+                pd.DataFrame(
+                    {
+                        key(score): [6.0],
+                        score.name: ["name-keyed"],
+                        key(sample_id): ["S-003"],
+                    }
+                ),
+                type=sheet,
+            ).save()
 
     ln.Record.filter(type=sheet).delete(permanent=True)
     sheet.delete(permanent=True)
@@ -1285,7 +1342,7 @@ def test_record_schema_index_stored_on_name_with_link_feature_export_bug():
 def test_record_feature_values_through_store_on_record_columns():
     mapped_created_at = ln.Feature(
         name="source_created_at",
-        dtype="datetime64[ns, UTC]",
+        dtype="datetime[UTC]",
         values_through="created_at",
     ).save()
     mapped_created_by = ln.Feature(
@@ -1432,9 +1489,11 @@ def test_record_feature_values_through_store_run_and_type():
     mapped_run = ln.Feature(
         name="source_run", dtype=ln.Run.uid, values_through="run"
     ).save()
+    schema = ln.Schema([mapped_run], name="field-map-run-schema").save()
+    sheet = ln.Record(name="field-map-run-sheet", is_type=True, schema=schema).save()
     transform = ln.Transform(key="field-map-transform").save()
     run = ln.Run(transform, name="field-map-run").save()
-    run_record = ln.Record(features={"source_run": run}).save()
+    run_record = ln.Record(type=sheet, features={"source_run": run}).save()
     run_record.refresh_from_db()
     assert run_record.run_id == run.id
     assert (
@@ -1443,6 +1502,9 @@ def test_record_feature_values_through_store_run_and_type():
     run_field = ln.models.feature.parse_dtype(mapped_run._dtype_str)[0]["field_str"]
     assert run_record.features.get_values()["source_run"] == getattr(run, run_field)
     assert run_record.features["source_run"] == getattr(run, run_field)
+    exported = sheet.to_dataframe()
+    assert exported.loc[run_record.id, "source_run"] == run.uid
+    assert isinstance(exported["source_run"].dtype, pd.CategoricalDtype)
 
     mapped_type = ln.Feature(
         name="source_type", dtype=ln.Record, values_through="type"
@@ -1466,6 +1528,8 @@ def test_record_feature_values_through_store_run_and_type():
 
     run_record.delete(permanent=True)
     type_record.delete(permanent=True)
+    sheet.delete(permanent=True)
+    schema.delete(permanent=True)
     run.delete(permanent=True)
     transform.delete(permanent=True)
     source_type.delete(permanent=True)
@@ -1498,12 +1562,32 @@ def test_record_feature_values_through_validation():
 
     with pytest.raises(
         ValueError,
-        match="Feature\\(\\.\\.\\., values_through='created_at'\\) requires feature dtype 'datetime' or 'datetime64\\[ns, UTC\\]'",
+        match="Feature\\(\\.\\.\\., values_through='created_at'\\) requires feature dtype 'datetime\\[UTC\\]'",
     ):
         ln.Feature(
             name="source_created_at_wrong_dtype",
             dtype=str,
             values_through="created_at",
+        ).save()
+
+    with pytest.raises(
+        ValueError,
+        match="Feature\\(\\.\\.\\., values_through='created_at'\\) requires feature dtype 'datetime\\[UTC\\]'",
+    ):
+        ln.Feature(
+            name="source_created_at_naive",
+            dtype=datetime,
+            values_through="created_at",
+        ).save()
+
+    with pytest.raises(
+        ValueError,
+        match="Feature\\(\\.\\.\\., values_through='updated_at'\\) requires feature dtype 'datetime\\[UTC\\]'",
+    ):
+        ln.Feature(
+            name="source_updated_at_naive",
+            dtype=datetime,
+            values_through="updated_at",
         ).save()
 
     with pytest.raises(
@@ -3247,32 +3331,39 @@ def test_date_and_datetime_corruption():
     feature_date.delete(permanent=True)
 
 
-def test_timezone_aware_datetime_feature():
-    feature_datetime_tz = ln.Feature(
-        name="feature_datetime_tz", dtype="datetime64[ns, UTC]"
+@pytest.mark.parametrize(
+    ("dtype", "timestamp", "expected_dtype"),
+    [
+        (
+            "datetime64[ns, UTC]",
+            datetime(2024, 1, 1, 12, 0, 0, tzinfo=UTC),
+            "datetime64[ns, UTC]",
+        ),
+        ("datetime64[us]", datetime(2024, 1, 1, 12, 0, 0), "datetime64[us]"),
+    ],
+)
+def test_timezone_aware_datetime_feature(dtype, timestamp, expected_dtype):
+    slug = dtype.replace("[", "").replace("]", "").replace(", ", "-")
+    feature = ln.Feature(name=f"feature_datetime_{slug}", dtype=dtype).save()
+    schema = ln.Schema([feature], name=f"test_schema_datetime_{slug}").save()
+    sheet = ln.Record(
+        name=f"TestSheetDatetime{slug}", is_type=True, schema=schema
     ).save()
-    schema = ln.Schema([feature_datetime_tz], name="test_schema_datetime_tz").save()
-    test_sheet = ln.Record(
-        name="TestSheetDatetimeTZ", is_type=True, schema=schema
-    ).save()
-    timestamp = datetime(2024, 1, 1, 12, 0, 0, tzinfo=UTC)
     record = ln.Record(
-        name="test_record_datetime_tz",
-        type=test_sheet,
-        features={"feature_datetime_tz": timestamp},
+        name=f"test_record_datetime_{slug}",
+        type=sheet,
+        features={feature.name: timestamp},
     ).save()
-    assert record.features.get_values() == {"feature_datetime_tz": timestamp}
+    assert record.features.get_values() == {feature.name: timestamp}
 
-    df = test_sheet.to_dataframe()
-    assert str(df["feature_datetime_tz"].dtype) == "datetime64[ns, UTC]"
-    assert df.to_dict(orient="records")[0]["feature_datetime_tz"] == pd.Timestamp(
-        "2024-01-01 12:00:00+00:00"
-    )
+    df = sheet.to_dataframe()
+    assert str(df[feature.name].dtype) == expected_dtype
+    assert df.to_dict(orient="records")[0][feature.name] == pd.Timestamp(timestamp)
 
     record.delete(permanent=True)
-    test_sheet.delete(permanent=True)
+    sheet.delete(permanent=True)
     schema.delete(permanent=True)
-    feature_datetime_tz.delete(permanent=True)
+    feature.delete(permanent=True)
 
 
 def test_only_list_type_features_and_field_qualifiers():
