@@ -121,10 +121,10 @@ def _matches_polars_datetime(dtype, *, utc: bool) -> bool:
 def polars_dtype(dtype_str: str):
     """Polars dtype used to fill a missing column, or None for a custom check.
 
-    Date and datetime columns reject an untyped ``pl.Null`` column even when the
+    Date and datetime columns reject an untyped `pl.Null` column even when the
     feature is nullable. Strings, numbers, lists, and categoricals do not.
-    ``datetime`` and ``datetime[UTC]`` accept any time unit. An exact
-    ``datetime64[unit]`` or ``datetime64[unit, UTC]`` is that Polars dtype.
+    `datetime` and `datetime[UTC]` accept any time unit. An exact
+    `datetime64[unit]` or `datetime64[unit, UTC]` is that Polars dtype.
     """
     exact = parse_exact_datetime_dtype(dtype_str)
     if exact is not None:
