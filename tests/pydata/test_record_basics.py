@@ -1774,6 +1774,7 @@ def test_record_feature_values_through_reads_reverse_links():
 
     alice = ln.Record(name="values-from-alice", type=people_sheet).save()
     bob = ln.Record(name="values-from-bob", type=people_sheet).save()
+    carol = ln.Record(name="values-from-carol", type=people_sheet).save()
     meeting_1 = ln.Record(
         name="values-from-meeting-1",
         type=meetings_sheet,
@@ -1817,6 +1818,32 @@ def test_record_feature_values_through_reads_reverse_links():
         ).count()
         == 0
     )
+    people = ln.Record.filter(type=people_sheet)
+    assert set(
+        people.filter(attended_meetings_feature.is_null()).values_list(
+            "name", flat=True
+        )
+    ) == {"values-from-carol"}
+    assert set(
+        people.filter(attended_meetings_feature.is_null(False)).values_list(
+            "name", flat=True
+        )
+    ) == {"values-from-alice", "values-from-bob"}
+    assert set(
+        people.filter(attended_meetings_feature == meeting_1).values_list(
+            "name", flat=True
+        )
+    ) == {"values-from-alice", "values-from-bob"}
+    assert set(
+        people.filter(attended_meetings_feature == "values-from-meeting-2").values_list(
+            "name", flat=True
+        )
+    ) == {"values-from-alice"}
+    assert set(
+        people.filter(attended_meetings_feature != "values-from-meeting-2").values_list(
+            "name", flat=True
+        )
+    ) == {"values-from-bob", "values-from-carol"}
 
     people_df = people_sheet.to_dataframe(features=["attended_meetings"])
     people_by_name = people_df.set_index("__lamindb_record_name__")
@@ -1889,6 +1916,7 @@ def test_record_feature_values_through_reads_reverse_links():
     meeting_2.delete(permanent=True)
     alice.delete(permanent=True)
     bob.delete(permanent=True)
+    carol.delete(permanent=True)
     unlinked.delete(permanent=True)
     meetings_sheet.delete(permanent=True)
     people_sheet.delete(permanent=True)
@@ -1898,6 +1926,105 @@ def test_record_feature_values_through_reads_reverse_links():
     required_people_schema.delete(permanent=True)
     attendees_feature.delete(permanent=True)
     attended_meetings_feature.delete(permanent=True)
+
+
+def test_record_feature_values_through_artifact_and_run():
+    commit_on_artifact = ln.Feature(name="vt-artifact-commit", dtype=ln.Record).save()
+    artifacts_feature = ln.Feature(
+        name="vt-artifacts",
+        dtype=list[ln.Artifact],
+        values_through=commit_on_artifact,
+    ).save()
+    commit_on_run = ln.Feature(name="vt-run-commit", dtype=ln.Record).save()
+    runs_feature = ln.Feature(
+        name="vt-runs", dtype=list[ln.Run], values_through=commit_on_run
+    ).save()
+    schema = ln.Schema(
+        features=[
+            artifacts_feature.with_config(optional=True),
+            runs_feature.with_config(optional=True),
+        ],
+        name="vt-commits-schema",
+    ).save()
+    sheet = ln.Record(name="vt-commits-sheet", is_type=True, schema=schema).save()
+    linked = ln.Record(name="vt-commit-linked", type=sheet).save()
+    unlinked = ln.Record(name="vt-commit-unlinked", type=sheet).save()
+    keyed = ln.Artifact.from_dataframe(
+        pd.DataFrame({"x": [1]}), key="vt-artifact-keyed.parquet"
+    ).save()
+    unkeyed = ln.Artifact.from_dataframe(
+        pd.DataFrame({"x": [2]}), description="vt-unkeyed"
+    ).save()
+    transform = ln.Transform(key="vt-run-transform").save()
+    run = ln.Run(transform, name="vt-run").save()
+    try:
+        assert unkeyed.key is None
+        keyed.features.add_values({commit_on_artifact: linked})
+        unkeyed.features.add_values({commit_on_artifact: linked})
+        run.features.add_values({commit_on_run: linked})
+        run.refresh_from_db()
+
+        assert (
+            ln.models.ArtifactRecord.filter(
+                record=linked, feature=commit_on_artifact
+            ).count()
+            == 2
+        )
+        assert (
+            ln.models.RecordArtifact.filter(
+                record=linked, feature=artifacts_feature
+            ).count()
+            == 0
+        )
+        assert (
+            ln.models.RunRecord.filter(record=linked, feature=commit_on_run).count()
+            == 1
+        )
+
+        expected_artifacts = [keyed.key, unkeyed.uid]
+        expected_runs = [run.started_at]
+        assert linked.features.get_values()["vt-artifacts"] == expected_artifacts
+        assert linked.features["vt-artifacts"] == expected_artifacts
+        assert linked.features.get_values()["vt-runs"] == expected_runs
+        assert linked.features["vt-runs"] == expected_runs
+        assert unlinked.features.get_values()["vt-artifacts"] == []
+        assert unlinked.features["vt-runs"] == []
+        described = linked.describe(return_str=True)
+        assert "vt-artifacts" in described
+        assert "vt-runs" in described
+
+        frame = ln.Record.filter(type=sheet).to_dataframe(include="features")
+        by_name = frame.set_index("__lamindb_record_name__")
+        assert (
+            list(by_name.loc["vt-commit-linked", "vt-artifacts"]) == expected_artifacts
+        )
+        assert list(by_name.loc["vt-commit-unlinked", "vt-artifacts"]) == []
+        assert list(by_name.loc["vt-commit-linked", "vt-runs"]) == expected_runs
+        assert list(by_name.loc["vt-commit-unlinked", "vt-runs"]) == []
+
+        commits = ln.Record.filter(type=sheet)
+        assert commits.filter(artifacts_feature.is_null(True)).count() == 1
+        assert commits.filter(artifacts_feature.is_null(False)).get() == linked
+        assert commits.filter(runs_feature.is_null()).get() == unlinked
+        assert commits.filter(runs_feature.is_null(False)).get() == linked
+        assert commits.filter(artifacts_feature == keyed).get() == linked
+        assert commits.filter(artifacts_feature == unkeyed).get() == linked
+        assert commits.filter(artifacts_feature == keyed.key).get() == linked
+        assert commits.filter(runs_feature == run).get() == linked
+        assert commits.filter(artifacts_feature != keyed).get() == unlinked
+    finally:
+        keyed.delete(permanent=True)
+        unkeyed.delete(permanent=True)
+        run.delete(permanent=True)
+        transform.delete(permanent=True)
+        linked.delete(permanent=True)
+        unlinked.delete(permanent=True)
+        sheet.delete(permanent=True)
+        schema.delete(permanent=True)
+        artifacts_feature.delete(permanent=True)
+        commit_on_artifact.delete(permanent=True)
+        runs_feature.delete(permanent=True)
+        commit_on_run.delete(permanent=True)
 
 
 def test_record_feature_values_through_scalar_to_list_relation():

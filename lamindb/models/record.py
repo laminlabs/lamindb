@@ -563,6 +563,43 @@ def _feature_value_from_mapped_record_field(
     return value
 
 
+def _reverse_values_through_link(
+    feature: Feature,
+) -> tuple[type[BaseSQLRecord], str, str] | None:
+    """Return how a reverse `values_through` feature is stored.
+
+    The tuple is `(link_model, host_field, label_attr)`.
+    `host_field` is the link column holding the record on screen.
+    `label_attr` is the related record, artifact, or run.
+
+    Record links live on `RecordRecord` (`value` is the record on screen).
+    Artifact and Run links live on the annotation link (`record` is the record
+    on screen).
+    """
+    dtype_str = feature._dtype_str
+    if not dtype_str:
+        return None
+    parsed = parse_dtype(dtype_str)
+    if len(parsed) != 1:
+        return None
+    registry = parsed[0].get("registry_str")
+    if registry == "Record":
+        return RecordRecord, "value_id", "record"
+    if registry == "Artifact":
+        return ArtifactRecord, "record_id", "artifact"
+    if registry == "Run":
+        return RunRecord, "record_id", "run"
+    return None
+
+
+def _reverse_link_label(related: Any, field_name: str) -> Any:
+    """Label for a linked record, using `uid` when the dtype field is blank."""
+    value = getattr(related, field_name)
+    if value is None or (isinstance(value, str) and value.strip() == ""):
+        uid = getattr(related, "uid", None)
+        if isinstance(uid, str) and uid.strip() != "":
+            return uid
+    return value
 def _backward_link_fields(registry: str) -> tuple[type[SQLRecord], str, str] | None:
     """Link model, related-object field, and field that stores this record.
 
@@ -602,6 +639,8 @@ def _backward_related_objects(
 def _feature_value_from_backward_record_links(
     record: Record, feature: Feature, source_feature: Feature
 ) -> Any:
+    spec = _reverse_values_through_link(feature)
+    if spec is None:
     parsed_target = parse_dtype(feature._dtype_str)
     if len(parsed_target) != 1:
         return None
@@ -615,7 +654,24 @@ def _feature_value_from_backward_record_links(
         "Run",
     }:
         return None
+    link_model, host_field, label_attr = spec
+    parsed_target = parse_dtype(feature._dtype_str)
     target_field = parsed_target[0]["field_str"]
+    links = (
+        link_model.objects.using(record._state.db)
+        .filter(feature_id=source_feature.id, **{host_field: record.id})
+        .select_related(label_attr)
+        .order_by("id")
+    )
+    values = []
+    for link in links:
+        related = getattr(link, label_attr)
+        if related is None:
+            continue
+        label = _reverse_link_label(related, target_field)
+        if label is not None:
+            values.append(label)
+    if (feature.dtype_as_str or "").startswith("list["):
     values = [
         getattr(related, target_field)
         for related in _backward_related_objects(record, feature, source_feature)
