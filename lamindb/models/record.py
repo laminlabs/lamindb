@@ -563,70 +563,26 @@ def _feature_value_from_mapped_record_field(
     return value
 
 
-def _reverse_values_through_link(
-    feature: Feature,
-) -> tuple[type[BaseSQLRecord], str, str] | None:
-    """Return how a reverse `values_through` feature is stored.
-
-    The tuple is `(link_model, host_field, label_attr)`.
-    `host_field` is the link column holding the record on screen.
-    `label_attr` is the related record, artifact, or run.
-
-    Record links live on `RecordRecord` (`value` is the record on screen).
-    Artifact and Run links live on the annotation link (`record` is the record
-    on screen).
-    """
-    dtype_str = feature._dtype_str
-    if not dtype_str:
-        return None
-    parsed = parse_dtype(dtype_str)
-    if len(parsed) != 1:
-        return None
-    registry = parsed[0].get("registry_str")
-    if registry == "Record":
-        return RecordRecord, "value_id", "record"
-    if registry == "Artifact":
-        return ArtifactRecord, "record_id", "artifact"
-    if registry == "Run":
-        return RunRecord, "record_id", "run"
-    return None
-
-
-def _reverse_link_label(related: Any, field_name: str) -> Any:
-    """Label for a linked record, using `uid` when the dtype field is blank."""
-    value = getattr(related, field_name)
-    if value is None or (isinstance(value, str) and value.strip() == ""):
-        uid = getattr(related, "uid", None)
-        if isinstance(uid, str) and uid.strip() != "":
-            return uid
-    return value
-def _backward_link_fields(registry: str) -> tuple[type[SQLRecord], str, str] | None:
+def _backward_link_fields(registry: str) -> tuple[type[SQLRecord], str, str]:
     """Link model, related-object field, and field that stores this record.
 
     `books.values_through=author` stores `RecordRecord(record=book, feature=author, value=author)`.
     `coverage_report.values_through=commit_hash16` stores
     `ArtifactRecord(artifact=report, feature=commit_hash16, record=commit)`.
     """
-    if registry == "Record":
-        return RecordRecord, "record", "value"
-    if registry == "Artifact":
-        return ArtifactRecord, "artifact", "record"
-    if registry == "Run":
-        return RunRecord, "run", "record"
-    return None
+    return {
+        "Record": (RecordRecord, "record", "value"),
+        "Artifact": (ArtifactRecord, "artifact", "record"),
+        "Run": (RunRecord, "run", "record"),
+    }[registry]
 
 
 def _backward_related_objects(
     record: Record, feature: Feature, source_feature: Feature
 ) -> list[SQLRecord]:
     """Objects that point at `record` through `source_feature`."""
-    parsed_target = parse_dtype(feature._dtype_str)
-    if len(parsed_target) != 1:
-        return []
-    link_fields = _backward_link_fields(parsed_target[0].get("registry_str"))
-    if link_fields is None:
-        return []
-    link_model, related_field, host_field = link_fields
+    registry = parse_dtype(feature._dtype_str)[0]["registry_str"]
+    link_model, related_field, host_field = _backward_link_fields(registry)
     links = (
         link_model.objects.using(record._state.db)
         .filter(feature_id=source_feature.id, **{f"{host_field}_id": record.id})
@@ -636,54 +592,26 @@ def _backward_related_objects(
     return [getattr(link, related_field) for link in links]
 
 
+def _backward_label(related: Any, field_name: str) -> Any:
+    """Dtype field of a linked object, or its uid when that field is blank."""
+    value = getattr(related, field_name)
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return related.uid
+    return value
+
+
 def _feature_value_from_backward_record_links(
     record: Record, feature: Feature, source_feature: Feature
 ) -> Any:
-    spec = _reverse_values_through_link(feature)
-    if spec is None:
-    parsed_target = parse_dtype(feature._dtype_str)
-    if len(parsed_target) != 1:
-        return None
-    registry = parsed_target[0].get("registry_str")
-    if registry not in {"Record", "Artifact", "Run"}:
-        return None
-    parsed_source = parse_dtype(source_feature._dtype_str)
-    if len(parsed_source) != 1 or parsed_source[0].get("registry_str") not in {
-        "Record",
-        "Artifact",
-        "Run",
-    }:
-        return None
-    link_model, host_field, label_attr = spec
-    parsed_target = parse_dtype(feature._dtype_str)
-    target_field = parsed_target[0]["field_str"]
-    links = (
-        link_model.objects.using(record._state.db)
-        .filter(feature_id=source_feature.id, **{host_field: record.id})
-        .select_related(label_attr)
-        .order_by("id")
-    )
-    values = []
-    for link in links:
-        related = getattr(link, label_attr)
-        if related is None:
-            continue
-        label = _reverse_link_label(related, target_field)
-        if label is not None:
-            values.append(label)
-    if (feature.dtype_as_str or "").startswith("list["):
-    values = [
-        getattr(related, target_field)
-        for related in _backward_related_objects(record, feature, source_feature)
-    ]
-    values = [value for value in values if value is not None]
-    if feature.dtype_as_str.startswith("list[cat"):
+    related_objects = _backward_related_objects(record, feature, source_feature)
+    dtype_str = feature.dtype_as_str or ""
+    if not related_objects:
+        return [] if dtype_str.startswith("list[cat") else None
+    field_name = parse_dtype(feature._dtype_str)[0]["field_str"]
+    values = [_backward_label(related, field_name) for related in related_objects]
+    if dtype_str.startswith("list[cat"):
         return values
-    if len(values) == 0:
-        return None
-    if len(values) == 1:
-        return values[0]
-    return set(values)
+    return values[0]
 
 
 def inject_index_into_feature_dict(record: Record, dictionary: dict[str, Any]) -> None:
@@ -973,43 +901,16 @@ def move_schema_index_column_to_dataframe_index(
     return df
 
 
-def _resolve_backward_label(item: Any, *, model: type[SQLRecord], feature: Feature):
-    if isinstance(item, model):
-        return item
-    if isinstance(item, str):
-        # Record relations are addressed by name. Artifact and Run use the dtype field.
-        if model is Record:
-            return Record.get(name=item)
-        parsed = parse_dtype(feature._dtype_str)
-        field = parsed[0]["field_str"] if parsed else model._name_field
-        return model.get(**{field: item})
-    if model is Record:
-        return item
-    raise ValidationError(
-        f"Cannot write backward feature '{feature.name}' from {type(item).__name__}. "
-        f"Expected {model.__name__}."
-    )
+def _labels_from_backward_value(value: Any) -> list:
+    """Label objects for a reverse `values_through` value.
 
-
-def _labels_from_backward_value(
-    value: Any, *, model: type[SQLRecord], feature: Feature
-) -> list:
-    """Normalize a reverse `values_through` payload to label objects."""
+    Validation resolves strings to records before this runs.
+    """
     if value is None:
         return []
-    if isinstance(value, model) or isinstance(value, str):
-        items = [value]
-    else:
-        try:
-            items = list(value)
-        except TypeError as error:
-            raise ValidationError(
-                f"Cannot write backward feature '{feature.name}' from "
-                f"{type(value).__name__}. Expected {model.__name__}."
-            ) from error
-    return [
-        _resolve_backward_label(item, model=model, feature=feature) for item in items
-    ]
+    if isinstance(value, SQLRecord):
+        return [value]
+    return list(value)
 
 
 def apply_inverted_values_through_writes(
@@ -1029,19 +930,9 @@ def apply_inverted_values_through_writes(
 
     db = host._state.db
     for derived_feature, source_feature, value in writes:
-        parsed = parse_dtype(derived_feature._dtype_str or "")
-        registry = parsed[0].get("registry_str") if len(parsed) == 1 else None
-        model = {"Record": Record, "Artifact": Artifact, "Run": Run}.get(registry)
-        link_fields = _backward_link_fields(registry) if registry else None
-        if model is None or link_fields is None:
-            raise ValidationError(
-                f"Cannot write backward feature '{derived_feature.name}' "
-                f"with dtype {derived_feature.dtype_as_str!r}."
-            )
-        link_model, related_field, host_field = link_fields
-        related_labels = _labels_from_backward_value(
-            value, model=model, feature=derived_feature
-        )
+        registry = parse_dtype(derived_feature._dtype_str)[0]["registry_str"]
+        link_model, related_field, host_field = _backward_link_fields(registry)
+        related_labels = _labels_from_backward_value(value)
         desired_ids = {related.id for related in related_labels}
         existing = link_model.objects.using(db).filter(
             feature_id=source_feature.id, **{f"{host_field}_id": host.id}

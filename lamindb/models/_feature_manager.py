@@ -470,16 +470,9 @@ def get_categoricals_sqlite(
             if hasattr(link, "feature_id") and link.feature_id is not None:
                 feature = Feature.objects.using(self._state.db).get(id=link.feature_id)
                 dtype_str = feature._dtype_str
-                parsed = parse_dtype(dtype_str)[0]
-                feature_field = parsed["field_str"]
+                feature_field = parse_dtype(dtype_str)[0]["field_str"]
                 link_attr = get_link_attr(link, self)
                 label = getattr(link, link_attr)
-                # Annotation links such as ArtifactRecord are visible from the
-                # record, but the feature belongs to the artifact or run.
-                # Reverse values_through reads those links separately.
-                registry = parsed.get("registry")
-                if isinstance(registry, type) and not isinstance(label, registry):
-                    continue
                 if hasattr(label, "branch_id"):
                     if label.branch_id not in get_default_branch_ids(db=self._state.db):
                         continue
@@ -1060,67 +1053,53 @@ def _filter_reverse_values_through_clause(
 ) -> BasicQuerySet | None:
     """Filter records by a reverse `values_through` feature.
 
-    Links are stored under the source feature. Record values use `RecordRecord`.
-    Artifact and Run values use the annotation link, where `record` is the
-    record being filtered.
+    Links are stored under the source feature. `RecordRecord.value` is the
+    record on screen. Artifact and Run annotation links store it in `record`.
     """
     from lamindb.models.record import (
         Record,
-        _reverse_values_through_link,
+        _backward_link_fields,
         get_feature_values_through_source_uid,
     )
 
     source_uid = get_feature_values_through_source_uid(feature)
     if source_uid is None or concrete_model(queryset.model) is not Record:
         return None
-    spec = _reverse_values_through_link(feature)
-    if spec is None:
-        return None
-    link_model, host_field, label_attr = spec
+    parsed = parse_dtype(feature._dtype_str)[0]
+    link_model, related_field, host_field = _backward_link_fields(
+        parsed["registry_str"]
+    )
     source = Feature.objects.using(feature._state.db).get(uid=source_uid)
 
-    def linked_record_ids(**extra: Any):
+    def record_ids(**extra: Any):
         return (
             link_model.objects.using(queryset.db)
             .filter(feature=source, **extra)
-            .values(host_field)
+            .values(f"{host_field}_id")
         )
 
     if comparator == "__isnull":
-        if not isinstance(value, bool):
-            raise TypeError("Feature.is_null() expects a bool value.")
-        linked = Subquery(linked_record_ids())
+        linked = Subquery(record_ids())
         if value:
             return queryset.exclude(id__in=linked)
         return queryset.filter(id__in=linked)
-
     if isinstance(value, str):
-        parsed = parse_dtype(feature._dtype_str)[0]
         field_name = parsed["field"].field.name
-        if comparator in {"__startswith", "__contains"}:
-            logger.important(
-                f"currently not supporting `{comparator}`, using `__icontains` instead"
-            )
-            comparator = "__icontains"
-        label_registry = parsed["registry"]
-        labels = label_registry.connect(queryset.db).filter(
-            **{f"{field_name}{comparator}": value}
+        labels = (
+            parsed["registry"]
+            .connect(queryset.db)
+            .filter(**{f"{field_name}{comparator}": value})
         )
         if len(labels) == 0:
             raise DoesNotExist(
-                f"Did not find a {label_registry.__name__} matching "
+                f"Did not find a {parsed['registry'].__name__} matching "
                 f"`{field_name}{comparator}={value}`"
             )
-        if len(labels) == 1:
-            extra = {label_attr: labels[0]}
-        else:
-            extra = {f"{label_attr}__in": labels}
-        return queryset.filter(id__in=Subquery(linked_record_ids(**extra)))
-
-    if isinstance(value, SQLRecord):
         return queryset.filter(
-            id__in=Subquery(linked_record_ids(**{label_attr: value}))
+            id__in=Subquery(record_ids(**{f"{related_field}__in": labels}))
         )
+    if isinstance(value, SQLRecord):
+        return queryset.filter(id__in=Subquery(record_ids(**{related_field: value})))
     raise NotImplementedError
 
 
@@ -2757,11 +2736,9 @@ class FeatureManager:
                     source_feature = Feature.objects.using(self._host._state.db).get(
                         uid=source_uid
                     )
-                    related = _backward_related_objects(
+                    dictionary[ident] = _backward_related_objects(
                         self._host, feature, source_feature
                     )
-                    # A reverse values_through feature is always list[Record].
-                    dictionary[ident] = [link.record for link in links]
                     continue
             if not feature.dtype_as_str.startswith(("cat", "list[cat")):
                 json_values = (

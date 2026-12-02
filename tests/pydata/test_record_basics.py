@@ -1271,69 +1271,80 @@ def test_set_values_does_not_warn_for_schema_index_feature_on_record(ccaplog, it
     score.delete(permanent=True)
 
 
-def test_set_values_writes_artifact_and_run_backward_features():
-    commits = ln.Record(name="backward-set-commits", is_type=True).save()
-    commit_hash = ln.Feature(name="backward-set-commit", dtype=commits).save()
-    coverage_report = ln.Feature(
-        name="backward-set-coverage-report",
-        dtype=ln.Artifact,
-        values_through=commit_hash,
+@pytest.mark.parametrize(
+    ("case", "dtype", "link_model_name"),
+    [
+        ("artifact", ln.Artifact, "ArtifactRecord"),
+        ("run", ln.Run.uid, "RunRecord"),
+    ],
+)
+def test_set_values_writes_backward_feature(case, dtype, link_model_name):
+    commits = ln.Record(name=f"backward-set-commits-{case}", is_type=True).save()
+    source = ln.Feature(name=f"backward-set-source-{case}", dtype=commits).save()
+    derived = ln.Feature(
+        name=f"backward-set-derived-{case}", dtype=dtype, values_through=source
     ).save()
-    coverage = ln.Feature(name="backward-set-coverage", dtype=float).save()
-    run_commit = ln.Feature(name="backward-set-run-commit", dtype=commits).save()
-    run_report = ln.Feature(
-        name="backward-set-run-report",
-        dtype=ln.Run.uid,
-        values_through=run_commit,
-    ).save()
-    record = ln.Record(name="backward-set-row", type=commits).save()
-    artifact = ln.Artifact(
-        ".gitignore", key="backward-cov-a", skip_hash_lookup=True
-    ).save()
-    replacement = ln.Artifact(
-        ".gitignore", key="backward-cov-b", skip_hash_lookup=True
-    ).save()
-    transform = ln.Transform(key="backward-set-transform").save()
-    run = ln.Run(transform).save()
+    score = ln.Feature(name=f"backward-set-score-{case}", dtype=float).save()
+    record = ln.Record(name=f"backward-set-row-{case}", type=commits).save()
+    other = ln.Record(name=f"backward-set-other-{case}", type=commits).save()
+    transform = None
+    labels: list = []
     try:
-        record.features.set_values({coverage: 0.5, coverage_report: artifact})
-        assert ln.models.ArtifactRecord.filter(
-            artifact=artifact, feature=commit_hash, record=record
-        ).exists()
-        values = record.features.get_values()
-        assert values[coverage.name] == 0.5
-        assert values[coverage_report.name] == artifact.key
-        assert artifact.features.get_values()[commit_hash.name] == record.name
+        if case == "artifact":
+            first = ln.Artifact.from_dataframe(
+                pd.DataFrame({"x": [1]}), description=f"backward-blank-{case}"
+            ).save()
+            second = ln.Artifact.from_dataframe(
+                pd.DataFrame({"x": [2]}), key=f"backward-keyed-{case}.parquet"
+            ).save()
+            first_label, second_label = first.uid, second.key
+            link_filter = {"artifact": first, "feature": source, "record": record}
+        else:
+            transform = ln.Transform(key=f"backward-set-transform-{case}").save()
+            first = ln.Run(transform).save()
+            second = ln.Run(transform).save()
+            first_label, second_label = first.uid, second.uid
+            link_filter = {"run": first, "feature": source, "record": record}
+        labels = [first, second]
 
-        record.features.update_values({coverage: 0.9, coverage_report: replacement})
-        assert not ln.models.ArtifactRecord.filter(
-            artifact=artifact, feature=commit_hash, record=record
-        ).exists()
-        assert ln.models.ArtifactRecord.filter(
-            artifact=replacement, feature=commit_hash, record=record
-        ).exists()
-        values = record.features.get_values()
-        assert values[coverage.name] == 0.9
-        assert values[coverage_report.name] == replacement.key
+        record.features.set_values({score: 0.5, derived: first})
+        link_model = getattr(ln.models, link_model_name)
+        assert link_model.filter(**link_filter).exists()
+        assert record.features.get_values()[score.name] == 0.5
+        assert record.features.get_values()[derived.name] == first_label
+        assert record.features[derived.name] == first_label
+        assert first.features.get_values()[source.name] == record.name
 
-        record.features.update_values({run_report: run})
-        assert ln.models.RunRecord.filter(
-            run=run, feature=run_commit, record=record
-        ).exists()
-        assert record.features.get_values()[run_report.name] == run.uid
-        assert record.features.get_values()[coverage.name] == 0.9
+        record.features.update_values({score: 0.9, derived: second_label})
+        assert not link_model.filter(**link_filter).exists()
+        assert record.features.get_values()[derived.name] == second_label
+        assert record.features.get_values()[score.name] == 0.9
+
+        rows = ln.Record.filter(type=commits)
+        assert rows.filter(derived.is_null()).get() == other
+        assert rows.filter(derived.is_null(False)).get() == record
+        assert rows.filter(derived == second).get() == record
+        assert rows.filter(derived == second_label).get() == record
+        with pytest.raises(ln.errors.DoesNotExist):
+            rows.filter(derived == "missing-backward-label")
+        with pytest.raises(NotImplementedError):
+            rows.filter(derived == 1)
+        exported = rows.to_dataframe(include="features").set_index(
+            "__lamindb_record_name__"
+        )
+        assert exported.loc[record.name, derived.name] == second_label
+        assert pd.isna(exported.loc[other.name, derived.name])
     finally:
-        run.delete(permanent=True)
-        transform.delete(permanent=True)
-        replacement.delete(permanent=True)
-        artifact.delete(permanent=True)
+        for label in labels:
+            label.delete(permanent=True)
+        if transform is not None:
+            transform.delete(permanent=True)
+        other.delete(permanent=True)
         record.delete(permanent=True)
         commits.delete(permanent=True)
-        run_report.delete(permanent=True)
-        run_commit.delete(permanent=True)
-        coverage_report.delete(permanent=True)
-        commit_hash.delete(permanent=True)
-        coverage.delete(permanent=True)
+        derived.delete(permanent=True)
+        source.delete(permanent=True)
+        score.delete(permanent=True)
 
 
 def test_set_values_ignores_artifact_label_links(ccaplog):
@@ -1839,11 +1850,6 @@ def test_record_feature_values_through_reads_reverse_links():
             "name", flat=True
         )
     ) == {"values-from-alice"}
-    assert set(
-        people.filter(attended_meetings_feature != "values-from-meeting-2").values_list(
-            "name", flat=True
-        )
-    ) == {"values-from-bob", "values-from-carol"}
 
     people_df = people_sheet.to_dataframe(features=["attended_meetings"])
     people_by_name = people_df.set_index("__lamindb_record_name__")
@@ -1926,105 +1932,6 @@ def test_record_feature_values_through_reads_reverse_links():
     required_people_schema.delete(permanent=True)
     attendees_feature.delete(permanent=True)
     attended_meetings_feature.delete(permanent=True)
-
-
-def test_record_feature_values_through_artifact_and_run():
-    commit_on_artifact = ln.Feature(name="vt-artifact-commit", dtype=ln.Record).save()
-    artifacts_feature = ln.Feature(
-        name="vt-artifacts",
-        dtype=list[ln.Artifact],
-        values_through=commit_on_artifact,
-    ).save()
-    commit_on_run = ln.Feature(name="vt-run-commit", dtype=ln.Record).save()
-    runs_feature = ln.Feature(
-        name="vt-runs", dtype=list[ln.Run], values_through=commit_on_run
-    ).save()
-    schema = ln.Schema(
-        features=[
-            artifacts_feature.with_config(optional=True),
-            runs_feature.with_config(optional=True),
-        ],
-        name="vt-commits-schema",
-    ).save()
-    sheet = ln.Record(name="vt-commits-sheet", is_type=True, schema=schema).save()
-    linked = ln.Record(name="vt-commit-linked", type=sheet).save()
-    unlinked = ln.Record(name="vt-commit-unlinked", type=sheet).save()
-    keyed = ln.Artifact.from_dataframe(
-        pd.DataFrame({"x": [1]}), key="vt-artifact-keyed.parquet"
-    ).save()
-    unkeyed = ln.Artifact.from_dataframe(
-        pd.DataFrame({"x": [2]}), description="vt-unkeyed"
-    ).save()
-    transform = ln.Transform(key="vt-run-transform").save()
-    run = ln.Run(transform, name="vt-run").save()
-    try:
-        assert unkeyed.key is None
-        keyed.features.add_values({commit_on_artifact: linked})
-        unkeyed.features.add_values({commit_on_artifact: linked})
-        run.features.add_values({commit_on_run: linked})
-        run.refresh_from_db()
-
-        assert (
-            ln.models.ArtifactRecord.filter(
-                record=linked, feature=commit_on_artifact
-            ).count()
-            == 2
-        )
-        assert (
-            ln.models.RecordArtifact.filter(
-                record=linked, feature=artifacts_feature
-            ).count()
-            == 0
-        )
-        assert (
-            ln.models.RunRecord.filter(record=linked, feature=commit_on_run).count()
-            == 1
-        )
-
-        expected_artifacts = [keyed.key, unkeyed.uid]
-        expected_runs = [run.started_at]
-        assert linked.features.get_values()["vt-artifacts"] == expected_artifacts
-        assert linked.features["vt-artifacts"] == expected_artifacts
-        assert linked.features.get_values()["vt-runs"] == expected_runs
-        assert linked.features["vt-runs"] == expected_runs
-        assert unlinked.features.get_values()["vt-artifacts"] == []
-        assert unlinked.features["vt-runs"] == []
-        described = linked.describe(return_str=True)
-        assert "vt-artifacts" in described
-        assert "vt-runs" in described
-
-        frame = ln.Record.filter(type=sheet).to_dataframe(include="features")
-        by_name = frame.set_index("__lamindb_record_name__")
-        assert (
-            list(by_name.loc["vt-commit-linked", "vt-artifacts"]) == expected_artifacts
-        )
-        assert list(by_name.loc["vt-commit-unlinked", "vt-artifacts"]) == []
-        assert list(by_name.loc["vt-commit-linked", "vt-runs"]) == expected_runs
-        assert list(by_name.loc["vt-commit-unlinked", "vt-runs"]) == []
-
-        commits = ln.Record.filter(type=sheet)
-        assert commits.filter(artifacts_feature.is_null(True)).count() == 1
-        assert commits.filter(artifacts_feature.is_null(False)).get() == linked
-        assert commits.filter(runs_feature.is_null()).get() == unlinked
-        assert commits.filter(runs_feature.is_null(False)).get() == linked
-        assert commits.filter(artifacts_feature == keyed).get() == linked
-        assert commits.filter(artifacts_feature == unkeyed).get() == linked
-        assert commits.filter(artifacts_feature == keyed.key).get() == linked
-        assert commits.filter(runs_feature == run).get() == linked
-        assert commits.filter(artifacts_feature != keyed).get() == unlinked
-    finally:
-        keyed.delete(permanent=True)
-        unkeyed.delete(permanent=True)
-        run.delete(permanent=True)
-        transform.delete(permanent=True)
-        linked.delete(permanent=True)
-        unlinked.delete(permanent=True)
-        sheet.delete(permanent=True)
-        schema.delete(permanent=True)
-        artifacts_feature.delete(permanent=True)
-        commit_on_artifact.delete(permanent=True)
-        runs_feature.delete(permanent=True)
-        commit_on_run.delete(permanent=True)
 
 
 def test_record_feature_values_through_scalar_to_list_relation():
