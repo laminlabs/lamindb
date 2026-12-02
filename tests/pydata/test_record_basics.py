@@ -1271,6 +1271,102 @@ def test_set_values_does_not_warn_for_schema_index_feature_on_record(ccaplog, it
     score.delete(permanent=True)
 
 
+@pytest.mark.parametrize(
+    ("case", "dtype", "link_model_name"),
+    [
+        ("artifact", ln.Artifact, "ArtifactRecord"),
+        ("run", ln.Run.uid, "RunRecord"),
+    ],
+)
+def test_set_values_writes_backward_feature(case, dtype, link_model_name):
+    commits = ln.Record(name=f"backward-set-commits-{case}", is_type=True).save()
+    source = ln.Feature(name=f"backward-set-source-{case}", dtype=commits).save()
+    derived = ln.Feature(
+        name=f"backward-set-derived-{case}", dtype=dtype, values_through=source
+    ).save()
+    score = ln.Feature(name=f"backward-set-score-{case}", dtype=float).save()
+    record = ln.Record(name=f"backward-set-row-{case}", type=commits).save()
+    other = ln.Record(name=f"backward-set-other-{case}", type=commits).save()
+    transform = None
+    labels: list = []
+    try:
+        if case == "artifact":
+            first = ln.Artifact.from_dataframe(
+                pd.DataFrame({"x": [1]}), description=f"backward-blank-{case}"
+            ).save()
+            second = ln.Artifact.from_dataframe(
+                pd.DataFrame({"x": [2]}), key=f"backward-keyed-{case}.parquet"
+            ).save()
+            first_label, second_label = first.uid, second.key
+            link_filter = {"artifact": first, "feature": source, "record": record}
+        else:
+            transform = ln.Transform(key=f"backward-set-transform-{case}").save()
+            first = ln.Run(transform).save()
+            second = ln.Run(transform).save()
+            first_label, second_label = first.uid, second.uid
+            link_filter = {"run": first, "feature": source, "record": record}
+        labels = [first, second]
+
+        record.features.set_values({score: 0.5, derived: first})
+        link_model = getattr(ln.models, link_model_name)
+        assert link_model.filter(**link_filter).exists()
+        assert record.features.get_values()[score.name] == 0.5
+        assert record.features.get_values()[derived.name] == first_label
+        assert record.features[derived.name] == first_label
+        assert first.features.get_values()[source.name] == record.name
+
+        record.features.update_values({score: 0.9, derived: second_label})
+        assert not link_model.filter(**link_filter).exists()
+        assert record.features.get_values()[derived.name] == second_label
+        assert record.features.get_values()[score.name] == 0.9
+
+        rows = ln.Record.filter(type=commits)
+        assert rows.filter(derived.is_null()).get() == other
+        assert rows.filter(derived.is_null(False)).get() == record
+        assert rows.filter(derived == second).get() == record
+        assert rows.filter(derived == second_label).get() == record
+        with pytest.raises(ln.errors.DoesNotExist):
+            rows.filter(derived == "missing-backward-label")
+        with pytest.raises(NotImplementedError):
+            rows.filter(derived == 1)
+        exported = rows.to_dataframe(include="features").set_index(
+            "__lamindb_record_name__"
+        )
+        assert exported.loc[record.name, derived.name] == second_label
+        assert pd.isna(exported.loc[other.name, derived.name])
+    finally:
+        for label in labels:
+            label.delete(permanent=True)
+        if transform is not None:
+            transform.delete(permanent=True)
+        other.delete(permanent=True)
+        record.delete(permanent=True)
+        commits.delete(permanent=True)
+        derived.delete(permanent=True)
+        source.delete(permanent=True)
+        score.delete(permanent=True)
+
+
+def test_set_values_ignores_artifact_label_links(ccaplog):
+    labeled = ln.Record(name="artifact-label-type", is_type=True).save()
+    label_feature = ln.Feature(name="artifact-label-feature", dtype=labeled).save()
+    score = ln.Feature(name="artifact-label-score", dtype=float).save()
+    record = ln.Record(name="artifact-label-row", type=labeled).save()
+    artifact = ln.Artifact(".gitignore", key="artifact-label-link").save()
+    artifact.features.set_values({label_feature: record})
+    try:
+        ccaplog.clear()
+        record.features.set_values({score: 1.5})
+        assert f"no feature '{label_feature.name}' found on record" not in ccaplog.text
+        assert record.features.get_values()[score.name] == 1.5
+    finally:
+        artifact.delete(permanent=True)
+        record.delete(permanent=True)
+        labeled.delete(permanent=True)
+        label_feature.delete(permanent=True)
+        score.delete(permanent=True)
+
+
 def test_record_schema_index_with_name_feature_export():
     """Keep a regular name feature separate from the schema index on Record.name."""
     sample_id = ln.Feature(name="name_export_sample_id", dtype=str).save()
@@ -1689,6 +1785,7 @@ def test_record_feature_values_through_reads_reverse_links():
 
     alice = ln.Record(name="values-from-alice", type=people_sheet).save()
     bob = ln.Record(name="values-from-bob", type=people_sheet).save()
+    carol = ln.Record(name="values-from-carol", type=people_sheet).save()
     meeting_1 = ln.Record(
         name="values-from-meeting-1",
         type=meetings_sheet,
@@ -1732,6 +1829,27 @@ def test_record_feature_values_through_reads_reverse_links():
         ).count()
         == 0
     )
+    people = ln.Record.filter(type=people_sheet)
+    assert set(
+        people.filter(attended_meetings_feature.is_null()).values_list(
+            "name", flat=True
+        )
+    ) == {"values-from-carol"}
+    assert set(
+        people.filter(attended_meetings_feature.is_null(False)).values_list(
+            "name", flat=True
+        )
+    ) == {"values-from-alice", "values-from-bob"}
+    assert set(
+        people.filter(attended_meetings_feature == meeting_1).values_list(
+            "name", flat=True
+        )
+    ) == {"values-from-alice", "values-from-bob"}
+    assert set(
+        people.filter(attended_meetings_feature == "values-from-meeting-2").values_list(
+            "name", flat=True
+        )
+    ) == {"values-from-alice"}
 
     people_df = people_sheet.to_dataframe(features=["attended_meetings"])
     people_by_name = people_df.set_index("__lamindb_record_name__")
@@ -1804,6 +1922,7 @@ def test_record_feature_values_through_reads_reverse_links():
     meeting_2.delete(permanent=True)
     alice.delete(permanent=True)
     bob.delete(permanent=True)
+    carol.delete(permanent=True)
     unlinked.delete(permanent=True)
     meetings_sheet.delete(permanent=True)
     people_sheet.delete(permanent=True)

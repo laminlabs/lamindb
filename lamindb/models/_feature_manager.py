@@ -236,21 +236,39 @@ def _normalize_user_records_for_field_value(
     return _normalize_one(value)
 
 
+def _link_relation_annotates_host(rel: Any) -> bool:
+    """Whether this reverse relation is the annotated object, not the label.
+
+    `RecordArtifact.record` is the annotated record and `value` is the artifact.
+    `ArtifactRecord.record` is the label on an artifact. Both foreign keys are
+    named `record_id`, so filtering every `record_id` treats the artifact's
+    feature as a feature of the record.
+    """
+    field_name = rel.field.name
+    if field_name == "value":
+        return False
+    field_names = {field.name for field in rel.related_model._meta.fields}
+    if "value" not in field_names and field_name in {"record", "ulabel"}:
+        return False
+    return True
+
+
 def _host_feature_objects_from_links(host: Any) -> list[Feature]:
     """Features that annotate `host`, identified by link rows rather than name."""
     host_db = host._state.db
     host_id = host.id
     if host_id is None:
         return []
-    host_field = f"{get_registry_name(host).lower()}_id"
     feature_ids: set[int] = set()
     for rel in host._meta.related_objects:
         link_model = rel.related_model
-        if not hasattr(link_model, "feature_id") or not hasattr(link_model, host_field):
+        if not hasattr(link_model, "feature_id"):
+            continue
+        if not _link_relation_annotates_host(rel):
             continue
         feature_ids.update(
             link_model.objects.using(host_db)
-            .filter(**{host_field: host_id})
+            .filter(**{rel.field.attname: host_id})
             .values_list("feature_id", flat=True)
         )
     json_values = getattr(host, "json_values", None)
@@ -439,7 +457,15 @@ def get_categoricals_sqlite(
         if hasattr(links, "order_by"):
             links = links.order_by("pk")
         for link in links:
-            if link.__class__.__name__ == "RecordJson":
+            link_name = link.__class__.__name__
+            if link_name == "RecordJson":
+                continue
+            # ArtifactRecord and RunRecord point at this record as a label.
+            # The feature belongs to the artifact or run. Postgres skips these
+            # link models when the host is a record; SQLite has to do the same.
+            if get_registry_name(self) == "Record" and not link_name.startswith(
+                "Record"
+            ):
                 continue
             if hasattr(link, "feature_id") and link.feature_id is not None:
                 feature = Feature.objects.using(self._state.db).get(id=link.feature_id)
@@ -1019,6 +1045,64 @@ def _json_temporal_lookup_value(value: Any, dtype_str: str, feature_name: str) -
     return converted
 
 
+def _filter_reverse_values_through_clause(
+    queryset: BasicQuerySet,
+    feature: Feature,
+    comparator: str,
+    value: Any,
+) -> BasicQuerySet | None:
+    """Filter records by a reverse `values_through` feature.
+
+    Links are stored under the source feature. `RecordRecord.value` is the
+    record on screen. Artifact and Run annotation links store it in `record`.
+    """
+    from lamindb.models.record import (
+        Record,
+        _backward_link_fields,
+        get_feature_values_through_source_uid,
+    )
+
+    source_uid = get_feature_values_through_source_uid(feature)
+    if source_uid is None or concrete_model(queryset.model) is not Record:
+        return None
+    parsed = parse_dtype(feature._dtype_str)[0]
+    link_model, related_field, host_field = _backward_link_fields(
+        parsed["registry_str"]
+    )
+    source = Feature.objects.using(feature._state.db).get(uid=source_uid)
+
+    def record_ids(**extra: Any):
+        return (
+            link_model.objects.using(queryset.db)
+            .filter(feature=source, **extra)
+            .values(f"{host_field}_id")
+        )
+
+    if comparator == "__isnull":
+        linked = Subquery(record_ids())
+        if value:
+            return queryset.exclude(id__in=linked)
+        return queryset.filter(id__in=linked)
+    if isinstance(value, str):
+        field_name = parsed["field"].field.name
+        labels = (
+            parsed["registry"]
+            .connect(queryset.db)
+            .filter(**{f"{field_name}{comparator}": value})
+        )
+        if len(labels) == 0:
+            raise DoesNotExist(
+                f"Did not find a {parsed['registry'].__name__} matching "
+                f"`{field_name}{comparator}={value}`"
+            )
+        return queryset.filter(
+            id__in=Subquery(record_ids(**{f"{related_field}__in": labels}))
+        )
+    if isinstance(value, SQLRecord):
+        return queryset.filter(id__in=Subquery(record_ids(**{related_field: value})))
+    raise NotImplementedError
+
+
 def _filter_one_feature_clause(
     queryset: BasicQuerySet,
     feature: Feature,
@@ -1028,6 +1112,12 @@ def _filter_one_feature_clause(
     from lamindb.models import Artifact
     from lamindb.models.record import Record, RecordJson
     from lamindb.models.run import Run
+
+    reverse_queryset = _filter_reverse_values_through_clause(
+        queryset, feature, comparator, value
+    )
+    if reverse_queryset is not None:
+        return reverse_queryset
 
     model = concrete_model(queryset.model)
     dtype_str = feature._dtype_str
@@ -2628,7 +2718,7 @@ class FeatureManager:
                 continue
             if host_name == "record":
                 from .record import (
-                    RecordRecord,
+                    _backward_related_objects,
                     get_feature_sqlrecord_field,
                     get_feature_values_through_source_uid,
                 )
@@ -2643,14 +2733,12 @@ class FeatureManager:
                     continue
                 source_uid = get_feature_values_through_source_uid(feature)
                 if source_uid is not None:
-                    links = (
-                        RecordRecord.objects.using(self._host._state.db)
-                        .filter(feature__uid=source_uid, value_id=self._host.id)
-                        .select_related("record")
-                        .order_by("id")
+                    source_feature = Feature.objects.using(self._host._state.db).get(
+                        uid=source_uid
                     )
-                    # A reverse values_through feature is always list[Record].
-                    dictionary[ident] = [link.record for link in links]
+                    dictionary[ident] = _backward_related_objects(
+                        self._host, feature, source_feature
+                    )
                     continue
             if not feature.dtype_as_str.startswith(("cat", "list[cat")):
                 json_values = (
