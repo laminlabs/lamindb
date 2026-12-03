@@ -155,7 +155,7 @@ def install_ci(session, group):
         )
         run(session, "uv pip install --system s3fs==2026.9.0")  # check the upper bound
     elif group == "biology":
-        extras += "fcs"
+        extras += "fcs,lance"
         run(session, "uv pip install --system ipywidgets")
     elif group == "faq":
         extras += "zarr_v2"
