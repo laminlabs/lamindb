@@ -178,7 +178,7 @@ import lamindb as ln
 ln.setup.settings
 ```
 
-This returns a {class}`~lamindb.setup.core.SetupSettings` object.
+This returns a {class}`~lamindb_setup.core.SetupSettings` object.
 
 ### Manage the cache directory
 
@@ -295,7 +295,7 @@ ln.setup.settings.instance.db
 #> sqlite:///path-to-sqlite
 ```
 
-If the default storage is in the cloud, the SQLite file is cached in the local cache directory ({attr}`~lamindb.setup.core.StorageSettings.cache_dir`):
+If the default storage is in the cloud, the SQLite file is cached in the local cache directory ({attr}`~lamindb_setup.core.StorageSettings.cache_dir`):
 
 ```python
 ln.setup.settings.storage.cache_dir

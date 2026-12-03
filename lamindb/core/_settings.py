@@ -230,7 +230,7 @@ class Settings:
     def local_storage(self) -> StorageSettings:
         """An additional local default storage (a path to its root).
 
-        Is only available if :attr:`~lamindb.setup.core.InstanceSettings.keep_artifacts_local` is enabled.
+        Is only available if :attr:`~lamindb_setup.core.InstanceSettings.keep_artifacts_local` is enabled.
 
         Guide: :doc:`faq/keep-artifacts-local`
         """
