@@ -145,7 +145,7 @@ For evertyhing else, see the submodules below.
 
 # ruff: noqa: I001
 # denote a release candidate for 0.1.0 with 0.1rc1, 0.1a1, 0.1b1, etc.
-__version__ = "2.13a1"
+__version__ = "2.13.0"
 # Keep in sync with skills/lamindb/SKILL.md metadata.version. Reinstall with: uvx library-skills --skill lamindb
 __skill_version__ = "1.3"
 
