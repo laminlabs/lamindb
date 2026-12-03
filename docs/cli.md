@@ -50,7 +50,7 @@ Options:
   --help          Show this message and exit.
 ```
 
-→ Python/R alternative: create a database object via {class}`~lamindb.DB` or set the default database of your Python/R session via {func}`~lamindb.connect`
+→ Py/R alternative: create a database object via {class}`~lamindb.DB` or set the default database of your Python/R session via {func}`~lamindb.connect`
 
 ### info
 
@@ -68,7 +68,7 @@ Options:
   --help    Show this message and exit.
 ```
 
-→ Python/R alternative: {func}`~lamindb.setup.settings`
+→ Py/R alternative: {data}`~lamindb_setup.settings`
 
 ### init
 
@@ -118,7 +118,7 @@ Options:
   --help          Show this message and exit.
 ```
 
-→ Python/R alternative: {func}`~lamindb.setup.init`
+→ Py/R alternative: {func}`~lamindb_setup.init`
 
 ### disconnect
 
@@ -145,7 +145,7 @@ Options:
   --help  Show this message and exit.
 ```
 
-→ Python/R alternative: {func}`~lamindb.setup.disconnect`
+→ Py/R alternative: {func}`~lamindb_setup.disconnect`
 
 ## Save, load, create & delete
 
@@ -257,7 +257,7 @@ Options:
   --help                          Show this message and exit.
 ```
 
-→ Python/R alternative: {class}`~lamindb.Artifact` and {class}`~lamindb.Transform`
+→ Py/R alternative: {class}`~lamindb.Artifact` and {class}`~lamindb.Transform`
 
 ### load
 
@@ -310,7 +310,7 @@ Options:
   --help                Show this message and exit.
 ```
 
-→ Python/R alternative: {func}`~lamindb.Artifact.load`, no equivalent for transforms
+→ Py/R alternative: {func}`~lamindb.Artifact.load`, no equivalent for transforms
 
 ### create
 
@@ -336,7 +336,7 @@ Options:
   --help  Show this message and exit.
 ```
 
-→ Python/R alternative: {class}`~lamindb.Branch` and {class}`~lamindb.Project`.
+→ Py/R alternative: {class}`~lamindb.Branch` and {class}`~lamindb.Project`.
 
 ### delete
 
@@ -378,7 +378,7 @@ Options:
   --help       Show this message and exit.
 ```
 
-→ Python/R alternative: {meth}`~lamindb.models.SQLRecord.delete` and {func}`~lamindb.setup.delete`
+→ Py/R alternative: {meth}`~lamindb.models.SQLRecord.delete` and {func}`~lamindb_setup.delete`
 
 ## Describe, update, annotate & list
 
@@ -422,7 +422,7 @@ Options:
   --help                Show this message and exit.
 ```
 
-→ Python/R alternative: {meth}`~lamindb.Artifact.describe`
+→ Py/R alternative: {meth}`~lamindb.Artifact.describe`
 
 ### annotate
 
@@ -483,7 +483,7 @@ Options:
   --help           Show this message and exit.
 ```
 
-→ Python/R alternative: `artifact.features.add_values()` via {meth}`~lamindb.models.FeatureManager.add_values`, `artifact.projects.add()`, `artifact.ulabels.add()`, `artifact.records.add()`, ... via {meth}`~lamindb.models.RelatedManager.add`, and `artifact.version_tag = \"1.0\"; artifact.save()` for version tags.
+→ Py/R alternative: `artifact.features.add_values()` via {meth}`~lamindb.models.FeatureManager.add_values`, `artifact.projects.add()`, `artifact.ulabels.add()`, `artifact.records.add()`, ... via {meth}`~lamindb.models.RelatedManager.add`, and `artifact.version_tag = \"1.0\"; artifact.save()` for version tags.
 
 ### update
 
@@ -570,7 +570,7 @@ Options:
   --help                 Show this message and exit.
 ```
 
-→ Python/R alternative: {meth}`~lamindb.Branch.to_dataframe()`
+→ Py/R alternative: {meth}`~lamindb.Branch.to_dataframe()`
 
 ## Manage changes
 
@@ -621,7 +621,7 @@ Options:
   --help        Show this message and exit.
 ```
 
-→ Python/R alternative: {attr}`~lamindb.setup.core.SetupSettings.branch` and {attr}`~lamindb.setup.core.SetupSettings.space`
+→ Py/R alternative: {attr}`~lamindb_setup.core.SetupSettings.branch` and {attr}`~lamindb_setup.core.SetupSettings.space`
 
 ### merge
 
@@ -648,7 +648,7 @@ Options:
   --help  Show this message and exit.
 ```
 
-→ Python/R alternative: {func}`~lamindb.setup.merge`
+→ Py/R alternative: {func}`~lamindb_setup.merge`
 
 ## Manage schemas
 
@@ -780,7 +780,7 @@ Commands:
   cursor     Start or resume tracking a Cursor IDE Agent session in LaminDB.
 ```
 
-→ Python/R alternative: {func}`~lamindb.track` and {func}`~lamindb.finish` for (non-shell) scripts or notebooks
+→ Py/R alternative: {func}`~lamindb.track` and {func}`~lamindb.finish` for (non-shell) scripts or notebooks
 
 ### finish
 
@@ -797,7 +797,7 @@ Options:
   --help  Show this message and exit.
 ```
 
-→ Python/R alternative: {func}`~lamindb.finish` for (non-shell) scripts or notebooks
+→ Py/R alternative: {func}`~lamindb.finish` for (non-shell) scripts or notebooks
 
 ## Administer
 
@@ -807,11 +807,11 @@ Manage development, cache, modules, branch, space, mount, and run settings.
 
 Get or set the following settings:
 
-- `dev-dir` → development directory {attr}`~lamindb.setup.core.SetupSettings.dev_dir`
-- `cache-dir` → cache directory {attr}`~lamindb.setup.core.SetupSettings.cache_dir`
-- `modules` → environment schema modules {attr}`~lamindb.setup.core.SetupSettings.modules`
-- `branch` → current {attr}`~lamindb.setup.core.SetupSettings.branch`
-- `space` → current {attr}`~lamindb.setup.core.SetupSettings.space`
+- `dev-dir` → development directory {attr}`~lamindb_setup.core.SetupSettings.dev_dir`
+- `cache-dir` → cache directory {attr}`~lamindb_setup.core.SetupSettings.cache_dir`
+- `modules` → environment schema modules {attr}`~lamindb_setup.core.SetupSettings.modules`
+- `branch` → current {attr}`~lamindb_setup.core.SetupSettings.branch`
+- `space` → current {attr}`~lamindb_setup.core.SetupSettings.space`
 - `mount` → read-only mounts of storage locations, used by `lamin run` to read inputs in place
 - `run-where` → default place for `lamin run` (overridden by `$LAMIN_RUN_WHERE` and `--where`)
 - `run-access` → default access methods for inputs of `lamin run` (overridden by `$LAMIN_RUN_ACCESS` and `--access`)
@@ -869,7 +869,7 @@ Commands:
   run-where   Get or set where `lamin run` runs by default.
 ```
 
-→ Python/R alternative: {attr}`~lamindb.setup.core.SetupSettings.dev_dir`, {attr}`~lamindb.setup.core.SetupSettings.cache_dir`, {attr}`~lamindb.setup.core.SetupSettings.modules`, {attr}`~lamindb.setup.core.SetupSettings.branch`, and {attr}`~lamindb.setup.core.SetupSettings.space`
+→ Py/R alternative: {attr}`~lamindb_setup.core.SetupSettings.dev_dir`, {attr}`~lamindb_setup.core.SetupSettings.cache_dir`, {attr}`~lamindb_setup.core.SetupSettings.modules`, {attr}`~lamindb_setup.core.SetupSettings.branch`, and {attr}`~lamindb_setup.core.SetupSettings.space`
 
 ### migrate
 
@@ -920,7 +920,7 @@ Commands:
   sync      Sync an object to the current database.
 ```
 
-→ Python/R alternative: {func}`~lamindb.core.sync`
+→ Py/R alternative: {func}`~lamindb.core.sync`
 
 Use `lamin io snapshot` to create an SQLite snapshot of the current database:
 
@@ -963,7 +963,7 @@ Commands:
   notion  Sync from Notion.
 ```
 
-→ Python/R alternative: {func}`~lamindb.integrations.notion.sync_objects_from_notion`
+→ Py/R alternative: {func}`~lamindb.integrations.notion.sync_objects_from_notion`
 
 ## Authenticate
 
@@ -986,7 +986,7 @@ Options:
   --help  Show this message and exit.
 ```
 
-→ Python/R alternative: {func}`~lamindb.setup.login`
+→ Py/R alternative: {func}`~lamindb_setup.login`
 
 ### logout
 
@@ -1145,7 +1145,7 @@ Options:
   --help                          Show this message and exit.
 ```
 
-→ Python/R alternative: no equivalent
+→ Py/R alternative: no equivalent
 
 ### hub
 
