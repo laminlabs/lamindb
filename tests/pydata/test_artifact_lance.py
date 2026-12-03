@@ -220,6 +220,18 @@ def test_lance_open_and_add_reject_bad_calls_and_pin_missing_version():
             artifact.delete(permanent=True)
 
 
+def test_lance_property_is_deprecated():
+    artifact = ln.Artifact.from_dataframe(
+        _cells(["T cell"]), key="lance/deprecated-alias.lance"
+    ).save()
+    try:
+        with pytest.warns(DeprecationWarning, match="Use via.lance instead of lance"):
+            assert artifact.lance.open().count_rows() == 1
+        assert repr(artifact.via.lance) == "LanceAccessor(lance/deprecated-alias.lance)"
+    finally:
+        artifact.delete(permanent=True)
+
+
 def test_lance_suffix_from_format_dict():
     from lamindb.core.storage.objects import infer_suffix
 

@@ -195,6 +195,7 @@ if TYPE_CHECKING:
         BackedAccessor,
         SpatialDataAccessor,
     )
+    from ..core.storage._lance import LanceAccessor
     from ..core.storage.types import ScverseDataStructures
     from ._label_manager import LabelManager
     from .block import ArtifactBlock
@@ -220,6 +221,7 @@ else:
     AnnDataAccessor = Any
     BackedAccessor = Any
     SpatialDataAccessor = Any
+    LanceAccessor = Any
     ScverseDataStructures = Any
     LabelManager = Any
     ArtifactBlock = Any
@@ -1813,6 +1815,17 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
                 revised = artifact.via.lance.add_columns({"score": "n_genes * 2"})
         """
         return ViaAccessor(self)
+
+    # Never released. Pre-release callers only; remove soon.
+    @property
+    @deprecated("via.lance")
+    def lance(self) -> LanceAccessor:
+        """LanceDB table for this `.lance` artifact.
+
+        .. deprecated::
+           Use `.via.lance`.
+        """
+        return self.via.lance
 
     id: int = models.AutoField(primary_key=True)
     """Internal id, valid only in one DB instance."""
