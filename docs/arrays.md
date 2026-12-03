@@ -214,6 +214,11 @@ backed
 backed.storage
 ```
 
+```python tags=["hide-cell"]
+# `.lance` folders use a virtual key, so they live in `.lamindb` and block instance deletion.
+ln.Artifact.filter(suffix=".lance").delete(permanent=True)
+```
+
 ```bash tags=["hide-cell"]
 lamin delete --force test-arrays
 ```
