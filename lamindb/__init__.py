@@ -90,15 +90,17 @@ Define features & schemas to validate artifacts & records.
 Operational metadata
 ====================
 
+Manage projects, storage locations, branching, permissions, references, and users.
+
 .. autosummary::
    :toctree: .
 
    Project
    Storage
-   User
    Branch
    Space
    Reference
+   User
 
 Utilities
 =========
@@ -120,6 +122,7 @@ Developer API
 =============
 
 For setting up LaminDB instances, configuring your environment, and managing data migrations, see :mod:`lamindb_setup`.
+For evertyhing else, see the submodules below.
 
 .. toctree::
    :maxdepth: 1
