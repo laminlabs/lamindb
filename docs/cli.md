@@ -1041,7 +1041,9 @@ A process holds one AWS identity and one GCS token, so `credentials` serves
 inputs in argument order until one needs other credentials than an earlier one;
 that input falls through to the next allowed method. Mounts and presigned URLs
 carry per-location authorization, so allow one of them when inputs live in
-storage locations with different credentials.
+storage locations with different credentials. For Hub-managed S3 paths, lamin
+reuses one credential set when Hub resolves them to the same managed root;
+sharing a bucket or an artifact storage root alone is not sufficient.
 
 Environment variables are fixed when the target starts. For long runs on s3, pass
 `--credentials-via file`: lamin writes an AWS credentials file, refreshes it from
@@ -1050,7 +1052,8 @@ which helps tools that re-read it. AWS SDKs (boto3, aws cli) cache what they
 read, so use `--credentials-via process` for them instead: `AWS_CONFIG_FILE` then
 names a profile whose `credential_process` runs lamin to fetch fresh credentials
 whenever the SDK needs them. Tools with their own S3 client that read neither
-need `env`, or a mount (`lamin settings mount`).
+need `env`, or a mount (`lamin settings mount`). Refreshable delivery requires
+the S3 inputs to share one credential root.
 
 ```
 lamin run --access mount,presigned samtools -- view lamin://acme/data/artifact/key/a.bam
@@ -1103,9 +1106,10 @@ Options:
                                   (path in a mount or local storage), `cache`
                                   (path in the cache, downloading),
                                   `presigned` (https URL), `credentials`
-                                  (storage URL plus credentials). Defaults to
-                                  $LAMIN_RUN_ACCESS, then `lamin settings run-
-                                  access`, then mount,cache.
+                                  (storage URL plus credentials; reuses AWS
+                                  credentials for the same Hub-managed root).
+                                  Defaults to $LAMIN_RUN_ACCESS, then `lamin
+                                  settings run-access`, then mount,cache.
   --presign-expiry INTEGER RANGE  Seconds a presigned URL stays valid. Only
                                   when --access allows presigned.  [default:
                                   3600; x>=1]
