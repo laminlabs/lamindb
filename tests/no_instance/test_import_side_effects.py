@@ -157,11 +157,11 @@ def test_deprecated_core_exceptions():
     assert any(issubclass(warning.category, DeprecationWarning) for warning in w)
 
 
-def test_setup_shim_imports():
-    """lamindb.setup.core, .errors and .types are thin re-export shims."""
-    import lamindb.setup.core  # noqa: F401
-    import lamindb.setup.errors  # noqa: F401
-    import lamindb.setup.types  # noqa: F401
+def test_setup_submodule_imports():
+    """lamindb_setup.core, .errors and .types import as the setup package."""
+    import lamindb_setup.core  # noqa: F401
+    import lamindb_setup.errors  # noqa: F401
+    import lamindb_setup.types  # noqa: F401
 
 
 def test_core_storage_types_import():
