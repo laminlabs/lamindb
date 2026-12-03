@@ -7,6 +7,11 @@ Array accessors
 .. autoclass:: SpatialDataAccessor
 .. autoclass:: BackedAccessor
 
+Format-specific libraries
+-------------------------
+
+.. autoclass:: ViaAccessor
+
 LanceDB tables
 --------------
 
@@ -26,6 +31,7 @@ if TYPE_CHECKING:
     from ._lance import LanceAccessor
     from ._spatialdata_accessor import SpatialDataAccessor
     from ._tiledbsoma import save_tiledbsoma_experiment
+    from ._via import ViaAccessor
     from .objects import infer_suffix, write_to_disk
 
 
@@ -37,6 +43,7 @@ __all__ = [
     "SpatialDataAccessor",
     "UPath",
     "VALID_SUFFIXES",
+    "ViaAccessor",
     "delete_storage",
     "infer_filesystem",
     "infer_suffix",
@@ -50,6 +57,7 @@ _LAZY_EXPORTS = frozenset(
         "BackedAccessor",
         "LanceAccessor",
         "SpatialDataAccessor",
+        "ViaAccessor",
         "infer_suffix",
         "save_tiledbsoma_experiment",
         "write_to_disk",
@@ -68,6 +76,8 @@ def __getattr__(name: str) -> Any:
         from ._backed_access import BackedAccessor as attr
     elif name == "LanceAccessor":
         from ._lance import LanceAccessor as attr
+    elif name == "ViaAccessor":
+        from ._via import ViaAccessor as attr
     elif name == "SpatialDataAccessor":
         from ._spatialdata_accessor import SpatialDataAccessor as attr
     elif name == "save_tiledbsoma_experiment":

@@ -57,7 +57,7 @@ from ..core._compat import (
     with_package_obj,
 )
 from ..core._settings import settings
-from ..core.storage._lance import LanceAccessor
+from ..core.storage._via import ViaAccessor
 from ..errors import (
     FieldValidationError,
     IntegrityError,
@@ -1528,8 +1528,9 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             Create an artifact from a `DataFrame`.
         :meth:`~lamindb.Artifact.from_lance`
             Create an artifact from a `.lance` directory.
-        :attr:`~lamindb.Artifact.lance`
-            Read a `.lance` artifact and save a new version after adding rows or columns.
+        :attr:`~lamindb.Artifact.via`
+            Format-specific accessors. `.lance` reads a `.lance` artifact and
+            saves a new version after adding rows or columns.
         :meth:`~lamindb.Artifact.from_anndata`
             Create an artifact from an `AnnData`.
         :meth:`~lamindb.Artifact.from_spatialdata`
@@ -1789,29 +1790,29 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         return LabelManager(self)
 
     @property
-    def lance(self) -> LanceAccessor:
-        """LanceDB table for this `.lance` artifact.
+    def via(self) -> ViaAccessor:
+        """Access this artifact through a format-specific library.
 
-        :meth:`~lamindb.core.storage.LanceAccessor.open` reads the version pinned on
-        this artifact. :meth:`~lamindb.core.storage.LanceAccessor.add` appends rows
-        and :meth:`~lamindb.core.storage.LanceAccessor.add_columns` adds columns.
-        Both save a new artifact version and leave this one pinned.
+        Libraries that only some artifacts support live here.
+        :attr:`~lamindb.core.storage.ViaAccessor.lance` is the LanceDB table for
+        a `.lance` artifact. Other accessors, for libraries such as Icechunk,
+        will live here too.
 
         Examples:
 
             Open the pinned Lance version::
 
-                table = artifact.lance.open()
+                table = artifact.via.lance.open()
 
             Append rows::
 
-                revised = artifact.lance.add(new_rows)
+                revised = artifact.via.lance.add(new_rows)
 
             Add a column::
 
-                revised = artifact.lance.add_columns({"score": "n_genes * 2"})
+                revised = artifact.via.lance.add_columns({"score": "n_genes * 2"})
         """
-        return LanceAccessor(self)
+        return ViaAccessor(self)
 
     id: int = models.AutoField(primary_key=True)
     """Internal id, valid only in one DB instance."""
@@ -2653,7 +2654,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             Store the same dataframe as one LanceDB table::
 
                 artifact = ln.Artifact.from_dataframe(df, key="examples/dataset1.lance").save()
-                artifact.lance.open()
+                artifact.via.lance.open()
 
             With validation and annotation::
 
@@ -2808,8 +2809,9 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
 
         Registers the directory and opens it once to record the row count and
         the current Lance version. Read the table with
-        :meth:`~lamindb.core.storage.LanceAccessor.open`. On S3, AWS credentials are read
-        from the path when the table is opened.
+        :meth:`~lamindb.core.storage.LanceAccessor.open` through
+        `artifact.via.lance`. On S3, AWS credentials are read from the path
+        when the table is opened.
 
         Support for validating columns will be added soon. Use
         :meth:`~lamindb.Artifact.from_dataframe` to validate columns for now.
@@ -2828,7 +2830,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             artifact = ln.Artifact.from_lance(
                 "s3://mybucket/table.lance", description="a LanceDB table"
             ).save()
-            artifact.lance.open()
+            artifact.via.lance.open()
         """
         if not isinstance(path, (str, Path, UPath)) or UPath(path).suffix != ".lance":
             raise ValueError("Pass a path to a .lance directory.")
@@ -3453,6 +3455,8 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         - `tiledbsoma` (`.tiledbsoma`)
         - generic arrays (`.h5`, `.zarr`)
 
+        A `.lance` artifact opens with `artifact.via.lance.open()`.
+
         Args:
             mode: can be `"r"` or `"w"` (write mode) for `tiledbsoma` stores,
                 `"r"` or `"r+"` for `AnnData` or `SpatialData` `zarr` stores,
@@ -3510,7 +3514,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         if self._overwrite_versions and not self.is_latest:
             raise ValueError(OUTDATED_ARTIFACT_FILES_OVERWRITTEN_MSG)
         if self.suffix == ".lance":
-            raise ValueError("Use artifact.lance.open() to open a .lance artifact.")
+            raise ValueError("Use artifact.via.lance.open() to open a .lance artifact.")
         # all hdf5 suffixes including gzipped
         h5_suffixes = [".h5", ".hdf5", ".h5ad"]
         h5_gz_suffixes = []
@@ -3651,7 +3655,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         if self._overwrite_versions and not self.is_latest:
             raise ValueError(OUTDATED_ARTIFACT_FILES_OVERWRITTEN_MSG)
         if self.suffix == ".lance" and self.otype != "DataFrame":
-            raise ValueError("Use artifact.lance.open() to open a .lance artifact.")
+            raise ValueError("Use artifact.via.lance.open() to open a .lance artifact.")
 
         if hasattr(self, "_memory_rep") and self._memory_rep is not None:
             access_memory = self._memory_rep
