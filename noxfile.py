@@ -515,7 +515,7 @@ def clidocs(session):
                     help_string = normalize_help_usage(help_string)
                     help_docstring = help_dict["docstring"]
 
-                    pyr_alt_delimiter = "→ Python/R alternative:"
+                    pyr_alt_delimiter = "→ Py/R alternative:"
 
                     if pyr_alt_delimiter in help_docstring:
                         help_docstring, pyr_alt_string = help_docstring.split(

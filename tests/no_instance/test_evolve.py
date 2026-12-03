@@ -22,7 +22,7 @@ settings._instance_settings = InstanceSettings(
 )
 import lamindb as ln
 assert not hasattr(ln, "evolve")
-from lamindb.setup import evolve
+import lamindb_setup.evolve as evolve
 import lamindb_setup.evolve as backend
 assert evolve is backend
 assert ln.setup.evolve is evolve

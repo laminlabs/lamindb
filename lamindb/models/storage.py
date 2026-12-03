@@ -56,7 +56,7 @@ class Storage(SQLRecord, TracksRun, TracksUpdates):
     See Also:
         :attr:`lamindb.core.Settings.storage`
             Current default storage location of your compute session for writing artifacts.
-        :attr:`~lamindb.setup.core.StorageSettings`
+        :class:`~lamindb_setup.core.StorageSettings`
             Storage settings.
         :doc:`faq/keep-artifacts-local`
             Avoid storing artifacts in the cloud, but keep them on local infrastructure.
