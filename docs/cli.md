@@ -25,7 +25,6 @@ This command updates your local configuration to target the specified instance:
 all subsequent CLI commands and Python/R sessions will auto-connect to this instance.
 
 You can pass a slug (`account/name`) or URL (`https://lamin.ai/account/name`).
-Pass `--use-proxy-db` to connect through the database proxy specified in the hub.
 
 ```
 # set a default database for the current directory (recommended)
@@ -34,8 +33,6 @@ lamin connect laminlabs/cellxgene --here
 lamin connect laminlabs/cellxgene
 # use a URL instead of a slug
 lamin connect https://lamin.ai/laminlabs/cellxgene
-# connect through the database proxy specified in the hub
-lamin connect laminlabs/cellxgene --use-proxy-db
 ```
 
 Options:
@@ -650,40 +647,40 @@ Options:
 
 → Py/R alternative: {func}`~lamindb_setup.merge`
 
-## Manage schemas
-
 ### evolve
 
-Manage schema plans, migrations, and repairs.
+Manage schema evolutions for datasets.
 
 Use a plan file to describe the schema you want. Validate it offline, then compare
 it with a development instance before applying it. Replace `account/dev` with
-your instance slug.
+your LaminDB instance slug.
 
 Examples:
 
 ```bash
-# Create a plan, edit its declarations, and validate it offline
+# create a plan, edit its declarations, and validate it offline
 lamin evolve init samples --output-dir plans
 lamin evolve validate plans/plan_samples.py
 
-# Preview changes or rehearse the plan's data migrations
+# preview changes or rehearse the plan's data migrations
 lamin evolve plan plans/plan_samples.py -i account/dev
 lamin evolve plan plans/plan_samples.py -i account/dev --preview-migrations
 
-# After committing and pushing the plan, apply it and check for remaining changes
+# after committing and pushing the plan, apply it and check for remaining changes
 lamin evolve apply plans/plan_samples.py -i account/dev
 lamin evolve plan plans/plan_samples.py -i account/dev --fail-on-diff
 
-# Preview a repair for dangling objects
+# preview a repair for dangling objects
 lamin evolve repair dangling -i account/dev --dry-run
 
-# Write a Markdown report for the plans and instances in lamin_schemas.yml
+# write a Markdown report for the plans and instances in lamin_schemas.yml
 lamin evolve ci plan --config lamin_schemas.yml --output schema-report.md
 ```
 
 For all options on a command, run it with `--help`, for example
 `lamin evolve apply --help`.
+
+Py/R alternative: {mod}`~lamindb_setup.evolve`
 
 Options:
 
@@ -873,7 +870,7 @@ Commands:
 
 ### migrate
 
-Manage database schema migrations.
+Manage migrations of the SQL database.
 
 Options:
 
