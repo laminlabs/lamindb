@@ -45,8 +45,9 @@ def test_lance_table_roundtrip_filter_schema_and_versions(tmp_path: Path):
         assert list(loaded["n_genes"]) == [0, 1, 2]
         with pytest.raises(ValueError, match="lance.open"):
             artifact.open()
-        assert repr(artifact.lance) == "LanceAccessor(lance/cells.lance)"
-        table = artifact.lance.open()
+        assert repr(artifact.via) == "ViaAccessor(lance/cells.lance)"
+        assert repr(artifact.via.lance) == "LanceAccessor(lance/cells.lance)"
+        table = artifact.via.lance.open()
         filtered = (
             table.search()
             .where("cell_type IS NOT NULL", prefilter=True)
@@ -67,7 +68,7 @@ def test_lance_table_roundtrip_filter_schema_and_versions(tmp_path: Path):
         assert from_path.uid != artifact.uid
         assert from_path.suffix == ".lance"
         assert from_path.n_observations == 3
-        table = from_path.lance.open()
+        table = from_path.via.lance.open()
         assert table.count_rows() == 3
         from lamindb.core.storage._lance import lance_version
 
@@ -90,7 +91,7 @@ def test_lance_table_roundtrip_filter_schema_and_versions(tmp_path: Path):
         assert revised._single_path_across_versions is True
         assert artifact._single_path_across_versions is True
         assert not artifact.is_latest
-        assert revised.lance.open().count_rows() == 2
+        assert revised.via.lance.open().count_rows() == 2
         with pytest.raises(ValueError, match="overwritten"):
             artifact.open()
 
@@ -100,8 +101,8 @@ def test_lance_table_roundtrip_filter_schema_and_versions(tmp_path: Path):
         collection = ln.Collection([revised, other], key="lance/release").save()
         with pytest.raises(ValueError, match="separate tables"):
             collection.open()
-        assert revised.lance.open().count_rows() == 2
-        assert other.lance.open().count_rows() == 1
+        assert revised.via.lance.open().count_rows() == 2
+        assert other.via.lance.open().count_rows() == 1
     finally:
         if collection is not None:
             collection.delete(permanent=True)
@@ -116,7 +117,7 @@ def test_lance_add_keeps_one_directory_and_pins_versions():
     ).save()
     revised = None
     try:
-        revised = artifact.lance.add(_cells(["B cell"]))
+        revised = artifact.via.lance.add(_cells(["B cell"]))
         artifact.refresh_from_db()
 
         assert revised.path == artifact.path
@@ -126,16 +127,16 @@ def test_lance_add_keeps_one_directory_and_pins_versions():
         assert revised.n_observations == 2
         assert artifact._single_path_across_versions
         assert revised._single_path_across_versions
-        assert artifact.lance.open().count_rows() == 1
-        assert revised.lance.open().count_rows() == 2
+        assert artifact.via.lance.open().count_rows() == 1
+        assert revised.via.lance.open().count_rows() == 2
         with pytest.raises(ValueError, match="overwritten"):
             artifact.open()
 
-        again = revised.lance.add(_cells(["NK cell"]))
+        again = revised.via.lance.add(_cells(["NK cell"]))
         revised.refresh_from_db()
         assert again.path == revised.path
-        assert again.lance.open().count_rows() == 3
-        assert revised.lance.open().count_rows() == 2
+        assert again.via.lance.open().count_rows() == 3
+        assert revised.via.lance.open().count_rows() == 2
         again.delete(permanent=True)
         revised = None
     finally:
@@ -152,15 +153,15 @@ def test_lance_add_columns_pins_the_previous_schema():
     ).save()
     revised = None
     try:
-        revised = artifact.lance.add_columns({"score": "n_genes * 2"})
+        revised = artifact.via.lance.add_columns({"score": "n_genes * 2"})
         artifact.refresh_from_db()
 
         assert revised.path == artifact.path
         assert revised.is_latest
         assert not artifact.is_latest
         assert revised.n_observations == 1
-        previous = artifact.lance.open().to_arrow()
-        current = revised.lance.open().to_arrow()
+        previous = artifact.via.lance.open().to_arrow()
+        current = revised.via.lance.open().to_arrow()
         assert "score" not in previous.column_names
         assert current.column("score").to_pylist() == [0]
     finally:
@@ -177,10 +178,10 @@ def test_lance_open_and_add_reject_bad_calls_and_pin_missing_version():
         _cells(["parquet"]), key="lance/not-lance.parquet"
     ).save()
     try:
-        with pytest.raises(ValueError, match="artifact.lance"):
-            parquet.lance.open()
-        with pytest.raises(ValueError, match="artifact.lance"):
-            parquet.lance.add(_cells(["B cell"]))
+        with pytest.raises(ValueError, match="artifact.via.lance"):
+            parquet.via.lance.open()
+        with pytest.raises(ValueError, match="artifact.via.lance"):
+            parquet.via.lance.add(_cells(["B cell"]))
     finally:
         parquet.delete(permanent=True)
 
@@ -190,7 +191,7 @@ def test_lance_open_and_add_reject_bad_calls_and_pin_missing_version():
         skip_hash_lookup=True,
     )
     with pytest.raises(ValueError, match="Save the artifact"):
-        unsaved.lance.add(_cells(["B cell"]))
+        unsaved.via.lance.add(_cells(["B cell"]))
 
     artifact = ln.Artifact.from_dataframe(
         _cells(["unpinned"]), key="lance/unpinned.lance"
@@ -203,20 +204,32 @@ def test_lance_open_and_add_reject_bad_calls_and_pin_missing_version():
         artifact.save()
         assert lance_version(artifact) is None
 
-        revised = artifact.lance.add(_cells(["B cell"]))
+        revised = artifact.via.lance.add(_cells(["B cell"]))
         artifact.refresh_from_db()
         pinned = lance_version(artifact)
         assert pinned is not None
         assert pinned != lance_version(revised)
-        assert artifact.lance.open().count_rows() == 1
-        assert revised.lance.open(version=pinned).count_rows() == 1
+        assert artifact.via.lance.open().count_rows() == 1
+        assert revised.via.lance.open(version=pinned).count_rows() == 1
         with pytest.raises(ValueError, match="latest"):
-            artifact.lance.add(_cells(["NK cell"]))
+            artifact.via.lance.add(_cells(["NK cell"]))
     finally:
         if revised is not None:
             revised.delete(permanent=True)
         elif artifact is not None:
             artifact.delete(permanent=True)
+
+
+def test_lance_property_is_deprecated():
+    artifact = ln.Artifact.from_dataframe(
+        _cells(["T cell"]), key="lance/deprecated-alias.lance"
+    ).save()
+    try:
+        with pytest.warns(DeprecationWarning, match="Use via.lance instead of lance"):
+            assert artifact.lance.open().count_rows() == 1
+        assert repr(artifact.via.lance) == "LanceAccessor(lance/deprecated-alias.lance)"
+    finally:
+        artifact.delete(permanent=True)
 
 
 def test_lance_suffix_from_format_dict():
@@ -236,8 +249,8 @@ def test_lance_from_polars_frame_and_lazyframe():
     try:
         assert eager.n_observations == 2
         assert lazy.n_observations == 2
-        assert eager.lance.open().count_rows() == 2
-        assert lazy.lance.open().count_rows() == 2
+        assert eager.via.lance.open().count_rows() == 2
+        assert lazy.via.lance.open().count_rows() == 2
     finally:
         lazy.delete(permanent=True)
         eager.delete(permanent=True)
@@ -405,8 +418,8 @@ def test_lance_save_keeps_fragments_and_pins_manifest_hash(
         assert not list(stored.rglob("*.tmp"))
         assert lance_version(revised) == local_version
         assert lance_version(artifact) != lance_version(revised)
-        assert artifact.lance.open().count_rows() == 1
-        assert revised.lance.open().count_rows() == 2
+        assert artifact.via.lance.open().count_rows() == 1
+        assert revised.via.lance.open().count_rows() == 2
 
         manifest = lance_manifest_path(stored, lance_version(artifact))
         _, digest, _ = hash_file(Path(manifest))
@@ -461,7 +474,7 @@ def test_lance_save_of_older_copy_keeps_remote_fragment(tmp_path: Path):
             for path in stored.rglob("*")
             if path.is_file()
         }
-        revised = artifact.lance.add(_cells(["B cell"]))
+        revised = artifact.via.lance.add(_cells(["B cell"]))
         artifact.refresh_from_db()
         remote_only = {
             path.relative_to(stored).as_posix()
@@ -480,8 +493,8 @@ def test_lance_save_of_older_copy_keeps_remote_fragment(tmp_path: Path):
         assert ln.Artifact.filter(key=key).count() == versions
         for relative in remote_only:
             assert (stored / relative).is_file()
-        assert artifact.lance.open().count_rows() == 1
-        assert revised.lance.open().count_rows() == 2
+        assert artifact.via.lance.open().count_rows() == 1
+        assert revised.via.lance.open().count_rows() == 2
     finally:
         if revised is not None:
             revised.delete(permanent=True)

@@ -191,7 +191,7 @@ collection.append(batch)  # batch is an artifact
 :::::{tab-item} Lance
 
 ```python
-artifact.lance.add(batch)  # batch is a pyarrow dataset
+artifact.via.lance.add(batch)  # batch is a pyarrow dataset
 ```
 
 :::::
@@ -212,7 +212,7 @@ collection.schema.add(feature)
 :::::{tab-item} Lance
 
 ```python
-artifact.lance.add_columns({"QC_PASS": "CAST(NULL AS BOOLEAN)"})
+artifact.via.lance.add_columns({"QC_PASS": "CAST(NULL AS BOOLEAN)"})
 ```
 
 :::::
