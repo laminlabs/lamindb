@@ -68,10 +68,10 @@ Data transformations and their executions.
    Transform
    Run
 
-Records, labels, features & schemas
-===================================
+Records and schema metadata
+===========================
 
-Manage flexible records, e.g., for samples or donors, and create simple labels.
+Manage flexible metadata records, e.g., for samples or donors, and create labels.
 
 .. autosummary::
    :toctree: .
@@ -87,8 +87,8 @@ Define features & schemas to validate artifacts & records.
    Feature
    Schema
 
-Managing operations
-===================
+Operational metadata
+====================
 
 .. autosummary::
    :toctree: .
@@ -100,8 +100,8 @@ Managing operations
    Space
    Reference
 
-Basic utilities
-===============
+Utilities
+=========
 
 Connecting, viewing database content, accessing settings & run context.
 
@@ -125,18 +125,18 @@ Curators and integrations
    curators
    integrations
 
-Examples, errors & setup
-========================
+Developer API
+=============
+
+Examples and error library.
 
 .. autosummary::
    :toctree: .
 
    examples
    errors
-   setup
 
-Developer API
-=============
+Base, core, and models library.
 
 .. autosummary::
    :toctree: .
@@ -144,6 +144,14 @@ Developer API
    base
    core
    models
+
+Setting up a LaminDB instance and configuring your environment: :mod:`lamindb_setup`, also available as `lamindb.setup`.
+
+.. toctree::
+   :maxdepth: 1
+   :hidden:
+
+   lamindb_setup
 
 """
 
@@ -156,8 +164,9 @@ __skill_version__ = "1.3"
 from lamindb_setup._check_setup import _check_instance_setup
 from lamindb_setup._connect_instance import connect
 from lamindb_setup.core.upath import UPath
+import lamindb_setup as setup
 
-from . import base, errors, setup
+from . import base, errors
 
 _check_instance_setup(from_module="lamindb")
 
