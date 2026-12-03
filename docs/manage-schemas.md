@@ -197,6 +197,6 @@ The following objects declare the database records that a plan will create or up
 | `Sheet`       | Define a record type whose rows follow a schema.                                                                                             |
 | `Record`      | Seed a named record, such as a vocabulary term. Existing records require an explicit `update_record` declaration for their values to change. |
 
-See the {mod}`plan authoring API <lamindb_setup.evolve>` for declarations, migration helpers, and tracking settings, and the [CLI reference](cli.md#manage-schemas) for command options, repairs, introspection, and CI workflows.
+See the {mod}`plan authoring API <lamindb_setup.evolve>` for declarations, migration helpers, and tracking settings, and the [CLI reference](https://docs.lamin.ai/cli#evolve) for command options, repairs, introspection, and CI workflows.
 
 To see these concepts in code, run `lamin evolve init` with a plan name. It creates a Python plan file with commented examples of declarations, field options, and dependencies between plans.
