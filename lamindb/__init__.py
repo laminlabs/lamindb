@@ -116,42 +116,27 @@ Connecting, viewing database content, accessing settings & run context.
    settings
    context
 
-Curators and integrations
-=========================
-
-.. autosummary::
-   :toctree: .
-
-   curators
-   integrations
-
 Developer API
 =============
 
-Examples and error library.
-
-.. autosummary::
-   :toctree: .
-
-   examples
-   errors
-
-Base, core, and models library.
-
-.. autosummary::
-   :toctree: .
-
-   base
-   core
-   models
-
-Setting up a LaminDB instance and configuring your environment: :mod:`lamindb_setup`, also available as `lamindb.setup`.
+For setting up LaminDB instances, configuring your environment, and managing data migrations, see :mod:`lamindb_setup`.
 
 .. toctree::
    :maxdepth: 1
    :hidden:
 
    lamindb_setup
+
+.. autosummary::
+   :toctree: .
+
+   curators
+   integrations
+   examples
+   errors
+   base
+   core
+   models
 
 """
 
