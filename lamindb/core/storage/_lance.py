@@ -364,6 +364,8 @@ class LanceAccessor:
     :meth:`add` and :meth:`add_columns` write to the table and save a new
     artifact version. The artifact you called them on stays pinned to the Lance
     version from before the write.
+
+    Guide: :doc:`arrays`.
     """
 
     def __init__(self, artifact: Artifact) -> None:

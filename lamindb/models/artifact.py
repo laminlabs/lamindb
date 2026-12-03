@@ -2836,14 +2836,18 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             revises: An old version of the artifact.
             run: The run that creates the artifact.
 
-        Example::
+        Examples:
 
-            import lamindb as ln
+            Register an existing LanceDB table on S3::
 
-            artifact = ln.Artifact.from_lance(
-                "s3://mybucket/table.lance", description="a LanceDB table"
-            ).save()
-            artifact.via.lance.open()
+                import lamindb as ln
+
+                artifact = ln.Artifact.from_lance(
+                    "s3://mybucket/table.lance", description="a LanceDB table"
+                ).save()
+                artifact.via.lance.open()
+
+            For more, see: :doc:`arrays`.
         """
         if not isinstance(path, (str, Path, UPath)) or UPath(path).suffix != ".lance":
             raise ValueError("Pass a path to a .lance directory.")
