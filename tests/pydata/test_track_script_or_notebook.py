@@ -261,10 +261,12 @@ Run: {ln.context.run.uid[:7]} ({ln.context.run.transform.key})
     # test that we can call ln.finish() also for pipeline-like transforms
     run = ln.context.run
     assert run.finished_at is None
+    assert run.status == "started"
     ln.finish()
     assert (
         run.finished_at is not None
     )  # context is cleared after finish(); use captured run
+    assert run.status == "completed"
 
     # clean up
     run.delete(permanent=True)
@@ -479,14 +481,50 @@ def test_finish_before_track():
 def test_invalid_transform_kind():
     transform = ln.Transform(key="test transform")
     ln.track(transform=transform)
+    run = ln.context.run
     ln.context._path = None
     ln.context.run.transform.kind = "script"
     with pytest.raises(ValueError) as error:
         ln.finish()
     assert "Transform type is not allowed to be" in error.exconly()
+    assert run.status == "started"
 
     # unset to remove side effects
     ln.context._run = None
+
+
+def test_finish_explicit_transform_marks_completed():
+    unique = time.time_ns()
+    transform = ln.Transform(
+        key=f"explicit-pipeline-{unique}", version_tag="1", kind="pipeline"
+    ).save()
+    run = None
+    try:
+        ln.track(transform)
+        run = ln.context.run
+        assert run is not None
+        assert run.finished_at is None
+        assert run.status == "started"
+
+        ln.finish()
+
+        assert ln.context.run is None
+        assert run.finished_at is not None
+        assert run._status_code == 0
+        assert run.status == "completed"
+
+        reloaded = ln.Run.get(uid=run.uid)
+        assert reloaded.finished_at is not None
+        assert reloaded._status_code == 0
+        assert reloaded.status == "completed"
+    finally:
+        ln.context._run = None
+        ln.context._transform = None
+        ln.context._uid = None
+        ln.context._path = None
+        if run is not None:
+            run.delete(permanent=True)
+        transform.delete(permanent=True)
 
 
 def test_create_or_load_transform():

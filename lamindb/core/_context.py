@@ -1256,6 +1256,7 @@ class Context:
                 raise ValueError(
                     "Transform type is not allowed to be 'script' or 'notebook' because `context._path` is `None`."
                 )
+            self.run._status_code = 0
             self.run.finished_at = datetime.now(timezone.utc)
             self.run.save()
             # reset context so the next _track() starts clean (e.g. from decorator)
