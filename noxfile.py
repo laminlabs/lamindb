@@ -456,15 +456,7 @@ def test(session, group):
     elif group == "permissions":
         run(session, f"pytest {coverage_args} ./tests/permissions")
     elif group == "minimal":
-        env_minimal = os.environ.copy()
-        # Autoload stays off so optional plugins are not imported here.
-        # pytest-cov is loaded explicitly.
-        env_minimal["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
-        run(
-            session,
-            f"pytest -p pytest_cov {coverage_args} ./tests/minimal",
-            env=env_minimal,
-        )
+        run(session, f"pytest {coverage_args} ./tests/minimal {duration_args}")
     # move artifacts into right place
     if group in {"tutorial", "guide", "tiledbsoma", "biology"}:
         target_dir = Path(f"./docs/{group}")
