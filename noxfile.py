@@ -201,16 +201,20 @@ def install_ci(session, group):
     elif group == "profile":
         pass
     elif group == "minimal":
-        run(session, "uv pip install --system pytest")
+        # pytest-cov 7 drops subprocess measurement, same pin as the dev extra.
+        run(session, "uv pip install --system pytest 'pytest-cov<7.0.0'")
         if not ON_RELEASE:
             # lamin-cli depends on lamindb-core, and this checkout pins that
             # lamin-cli. Published lamindb-core releases pin older lamin-cli
             # versions, so the local checkouts have to be resolved together.
+            # Editable lamindb so coverage measures the checkout, same paths as
+            # the other groups.
             run(
-                session, "uv pip install --system ./sub/lamindb-setup ./sub/lamin-cli ."
+                session,
+                "uv pip install --system ./sub/lamindb-setup ./sub/lamin-cli -e .",
             )
         else:
-            run(session, "uv pip install --system .")
+            run(session, "uv pip install --system -e .")
         return
 
     extras = "," + extras if extras != "" else extras
@@ -452,9 +456,7 @@ def test(session, group):
     elif group == "permissions":
         run(session, f"pytest {coverage_args} ./tests/permissions")
     elif group == "minimal":
-        env_minimal = os.environ.copy()
-        env_minimal["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
-        run(session, "pytest ./tests/minimal", env=env_minimal)
+        run(session, f"pytest {coverage_args} ./tests/minimal {duration_args}")
     # move artifacts into right place
     if group in {"tutorial", "guide", "tiledbsoma", "biology"}:
         target_dir = Path(f"./docs/{group}")
