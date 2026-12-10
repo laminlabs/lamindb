@@ -120,6 +120,19 @@ def _lab_notebook_path() -> Path | None:
     return Path.cwd() / current_session["name"]
 
 
+def _is_nbconvert_parent() -> bool:
+    try:
+        import psutil
+
+        cmdline = psutil.Process(os.getpid()).parent().cmdline()
+    except Exception:
+        return False
+    return any(
+        "jupyter-nbconvert" in Path(arg).name.lower() or arg == "nbconvert"
+        for arg in cmdline
+    )
+
+
 def _find_nb_path_via_parent_process() -> Path | None:
     """Find the notebook path from the parent process command line.
 
@@ -282,7 +295,8 @@ def notebook_path(return_env: bool = False):
         return _with_env(nb_path, env, return_env, default_env="lab")
 
     # newer lab versions; stays unchanged after a file rename
-    if "JPY_SESSION_NAME" in os.environ:
+    # nbconvert>=7.18 also sets JPY_SESSION_NAME, so let the parent process check handle it
+    if "JPY_SESSION_NAME" in os.environ and not _is_nbconvert_parent():
         return _with_env(
             PurePath(os.environ["JPY_SESSION_NAME"]),
             env,
