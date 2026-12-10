@@ -198,6 +198,13 @@ def test_redact_source_commands_edge_cases():
         assert isinstance(redact(source, "source"), str)
 
 
+def test_redact_text_after_log_prefix():
+    assert redact("INFO: password=hunter2") == "INFO: password=***REDACTED***"
+    assert redact("Error: token: abc123def") == "Error: token: ***REDACTED***"
+    assert redact("a: b: api_key=x1y2z3") == "a: b: api_key=***REDACTED***"
+    assert redact("INFO: mode=fast") == "INFO: mode=fast"
+
+
 def test_redact_secret_assignments_ignores_annotations_and_forwarding():
     source_code = """
 def run(api_key: str) -> None:

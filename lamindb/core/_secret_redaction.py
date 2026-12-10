@@ -611,14 +611,16 @@ def redact(value, kind: str = "text", *, _secrets=None):
                 # Conservatively remove the remainder of this text value rather
                 # than guess where a nested or multiline secret ends.
                 value = value[: match.end()] + REDACTED_SECRET_VALUE
-        value = _TEXT_KEY_VALUE_PATTERN.sub(
-            lambda match: (
-                match["prefix"] + REDACTED_SECRET_VALUE
-                if _is_sensitive_param_key(match["key"])
-                else match[0]
-            ),
-            value,
-        )
+
+        def text_field(match):
+            if _is_sensitive_param_key(match["key"]):
+                return match["prefix"] + REDACTED_SECRET_VALUE
+            # Check nested fields, e.g. `INFO: password=value`.
+            return match["prefix"] + _TEXT_KEY_VALUE_PATTERN.sub(
+                text_field, match["value"]
+            )
+
+        value = _TEXT_KEY_VALUE_PATTERN.sub(text_field, value)
     return formats(_redact_argv(value))
 
 
