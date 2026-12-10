@@ -955,6 +955,31 @@ def test_numeric_feature_bounds_validate_configuration():
         ln.Feature(name="inverted_bounds", dtype=int, min_value=10, max_value=0)
     with pytest.raises(TypeError, match="finite number"):
         ln.Feature(name="boolean_bound", dtype=int, min_value=True)
+    ln.Feature(name="moved_bounds", dtype=int, min_value=0, max_value=1).save()
+    feature = ln.Feature(name="moved_bounds", dtype=int, min_value=5, max_value=10)
+    assert (feature.min_value, feature.max_value) == (5, 10)
+    feature.delete(permanent=True)
+
+
+def test_pandas_index_feature_rules():
+    index_feature = ln.Feature(
+        name="rule_index", dtype=int, unique=True, min_value=0, max_value=10
+    ).save()
+    value = ln.Feature(name="rule_index_value", dtype=str).save()
+    schema = ln.Schema(features=[value], index=index_feature, otype="DataFrame").save()
+
+    def frame(index):
+        return pd.DataFrame(
+            {"rule_index_value": ["a", "b"]}, index=pd.Index(index, name="rule_index")
+        )
+
+    ln.curators.DataFrameCurator(frame([0, 10]), schema).validate()
+    for index in ([0, 0], [-1, 1], [1, 11]):
+        with pytest.raises(ValidationError):
+            ln.curators.DataFrameCurator(frame(index), schema).validate()
+    schema.delete(permanent=True)
+    value.delete(permanent=True)
+    index_feature.delete(permanent=True)
 
 
 def test_schema_not_saved(df):

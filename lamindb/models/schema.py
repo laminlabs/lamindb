@@ -1080,7 +1080,9 @@ class Schema(SQLRecord, HasType, CanCurate, TracksRun, TracksUpdates):
         if not isinstance(self._aux, dict):
             return []
         validation = self._aux.get("validation", {})
-        return validation.get("unique", []) if isinstance(validation, dict) else []
+        return (
+            list(validation.get("unique", [])) if isinstance(validation, dict) else []
+        )
 
     @property
     def sorted_by(self) -> list[tuple[str, bool]]:

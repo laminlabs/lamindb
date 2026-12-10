@@ -717,6 +717,50 @@ def test_sort_order_adjacent_rows(backend, rows, expected):
     )
 
 
+@pytest.mark.parametrize("backend", ["pandas", "polars", "lazyframe"])
+def test_sorted_categories_use_value_order(backend):
+    import pandas as pd
+    from lamindb.curators.core import _is_sorted
+
+    if backend == "pandas":
+        frame = pd.DataFrame(
+            {"c": pd.Categorical(["a", "b"], categories=["b", "a"], ordered=True)}
+        )
+    else:
+        frame = pl.DataFrame({"c": pl.Series(["a", "b"], dtype=pl.Enum(["b", "a"]))})
+        if backend == "lazyframe":
+            frame = frame.lazy()
+    assert _is_sorted(frame, [("c", True)], backend != "pandas")
+    assert not _is_sorted(frame, [("c", False)], backend != "pandas")
+
+
+@pytest.mark.parametrize("dtype", ["numpy", "masked", "arrow", "polars"])
+def test_nan_and_null_are_the_same_missing_rule_value(dtype):
+    import numpy as np
+    import pandas as pd
+    import pyarrow as pa
+    from lamindb.curators.core import _is_sorted, _validate_dataframe_rules
+
+    values = [1.0, None, float("nan")]
+    if dtype == "polars":
+        frame = pl.DataFrame({"a": values}, nan_to_null=False)
+    else:
+        # Extension dtypes keep a NaN value distinct from a missing value.
+        array = {
+            "numpy": lambda: np.array(values, dtype=float),
+            "masked": lambda: pd.arrays.FloatingArray(
+                np.array([1.0, 0.0, np.nan]), np.array([False, True, False])
+            ),
+            "arrow": lambda: pd.arrays.ArrowExtensionArray(pa.array(values)),
+        }[dtype]()
+        frame = pd.DataFrame({"a": array})
+        assert frame["a"].isna().sum() == (2 if dtype == "numpy" else 1)
+    is_polars = dtype == "polars"
+    assert _is_sorted(frame, [("a", True)], is_polars)
+    with pytest.raises(ValidationError, match=r"\['a'\] must be unique"):
+        _validate_dataframe_rules(frame, [["a"]], [], is_polars)
+
+
 def test_lazyframe_default_sorted_save_uses_native_sink(monkeypatch):
     import pyarrow.parquet as pq
 

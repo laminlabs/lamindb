@@ -1576,6 +1576,10 @@ class Feature(SQLRecord, HasType, CanCurate, HasSynonyms, TracksRun, TracksUpdat
         self._values_through_input = values_through
         if unique is not UNSET:
             self.unique = unique
+        if min_value is not UNSET and max_value is not UNSET:
+            # Validate the new pair against each other, not against old bounds.
+            self.min_value = None
+            self.max_value = None
         if min_value is not UNSET:
             self.min_value = min_value
         if max_value is not UNSET:

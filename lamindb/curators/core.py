@@ -163,6 +163,26 @@ def _pandas_regex_check(feature: Feature, pattern: re.Pattern) -> pandera.Check:
     )
 
 
+def _pandas_missing(values: pd.Series) -> np.ndarray:
+    missing = values.isna().to_numpy(dtype=bool, copy=True)
+    # Arrow and masked float dtypes keep NaN separate from missing values.
+    if pd.api.types.is_float_dtype(values.dtype) and not isinstance(
+        values.dtype, np.dtype
+    ):
+        missing |= np.isnan(values.to_numpy(dtype="float64", na_value=np.nan))
+    return missing
+
+
+def _polars_rule_key(name: str, dtype: Any) -> Any:
+    import polars as pl
+
+    if dtype.is_float():
+        return pl.col(name).fill_nan(None)
+    if isinstance(dtype, (pl.Categorical, pl.Enum)):
+        return pl.col(name).cast(pl.String)
+    return pl.col(name)
+
+
 def _is_sorted(
     data: Any,
     sort_keys: list[tuple[str, bool]],
@@ -175,12 +195,13 @@ def _is_sorted(
         tied = np.ones(len(data) - 1, dtype=bool)
         for name, ascending in sort_keys:
             values = data[name]
-            missing = values.isna().to_numpy()
+            missing = _pandas_missing(values)
             if (tied & missing[:-1] & ~missing[1:]).any():
                 return False
             present = tied & ~missing[:-1] & ~missing[1:]
             if isinstance(values.dtype, pd.CategoricalDtype):
-                values = values.cat.codes
+                # Compare values, as they are written, not category positions.
+                values = values.astype(object)
             left = values.iloc[:-1].reset_index(drop=True)[present]
             right = values.iloc[1:].reset_index(drop=True)[present]
             if (left.gt(right) if ascending else left.lt(right)).any():
@@ -196,9 +217,8 @@ def _is_sorted(
     frame = data
     if isinstance(frame, pl.DataFrame):
         frame = frame.lazy()
-    keys = frame.select([name for name, _ in sort_keys]).with_columns(
-        pl.selectors.float().fill_nan(None)
-    )
+    schema = frame.collect_schema()
+    keys = frame.select([_polars_rule_key(name, schema[name]) for name, _ in sort_keys])
     ordered = pl.lit(True)
     for name, ascending in reversed(sort_keys):
         current = pl.col(name)
@@ -222,12 +242,24 @@ def _validate_dataframe_rules(data, unique_groups, sort_keys, is_polars):
         if is_polars:
             import polars as pl
 
-            duplicated = data.select(pl.struct(columns).is_duplicated().any())
+            schema = data.collect_schema()
+            keys = [_polars_rule_key(name, schema[name]) for name in columns]
+            duplicated = data.select(pl.struct(keys).is_duplicated().any())
             if isinstance(duplicated, pl.LazyFrame):
                 duplicated = duplicated.collect()
             has_duplicates = duplicated.item()
         else:
-            has_duplicates = data.duplicated(subset=columns).any()
+            keys = {}
+            for i, name in enumerate(columns):
+                values = data[name]
+                missing = _pandas_missing(values)
+                if missing.any():
+                    # None and NaN must compare as the same missing key.
+                    normalized = values.to_numpy(dtype=object, copy=True)
+                    normalized[missing] = None
+                    values = pd.Series(normalized, index=values.index)
+                keys[i] = values.reset_index(drop=True)
+            has_duplicates = pd.DataFrame(keys).duplicated().any()
         if has_duplicates:
             raise ValidationError(f"Columns {columns} must be unique")
     if sort_keys and not _is_sorted(data, sort_keys, is_polars):
@@ -1398,6 +1430,16 @@ class ComponentCurator(Curator):
                     pandera_index.checks.append(
                         _pandas_regex_check(index_feature, index_pattern)
                     )
+                if index_feature.min_value is not None:
+                    pandera_index.checks.append(
+                        pandera.Check.ge(index_feature.min_value)
+                    )
+                if index_feature.max_value is not None:
+                    pandera_index.checks.append(
+                        pandera.Check.le(index_feature.max_value)
+                    )
+                if index_feature.unique:
+                    pandera_index.unique = True
             else:
                 pandera_index = None
             if schema.maximal_set:
