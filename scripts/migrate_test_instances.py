@@ -11,6 +11,7 @@ import sys
 INSTANCES = [
     "laminlabs/lamin-site-assets",
     "laminlabs/lamin-dev",
+    "laminlabs/lamindb-dev",
     "laminlabs/lamindata",
     "laminlabs/cellxgene",
     "laminlabs/bionty-assets",

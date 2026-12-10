@@ -850,10 +850,15 @@ def test_consistency_enforcement_uninstall():
         assert not cur.fetchone()[0]
 
 
-def test_lamin_dev():
-    script_path = Path(__file__).parent.resolve() / "scripts/check_lamin_dev.py"
-    subprocess.run(  # noqa: S602
-        f"python {script_path}",
-        shell=True,
-        check=True,
-    )
+def test_lamindb_dev():
+    script_path = Path(__file__).parent.resolve() / "scripts/check_lamindb_dev.py"
+    try:
+        subprocess.run(  # noqa: S602
+            f"python {script_path}",
+            shell=True,
+            check=True,
+        )
+    finally:
+        # The script logs in as lamindb-dev-bot and stores that user on disk.
+        # Session cleanup deletes lamindb-test-permissions as the current user.
+        ln.setup.login("testuser1")
