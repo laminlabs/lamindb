@@ -97,6 +97,19 @@ if config["password"] == "compared-value":
     }
 
 
+def test_redact_inline_cli_secret_is_collected():
+    secrets: set[str] = set()
+    redacted = redact(
+        'subprocess.run(["tool", "--token=cli-secret", "--mode=fast"])',
+        "source",
+        _secrets=secrets,
+    )
+    assert redacted == (
+        'subprocess.run(["tool", "--token=***REDACTED***", "--mode=fast"])'
+    )
+    assert secrets == {"cli-secret"}
+
+
 def test_redact_secret_assignments_ignores_annotations_and_forwarding():
     source_code = """
 def run(api_key: str) -> None:

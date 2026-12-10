@@ -588,6 +588,16 @@ def redact(value, kind: str = "text", *, _secrets=None):
             if body.startswith("--") and "=" in body:
                 key = body[2:].partition("=")[0]
                 if _is_sensitive_param_key(key):
+                    if _secrets is not None:
+                        # Collect the value so printed copies get removed from outputs.
+                        try:
+                            decoded = ast.literal_eval(literal)
+                        except (ValueError, SyntaxError):
+                            decoded = body
+                        if isinstance(decoded, str):
+                            secret = decoded.partition("=")[2]
+                            if secret and secret != REDACTED_SECRET_VALUE:
+                                _secrets.add(secret)
                     cleaned = f"{opening}--{key}={REDACTED_SECRET_VALUE}{quote}"
             if cleaned != literal and quote and not body.startswith("--"):
                 cleaned = f"{opening}{REDACTED_SECRET_VALUE}{quote}"
