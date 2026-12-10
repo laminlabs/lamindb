@@ -110,6 +110,24 @@ def test_redact_inline_cli_secret_is_collected():
     assert secrets == {"cli-secret"}
 
 
+def test_redact_html_allows_safe_code_references():
+    from lamindb.core._secret_redaction import _redact_html, _UnsafeRunArtifact
+
+    def code(source):
+        return (
+            f'<div class="jp-InputArea-editor"><pre><span>{source}</span></pre></div>'
+        )
+
+    for safe in ['api_key = os.environ["API_KEY"]', "token = get_token()"]:
+        assert _redact_html(code(safe)) == code(safe)
+    for unsafe in [
+        code('api_key = "hard-coded-value"'),
+        code("x = 1") + "<pre>token: printed-value</pre>",
+    ]:
+        with pytest.raises(_UnsafeRunArtifact):
+            _redact_html(unsafe)
+
+
 def test_redact_secret_assignments_ignores_annotations_and_forwarding():
     source_code = """
 def run(api_key: str) -> None:

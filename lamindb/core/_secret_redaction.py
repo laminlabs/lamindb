@@ -644,6 +644,12 @@ class _UnsafeRunArtifact(ValueError):
     pass
 
 
+_VOID_HTML_TAGS = {
+    "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "link", "meta", "source", "track", "wbr",
+}  # fmt: skip
+
+
 def _redact_html(text: str, *, _secrets: set[str] | None = None) -> str:
     # Reports are already rendered. Never patch HTML with source-code regexes:
     # a value may span tags, entities, attributes, or an embedded script.
@@ -654,13 +660,29 @@ def _redact_html(text: str, *, _secrets: set[str] | None = None) -> str:
         def __init__(self):
             super().__init__(convert_charrefs=True)
             self.parts = []
+            self.code_parts = []
             self.attributes = []
+            self.code_depth = 0  # >0 inside a rendered code cell input
+            self.code_spans = []  # (start, end) positions of code cell inputs
 
         def handle_data(self, data):
-            self.parts.append(data)
+            (self.code_parts if self.code_depth else self.parts).append(data)
 
         def handle_starttag(self, tag, attrs):
             self.attributes.extend(value for _, value in attrs if value is not None)
+            if tag in _VOID_HTML_TAGS:
+                return
+            if self.code_depth:
+                self.code_depth += 1
+            elif "jp-InputArea-editor" in (dict(attrs).get("class") or "").split():
+                self.code_depth = 1
+                self.code_spans.append([self.getpos(), None])
+
+        def handle_endtag(self, tag):
+            if self.code_depth and tag not in _VOID_HTML_TAGS:
+                self.code_depth -= 1
+                if not self.code_depth:
+                    self.code_spans[-1][1] = self.getpos()
 
         def handle_comment(self, data):
             self.parts.append(data)
@@ -668,9 +690,21 @@ def _redact_html(text: str, *, _secrets: set[str] | None = None) -> str:
     parsed = Text()
     parsed.feed(text)
     parsed.close()
+    # Leave code cell inputs out of the raw markup check; they are checked below.
+    lines = text.splitlines(keepends=True)
+    starts = [0]
+    for line in lines:
+        starts.append(starts[-1] + len(line))
+    markup, cursor = [], 0
+    for begin, end in parsed.code_spans:
+        begin = starts[begin[0] - 1] + begin[1]
+        end = starts[end[0] - 1] + end[1] if end is not None else len(text)
+        markup.append(text[cursor:begin])
+        cursor = end
+    markup.append(text[cursor:])
     # Check both separated and joined nodes (syntax highlighting splits tokens).
     for candidate in (
-        unescape(text),
+        unescape("".join(markup)),
         "".join(parsed.parts),
         "\n".join(parsed.parts),
         *parsed.attributes,
@@ -682,6 +716,15 @@ def _redact_html(text: str, *, _secrets: set[str] | None = None) -> str:
             raise _UnsafeRunArtifact(
                 "skipping run attachment: rendered HTML contains a secret that cannot be safely removed"
             )
+    # Code cells hold source code: check them as source, so safe references like
+    # `api_key = os.environ["API_KEY"]` don't look like unquoted secrets.
+    code = "".join(parsed.code_parts)
+    if redact(code, "source") != code or any(
+        secret in code or repr(secret)[1:-1] in code for secret in (_secrets or ())
+    ):
+        raise _UnsafeRunArtifact(
+            "skipping run attachment: rendered HTML contains a secret that cannot be safely removed"
+        )
     return text
 
 
