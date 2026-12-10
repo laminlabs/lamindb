@@ -171,6 +171,19 @@ def test_redact_html_and_notebook_edge_cases():
     _redact_notebook(notebook)
     assert output["data"]["text/html"] == "<b>ok</b>"
     assert output["metadata"] == {"width": 3}
+    # A blank value picked up from odd source must not redact every space.
+    output = {"output_type": "stream", "name": "stdout", "text": "a b c\n"}
+    notebook = SimpleNamespace(
+        cells=[
+            SimpleNamespace(
+                cell_type="code",
+                source='run(["tool", "--token=" "value"])',
+                outputs=[output],
+            )
+        ]
+    )
+    _redact_notebook(notebook)
+    assert output["text"] == "a b c\n"
 
 
 def test_redact_source_commands_edge_cases():

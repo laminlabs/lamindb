@@ -821,6 +821,9 @@ def _redact_notebook(notebook) -> None:
             "source",
             _secrets=secrets if cell.cell_type == "code" else None,
         )
+    # Never treat blank or very short values as secrets: replacing them in
+    # outputs would garble the report (e.g. every space).
+    secrets = {secret for secret in secrets if len(secret.strip()) >= 4}
 
     def clean(value, *, html=False):
         if isinstance(value, dict):
