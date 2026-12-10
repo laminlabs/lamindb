@@ -25,9 +25,13 @@ _KEY_VALUE_ASSIGNMENT_PATTERN = re.compile(
     + _LITERAL_START
 )
 
-# Match: os.environ["API_KEY"] = "value"
-_ENV_ASSIGNMENT_PATTERN = re.compile(
-    r"(?P<prefix>os\.environ\[\s*(?P<kquote>['\"])(?P<key>[^'\"]+)(?P=kquote)\s*\]\s*=\s*)"
+# Match quoted subscript assignments, e.g.:
+# - os.environ["API_KEY"] = "value"
+# - config["api_key"] = "value"
+# - settings.db["password"] = "value"
+_SUBSCRIPT_ASSIGNMENT_PATTERN = re.compile(
+    r"(?P<prefix>(?<![\w.])[A-Za-z_][\w.]*(?:\[[^\[\]\n]*\])*"
+    r"\[\s*(?P<kquote>['\"])(?P<key>[^'\"]+)(?P=kquote)\s*\]\s*=\s*)"
     + _LITERAL_START
 )
 
@@ -225,7 +229,7 @@ def _annotated_assignments(source: str):
 def _redact_secret_assignments(source_code: str, _secrets=None) -> str:
     patterns = (
         _ARGV_LITERAL_PATTERN,
-        _ENV_ASSIGNMENT_PATTERN,
+        _SUBSCRIPT_ASSIGNMENT_PATTERN,
         _ENV_MUTATION_PATTERN,
         _KEY_VALUE_ASSIGNMENT_PATTERN,
         _QUOTED_KEY_ASSIGNMENT_PATTERN,

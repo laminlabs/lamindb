@@ -67,6 +67,36 @@ os.environ.setdefault("MODE", "ordinary_value")
     assert 'provider_token = os.environ.get("PROVIDER_TOKEN")' in redacted
 
 
+def test_redact_secret_assignments_in_subscripts():
+    source_code = """
+config["api_key"] = "config-secret"
+credentials['password'] = 'credentials-secret'
+cfg["db"]["password"] = "nested-secret"
+self.settings["token"] = f"attribute-secret"
+config["mode"] = "fast"
+config["password"] = os.getenv("PASSWORD")
+if config["password"] == "compared-value":
+    pass
+"""
+    secrets: set[str] = set()
+    redacted = redact(source_code, "source", _secrets=secrets)
+    assert redacted.count("***REDACTED***") == 4
+    assert 'config["api_key"] = "***REDACTED***"' in redacted
+    assert "credentials['password'] = '***REDACTED***'" in redacted
+    assert 'cfg["db"]["password"] = "***REDACTED***"' in redacted
+    assert 'self.settings["token"] = f"***REDACTED***"' in redacted
+    assert 'config["mode"] = "fast"' in redacted
+    assert 'config["password"] = os.getenv("PASSWORD")' in redacted
+    assert 'config["password"] == "compared-value"' in redacted
+    # Collected so that printed copies in notebook outputs are removed too.
+    assert secrets == {
+        "config-secret",
+        "credentials-secret",
+        "nested-secret",
+        "attribute-secret",
+    }
+
+
 def test_redact_secret_assignments_ignores_annotations_and_forwarding():
     source_code = """
 def run(api_key: str) -> None:
