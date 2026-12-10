@@ -31,8 +31,7 @@ _KEY_VALUE_ASSIGNMENT_PATTERN = re.compile(
 # - settings.db["password"] = "value"
 _SUBSCRIPT_ASSIGNMENT_PATTERN = re.compile(
     r"(?P<prefix>(?<![\w.])[A-Za-z_][\w.]*(?:\[[^\[\]\n]*\])*"
-    r"\[\s*(?P<kquote>['\"])(?P<key>[^'\"]+)(?P=kquote)\s*\]\s*=\s*)"
-    + _LITERAL_START
+    r"\[\s*(?P<kquote>['\"])(?P<key>[^'\"]+)(?P=kquote)\s*\]\s*=\s*)" + _LITERAL_START
 )
 
 _ENV_MUTATION_PATTERN = re.compile(

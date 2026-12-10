@@ -114,9 +114,7 @@ def test_redact_html_allows_safe_code_references():
     from lamindb.core._secret_redaction import _redact_html, _UnsafeRunArtifact
 
     def code(source):
-        return (
-            f'<div class="jp-InputArea-editor"><pre><span>{source}</span></pre></div>'
-        )
+        return f'<div class="jp-InputArea-editor"><pre><span>{source}</span><br></pre></div>'
 
     for safe in ['api_key = os.environ["API_KEY"]', "token = get_token()"]:
         assert _redact_html(code(safe)) == code(safe)
@@ -126,6 +124,65 @@ def test_redact_html_allows_safe_code_references():
     ]:
         with pytest.raises(_UnsafeRunArtifact):
             _redact_html(unsafe)
+
+
+def test_validate_run_artifact_rejects_unsafe_files(tmp_path):
+    from lamindb.core._secret_redaction import (
+        _UnsafeRunArtifact,
+        _validate_run_artifact,
+    )
+
+    folder = tmp_path / "env"
+    (folder / "nested").mkdir(parents=True)
+    (folder / "nested" / "pip.txt").write_text("numpy==2.0\n")
+    assert _validate_run_artifact(folder) == folder
+    (tmp_path / "binary.txt").write_bytes(b"\xff\xfe")
+    (tmp_path / "link.txt").symlink_to(folder / "nested" / "pip.txt")
+    (folder / "link.txt").symlink_to(folder / "nested" / "pip.txt")
+    for unsafe in [
+        "s3://bucket/report.html",
+        tmp_path / "binary.txt",
+        tmp_path / "link.txt",
+        folder,
+    ]:
+        with pytest.raises(_UnsafeRunArtifact):
+            _validate_run_artifact(unsafe)
+
+
+def test_redact_html_and_notebook_edge_cases():
+    from types import SimpleNamespace
+
+    from lamindb.core._secret_redaction import (
+        _redact_html,
+        _redact_notebook,
+        _UnsafeRunArtifact,
+    )
+
+    with pytest.raises(_UnsafeRunArtifact):
+        _redact_html("<p>ok</p><!-- token: hidden-value -->")
+    output = {
+        "output_type": "display_data",
+        "data": {"text/html": ["<b>", "ok</b>"], "text/plain": ["ok"]},
+        "metadata": {"width": 3},
+    }
+    notebook = SimpleNamespace(
+        cells=[SimpleNamespace(cell_type="code", source="x = 1", outputs=[output])]
+    )
+    _redact_notebook(notebook)
+    assert output["data"]["text/html"] == "<b>ok</b>"
+    assert output["metadata"] == {"width": 3}
+
+
+def test_redact_source_commands_edge_cases():
+    secrets: set[str] = set()
+    source = 'run([f"--token=static-value"])\n%env MODE=fast\n'
+    redacted = redact(source, "source", _secrets=secrets)
+    assert 'f"--token=***REDACTED***"' in redacted
+    assert "%env MODE=fast" in redacted
+    assert secrets == {"static-value"}
+    # Unbalanced shell quotes must not break redaction.
+    for source in ['!tool --token "unclosed', '%%script "bash\necho hi']:
+        assert isinstance(redact(source, "source"), str)
 
 
 def test_redact_secret_assignments_ignores_annotations_and_forwarding():
