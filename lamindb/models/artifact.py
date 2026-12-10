@@ -2635,8 +2635,6 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         features: dict[str, Any] | None = None,
         parquet_kwargs: dict[str, Any] | None = None,
         csv_kwargs: dict[str, Any] | None = None,
-        write_parquet_sorting_metadata: bool = False,
-        _parquet_sorting_columns: list[tuple[str, bool]] | None = None,
         **kwargs,
     ) -> Artifact:
         """Create from `DataFrame`, optionally validate & annotate.
@@ -2655,12 +2653,9 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             run: The run that creates the artifact.
             schema: A schema that defines how to validate & annotate.
             features: Additional external features to annotate the artifact via :class:`~lamindb.models.FeatureManager.set_values` (keys can be feature names or `Feature` objects).
-            parquet_kwargs: Additional keyword arguments passed to the
-                `pandas.DataFrame.to_parquet` method, which are passed
-                on to `pyarrow.parquet.ParquetWriter`.
+            parquet_kwargs: Additional keyword arguments for the pandas or Polars
+                Parquet writer.
             csv_kwargs: Additional keyword arguments passed to the `pandas.DataFrame.to_csv` method.
-            write_parquet_sorting_metadata: Write verified `schema.sorted_by` as
-                Parquet row-group metadata (requires a dataframe and a sorted schema).
 
         Examples:
 
@@ -2691,6 +2686,36 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             .. literalinclude:: scripts/test_artifact_parquet.py
                :language: python
         """
+        snapshot = kwargs.pop("_lamindb_snapshot", False)
+        if not snapshot and schema is not None and is_polars_dataframe(df):
+            from tempfile import TemporaryDirectory
+
+            import polars as pl
+
+            if isinstance(df, pl.LazyFrame):
+                with TemporaryDirectory(prefix="lamindb-validation-") as tmp:
+                    path = Path(tmp) / "snapshot.parquet"
+                    df.sink_parquet(path, maintain_order=True)
+                    artifact = cls.from_dataframe(
+                        pl.scan_parquet(path),
+                        key=key,
+                        description=description,
+                        revises=revises,
+                        run=run,
+                        schema=schema,
+                        features=features,
+                        parquet_kwargs=parquet_kwargs,
+                        csv_kwargs=csv_kwargs,
+                        _lamindb_snapshot=True,
+                        **kwargs,
+                    )
+                    curator = getattr(artifact, "_curator", None)
+                    if curator is not None:
+                        curator._atomic_curator._set_dataset(df)
+                        curator._dataset = df
+                        curator._sort_validated_artifact = (artifact, df)
+                    artifact._memory_rep = None
+                    return artifact
         if isinstance(df, (str, Path, UPath)) and UPath(df).suffix == ".lance":
             raise ValueError("Use from_lance() to register a .lance directory.")
         is_polars = is_polars_dataframe(df)
@@ -2700,19 +2725,20 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             and key.endswith((".csv", ".lance"))
         ):
             kwargs["format"] = PurePosixPath(key).suffix
-        if write_parquet_sorting_metadata:
-            if (
-                not isinstance(schema, Schema)
-                or not schema.sorted_by
-                or not (is_polars or data_is_dataframe(df))
-                or kwargs.get("format") in {".csv", ".lance"}
-                or (key is not None and key.endswith((".csv", ".lance")))
-            ):
-                raise InvalidArgument(
-                    "Parquet sorting metadata requires a dataframe, a Parquet "
-                    "artifact, and a schema with sorted_by."
-                )
-            _parquet_sorting_columns = schema.sorted_by
+        lazy_sorted_by = kwargs.pop("_lamindb_sorted_by", None)
+        lazy_sort_order = kwargs.pop("_lamindb_sort_order", "portable")
+        if is_polars:
+            import polars as pl
+
+            if isinstance(df, pl.LazyFrame):
+                if (
+                    isinstance(schema, Schema)
+                    and schema.sorted_by
+                    and kwargs.get("format") != ".lance"
+                ):
+                    # validate the order while writing instead of in a separate pass
+                    lazy_sorted_by = schema.sorted_by
+                    lazy_sort_order = schema.sort_order
         if schema == "valid_features":
             from lamindb import examples
 
@@ -2723,7 +2749,10 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             from lamindb.curators.core import DataFrameCurator
 
             polars_curator = DataFrameCurator(df, schema, features=features)
-            polars_curator.validate()
+            if lazy_sorted_by:
+                polars_curator._validate(skip_sorted=True)
+            else:
+                polars_curator.validate()
             df = polars_curator.dataset
         # df is a pandas DataFrame; validate only when the schema coerces values
         elif (
@@ -2759,10 +2788,11 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             to_disk_kwargs = None
         else:
             to_disk_kwargs = parquet_kwargs or csv_kwargs
-        if _parquet_sorting_columns:
+        if lazy_sorted_by:
             to_disk_kwargs = {
                 **(to_disk_kwargs or {}),
-                "_lamindb_sorting_columns": _parquet_sorting_columns,
+                "_lamindb_sorted_by": lazy_sorted_by,
+                "_lamindb_sort_order": lazy_sort_order,
             }
         artifact = Artifact(  # type: ignore
             path=df,
@@ -2779,11 +2809,18 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             # df is a Polars DataFrame or LazyFrame, including one coerced from a scanned file
             import polars as pl
 
-            artifact.n_observations = (
-                df.select(pl.len()).collect().item()
-                if isinstance(df, pl.LazyFrame)
-                else df.height
-            )
+            if lazy_sorted_by and artifact.suffix == ".parquet":
+                import pyarrow.parquet as pq
+
+                artifact.n_observations = pq.read_metadata(
+                    artifact._local_filepath
+                ).num_rows
+            else:
+                artifact.n_observations = (
+                    df.select(pl.len()).collect().item()
+                    if isinstance(df, pl.LazyFrame)
+                    else df.height
+                )
         elif data_is_dataframe(df):
             # df is a pandas DataFrame
             artifact.n_observations = len(df)
@@ -2816,6 +2853,8 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             if polars_curator is not None:
                 curator = polars_curator
                 curator._artifact = artifact
+                if lazy_sorted_by:
+                    curator._sort_validated_artifact = (artifact, df)
             else:
                 curator = DataFrameCurator(artifact, schema, features=features)
                 curator.validate()

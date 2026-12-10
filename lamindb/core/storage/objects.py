@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 from lamindb.core._compat import (
@@ -109,17 +110,25 @@ def _infer_spatialdata_suffix(format: str | dict[str, Any] | None) -> str:
 
 def write_to_disk(dmem: SupportedDataTypes, filepath: Path | str, **kwargs) -> None:
     """Writes the passed in memory data to disk to a specified path."""
-    sorting_keys = kwargs.pop("_lamindb_sorting_columns", None)
-    if sorting_keys:
-        _write_sorted_parquet(dmem, filepath, sorting_keys, **kwargs)
-        return
+    sorted_by = kwargs.pop("_lamindb_sorted_by", None)
+    sort_order = kwargs.pop("_lamindb_sort_order", "portable")
     if is_polars_dataframe(dmem):
         import polars as pl
 
         if isinstance(dmem, pl.LazyFrame):
-            if Path(filepath).suffix == ".csv":
+            suffix = _suffix(filepath)
+            if sorted_by and suffix != ".lance":
+                _sink_sorted(dmem, filepath, sorted_by, kwargs, sort_order)
+                return
+            if sorted_by:
+                from lamindb.curators.core import _is_sorted
+                from lamindb.errors import ValidationError
+
+                if not _is_sorted(dmem, sorted_by, is_polars=True, mode=sort_order):
+                    raise ValidationError(f"Dataframe is not sorted by {sorted_by}")
+            if suffix == ".csv":
                 dmem.sink_csv(filepath, **kwargs)
-            elif Path(filepath).suffix == ".lance":
+            elif suffix == ".lance":
                 from ._lance import write_lance_table
 
                 write_lance_table(dmem.collect(), filepath, **kwargs)
@@ -165,97 +174,55 @@ def write_to_disk(dmem: SupportedDataTypes, filepath: Path | str, **kwargs) -> N
     raise NotImplementedError
 
 
-def _write_sorted_parquet(
-    frame: SupportedDataTypes,
-    filepath: Path | str,
-    sorting_keys: list[tuple[str, bool]],
-    **kwargs,
+def _collect_sorted(
+    frame: Any, sorting_keys: list[tuple[str, bool]], engine: str, mode: str
 ) -> None:
-    import pyarrow as pa
-    import pyarrow.compute as pc
-    import pyarrow.parquet as pq
+    """Check staged data without re-executing the original source."""
+    import polars as pl
 
-    from lamindb.errors import InvalidArgument, ValidationError
+    from lamindb.curators.core import _polars_sorted_check
+    from lamindb.errors import ValidationError
 
-    if Path(filepath).suffix != ".parquet":
-        raise InvalidArgument("Sorting metadata requires a Parquet artifact.")
-    if is_polars_dataframe(frame):
-        import polars as pl
-
-        options = dict(kwargs.pop("pyarrow_options", {}) or {})
-        kwargs.pop("use_pyarrow", None)
-        if kwargs.pop("maintain_order", True) is False:
-            raise InvalidArgument("Sorting metadata requires maintain_order=True.")
-        if "statistics" in kwargs:
-            options["write_statistics"] = kwargs.pop("statistics")
-        options.update(kwargs)
-        options.setdefault("compression", "zstd")
-        if isinstance(frame, pl.LazyFrame):
-            # Stream batches so the full frame is never materialized.
-            empty = pl.DataFrame(schema=frame.collect_schema()).to_arrow()
-            batches: Any = (batch.to_arrow() for batch in frame.collect_batches())
-        else:
-            empty = frame.clear().to_arrow()
-            batches = iter([frame.to_arrow()])
+    check = _polars_sorted_check(frame, sorting_keys, mode)
+    if tuple(int(part) for part in pl.__version__.split(".")[:2]) < (1, 25):
+        ordered = check.collect(streaming=True)
     else:
-        options = kwargs
-        engine = options.pop("engine", "auto")
-        if engine not in {"auto", "pyarrow"}:
-            raise InvalidArgument("Sorting metadata requires the PyArrow engine.")
-        table = pa.Table.from_pandas(frame, preserve_index=options.pop("index", None))
-        empty = table.slice(0, 0)
-        batches = iter([table])
+        ordered = check.collect(engine=engine)
+    if not ordered.item():
+        raise ValidationError(f"Dataframe is not sorted by {sorting_keys}")
 
-    if "sorting_columns" in options:
-        raise InvalidArgument("Cannot combine sorting_columns with a sorted schema.")
-    ordering = [
-        (name, "ascending" if ascending else "descending")
-        for name, ascending in sorting_keys
-    ]
-    row_group_size = options.pop("row_group_size", None)
 
-    def sort_keys(table: pa.Table) -> pa.Table:
-        keys = table.select([name for name, _ in sorting_keys])
-        # Verify the serialized values, not the input frame's category ordering.
-        for i, field in enumerate(keys.schema):
-            if pa.types.is_dictionary(field.type):
-                keys = keys.set_column(
-                    i, field.name, pc.cast(keys.column(i), field.type.value_type)
-                )
-        return keys
+def _suffix(filepath: Any) -> str:
+    return filepath.suffix if hasattr(filepath, "suffix") else Path(filepath).suffix
 
-    schema = empty.schema
-    previous = None
-    with pq.ParquetWriter(
-        filepath,
-        schema,
-        sorting_columns=pq.SortingColumn.from_ordering(
-            schema, ordering, null_placement="at_end"
-        ),
-        **options,
-    ) as writer:
-        for table in batches:
-            if table.num_rows == 0:
-                continue
-            if table.schema != schema:
-                table = table.cast(schema)
-            keys = sort_keys(table)
-            # Prepend the previous batch's last row to check across batches.
-            checked = keys if previous is None else pa.concat_tables([previous, keys])
-            indices = pc.sort_indices(checked, sort_keys=ordering)
-            if (
-                len(indices) > 1
-                and not pc.all(
-                    pc.less(indices.slice(0, len(indices) - 1), indices.slice(1))
-                ).as_py()
-            ):
-                writer.close()
-                Path(filepath).unlink(missing_ok=True)
-                raise ValidationError(
-                    "Cannot write Parquet sorting metadata: data is not sorted as declared."
-                )
-            previous = keys.slice(keys.num_rows - 1)
-            writer.write_table(table, row_group_size=row_group_size)
+
+def _sink_sorted(
+    frame: Any,
+    filepath: Any,
+    sorting_keys: list[tuple[str, bool]],
+    kwargs: dict[str, Any],
+    mode: str = "portable",
+) -> None:
+    """Sink a LazyFrame to a sibling temporary file and check its written order.
+
+    Rows are never reordered, and checks use a streaming scan. The file only
+    replaces `filepath` once it's validated.
+    """
+    import polars as pl
+
+    from lamindb.errors import InvalidArgument
+
+    if kwargs.pop("maintain_order", True) is False:
+        raise InvalidArgument("Sorted writes require maintain_order=True.")
+    engine = kwargs.pop("engine", "streaming")
+    path = Path(filepath)
+    sink = frame.sink_csv if path.suffix == ".csv" else frame.sink_parquet
+    scan = pl.scan_csv if path.suffix == ".csv" else pl.scan_parquet
+    with TemporaryDirectory(dir=path.parent, prefix="lamindb-sorted-") as tmp:
+        staged = Path(tmp) / f"data{path.suffix}"
+        sink(staged, maintain_order=True, **kwargs)
+        _collect_sorted(scan(staged), sorting_keys, engine, mode)
+        staged.replace(path)
 
 
 def _write_anndata(dmem: Any, filepath: Path | str, **kwargs) -> None:

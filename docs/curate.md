@@ -202,6 +202,11 @@ except ln.errors.ValidationError as error:
     print(error)
 ```
 
+Curators forward format-specific options to the corresponding artifact constructor.
+For example, an AnnData curator can use
+`curator.save_artifact(key="dataset.h5ad", h5ad_kwargs={"compression": "gzip"})`
+or pass `zarr_kwargs` when saving Zarr.
+
 ### Column and row-order constraints
 
 Set `unique=True` on a feature for per-column uniqueness, and
@@ -225,20 +230,34 @@ ordered_sample_schema = ln.Schema(
 ```
 
 These constraints validate pandas DataFrames, Polars DataFrames, and Polars
-LazyFrames. Sorting metadata is optional: pass
-`write_parquet_sorting_metadata=True` to `curator.save_artifact()` or
-`Artifact.from_dataframe()` with a schema containing `sorted_by` to write
-Parquet row-group `sorting_columns` metadata using PyArrow. The order is
-checked again before metadata is written; nulls must be last for each sort key.
-The metadata records the sort keys, direction, and null placement for each row
-group. Engines such as [DataFusion](https://github.com/apache/datafusion/pull/22493)
-can use it to avoid a redundant `ORDER BY` sort when the scan preserves the
-requested order. Separately, sorted data often makes filter pushdown more
-effective by narrowing the min/max ranges of row groups on the leading sort key.
-The writer does not sort the data. Polars LazyFrames are streamed in batches, and the
-order is checked across batch boundaries while writing. By default, no
-schema-derived sorting metadata is written and Polars LazyFrames still use the
-native Parquet sink.
+LazyFrames. Curators recheck them against the current data before saving.
+`sort_order` selects the comparison convention:
+
+- `portable` (the default) accepts an order only when the `ieee`, `polars`,
+  and `duckdb` conventions all accept it.
+- `ieee` uses IEEE 754 total order for floating-point values, compares
+  categorical labels lexicographically, and puts nulls last at every level.
+- `polars` uses Polars' ordering, including enum category order and nested nulls
+  first in ascending and last in descending order.
+- `duckdb` uses DuckDB ordering: categorical labels are compared
+  lexicographically, and nested nulls come last in ascending and first in
+  descending order.
+
+All modes put top-level nulls last in both directions. Lists compare
+lexicographically, and structs compare fields depth-first. For pandas
+dictionaries, field order is inferred from the order fields first appear; for
+Polars, it is the struct dtype's field order. IEEE mode treats a null struct as
+an all-null struct. NaN follows the value written to Parquet: NumPy-backed
+pandas NaN is missing, while Polars and Arrow-backed pandas NaN is a value.
+Uniqueness uses the same distinction; repeated nulls and repeated NaNs are
+duplicates, but a null and a NaN are different.
+
+LazyFrame saves stage a streaming Parquet snapshot before validating and
+writing, so the checked rows are the rows saved even when the source is
+nondeterministic. This requires temporary disk space. These schema rules refer
+to column names; create a new schema with updated rules if columns are renamed.
+Some pandas and PyArrow versions require `artifact.load(dtype_backend="pyarrow")`
+to restore Arrow-backed nested columns from Parquet.
 
 ### (4) Fix validation errors
 

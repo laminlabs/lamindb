@@ -541,6 +541,9 @@ class Schema(SQLRecord, HasType, CanCurate, TracksRun, TracksUpdates):
         unique: `list[str] | None = None` Column names whose combination must be unique per row.
         sorted_by: `list[str | tuple[str, bool]] | None = None` Required lexicographic row order.
             Strings mean ascending order; pairs specify `(column_name, ascending)`.
+        sort_order: `str = "portable"` Ordering convention: `portable`, `polars`, `duckdb`, or `ieee`.
+            Struct columns are compared field by field in depth-first order.
+            Lists are compared element by element; nested null ordering depends on the convention.
         n_members: `int | None = None` A manual way of specifying the number of features in the schema. Is inferred from `features` if passed.
         skip_hash_lookup: `bool = False` Skip the hash lookup so that a new schema is created even if a schema with the same hash already exists.
         branch: `Branch | None = None` A branch. If `None`, uses the current branch.
@@ -903,6 +906,7 @@ class Schema(SQLRecord, HasType, CanCurate, TracksRun, TracksUpdates):
         coerce: bool | None = None,
         unique: list[str] | None = None,
         sorted_by: list[str | tuple[str, bool]] | None = None,
+        sort_order: Literal["portable", "polars", "duckdb", "ieee"] = "portable",
         n_members: int | None = None,
         skip_hash_lookup: bool = False,
         branch: Branch | None = None,
@@ -945,6 +949,11 @@ class Schema(SQLRecord, HasType, CanCurate, TracksRun, TracksUpdates):
         maximal_set: bool = kwargs.pop("maximal_set", False)
         unique = _normalize_unique(kwargs.pop("unique", None))
         sorted_by = _normalize_sorted_by(kwargs.pop("sorted_by", None))
+        sort_order = kwargs.pop("sort_order", "portable")
+        if sort_order not in ("portable", "polars", "duckdb", "ieee"):
+            raise InvalidArgument("sort_order must be portable, polars, duckdb or ieee")
+        if sort_order != "portable" and not sorted_by:
+            raise InvalidArgument("sort_order requires sorted_by")
         if "coerce_dtype" in kwargs:
             warnings.warn(
                 "`coerce_dtype` argument was renamed to `coerce` and will be removed in a future release.",
@@ -1005,6 +1014,7 @@ class Schema(SQLRecord, HasType, CanCurate, TracksRun, TracksUpdates):
             coerce=coerce_dtype,
             unique=unique,
             sorted_by=sorted_by,
+            sort_order=sort_order,
             n_features=n_features,
         )
         # pop before update_attributes/super so it never reaches Django fields or getattr
@@ -1095,6 +1105,12 @@ class Schema(SQLRecord, HasType, CanCurate, TracksRun, TracksUpdates):
         )
         return [(name, ascending) for name, ascending in entries]
 
+    @property
+    def sort_order(self) -> Literal["portable", "polars", "duckdb", "ieee"]:
+        """Ordering convention used for dataframe sort validation."""
+        validation = (self._aux or {}).get("validation", {})
+        return validation.get("sort_order", "portable")
+
     def _validate_kwargs_calculate_hash(
         self,
         features: list[SQLRecord],
@@ -1115,6 +1131,7 @@ class Schema(SQLRecord, HasType, CanCurate, TracksRun, TracksUpdates):
         coerce: bool | None,
         unique: list[str],
         sorted_by: list[tuple[str, bool]],
+        sort_order: str,
         n_features: int | None,
         optional_features_manual: list[Feature] | None = None,
     ) -> tuple[list[Feature], dict[str, Any], list[Feature], Registry, bool]:
@@ -1251,6 +1268,8 @@ class Schema(SQLRecord, HasType, CanCurate, TracksRun, TracksUpdates):
                 aux_dict["validation"]["sorted_by"] = [
                     [name, ascending] for name, ascending in sorted_by
                 ]
+                if sort_order != "portable":
+                    aux_dict["validation"]["sort_order"] = sort_order
         if aux_dict:
             validated_kwargs["_aux"] = aux_dict
         HASH_CODE = {
@@ -1288,6 +1307,8 @@ class Schema(SQLRecord, HasType, CanCurate, TracksRun, TracksUpdates):
             list_for_hashing.append(f"{HASH_CODE['unique']}={sorted(unique)!r}")
         if sorted_by:
             list_for_hashing.append(f"{HASH_CODE['sorted_by']}={sorted_by!r}")
+            if sort_order != "portable":
+                list_for_hashing.append(f"q={sort_order!r}")
         if n_features is not None and n_features != n_features_default:
             list_for_hashing.append(f"{HASH_CODE['n']}={n_features}")
         if index is not None:
@@ -1564,6 +1585,7 @@ class Schema(SQLRecord, HasType, CanCurate, TracksRun, TracksUpdates):
                 coerce=self.coerce,
                 unique=self.unique,
                 sorted_by=self.sorted_by,
+                sort_order=self.sort_order,
                 n_features=self.n_members,
                 optional_features_manual=self.optionals.get(),
             )

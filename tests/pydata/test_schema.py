@@ -53,6 +53,9 @@ def test_dataframe_rules_participate_in_schema_identity():
     restored.unique.append("not_a_rule")
     assert restored.unique == unique
     assert restored.sorted_by == [(first.name, True)]
+    returned_unique = restored.unique
+    returned_unique.append("not_a_schema_column")
+    assert restored.unique == unique
     assert restored.save().hash == sorted_schema.hash
     assert (
         ln.Schema(members, unique=unique[::-1], sorted_by=[(first.name, True)]).uid
