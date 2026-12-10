@@ -1,4 +1,4 @@
-"""Auxiliary models & database library.
+"""Models library.
 
 Registry basics
 ---------------

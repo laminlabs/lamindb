@@ -4,7 +4,7 @@ execute_via: python
 
 # Keep artifacts local in a cloud instance
 
-If you want to default to keeping artifacts local in a cloud LaminDB instance, enable {attr}`~lamindb.setup.core.InstanceSettings.keep_artifacts_local`.
+If you want to default to keeping artifacts local in a cloud LaminDB instance, enable {attr}`~lamindb_setup.core.InstanceSettings.keep_artifacts_local`.
 
 Let us first create a cloud instance where we store artifacts exclusively on S3:
 

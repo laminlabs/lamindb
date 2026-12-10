@@ -20,7 +20,9 @@ from laminci.nox import (
 # this also allows to break out an installation section
 nox.options.default_venv_backend = "none"
 
-IS_PR = os.getenv("GITHUB_EVENT_NAME") != "push"
+# Published pins are only what the release branch should exercise. Every other
+# branch, including coverage and pull requests, installs the submodule checkouts.
+ON_RELEASE = os.getenv("GITHUB_REF") == "refs/heads/release"
 CI = os.environ.get("CI")
 # SpatialData.write() had a regression with ome-zarr>=0.14:
 # https://github.com/scverse/spatialdata/issues/1090
@@ -97,6 +99,7 @@ def install(session):
         "integrations",
         "docs",
         "cli",
+        "cli-evolve",
         "permissions",
         "profile",
         "minimal",
@@ -152,8 +155,8 @@ def install_ci(session, group):
         )
         run(session, "uv pip install --system s3fs==2026.9.0")  # check the upper bound
     elif group == "biology":
-        extras += "fcs"
-        run(session, "uv pip install --system ipywidgets")
+        extras += "fcs,lance"
+        run(session, "uv pip install --system ipywidgets matplotlib pillow")
     elif group == "faq":
         extras += "zarr_v2"
     elif group == "storage":
@@ -191,32 +194,36 @@ def install_ci(session, group):
             session,
             "uv pip install --system --no-deps ./sub/pertdb",
         )
-    elif group == "cli":
-        pass
+    elif group == "cli-evolve":
+        run(session, "uv pip install --system 'pyinstrument>=5'")
     elif group == "permissions":
         pass
     elif group == "profile":
         pass
     elif group == "minimal":
-        run(session, "uv pip install --system pytest")
-        if IS_PR:
+        # pytest-cov 7 drops subprocess measurement, same pin as the dev extra.
+        run(session, "uv pip install --system pytest 'pytest-cov<7.0.0'")
+        if not ON_RELEASE:
             # lamin-cli depends on lamindb-core, and this checkout pins that
             # lamin-cli. Published lamindb-core releases pin older lamin-cli
             # versions, so the local checkouts have to be resolved together.
+            # Editable lamindb so coverage measures the checkout, same paths as
+            # the other groups.
             run(
-                session, "uv pip install --system ./sub/lamindb-setup ./sub/lamin-cli ."
+                session,
+                "uv pip install --system ./sub/lamindb-setup ./sub/lamin-cli -e .",
             )
         else:
-            run(session, "uv pip install --system .")
+            run(session, "uv pip install --system -e .")
         return
 
     extras = "," + extras if extras != "" else extras
-    # on the release branch, do not use submodules but run with pypi install
-    # only exception is the docs group which should always use the submodule
-    # to push docs fixes fast
-    # resolve submodules in the same command as lamindb-core: lamin-cli depends
+    # The release branch installs published packages. Every other branch installs
+    # the submodule checkouts. Docs and profile always use the submodule so docs
+    # fixes can ship without a package release.
+    # Resolve submodules in the same command as lamindb-core: lamin-cli depends
     # on lamindb-core, which pins this lamin-cli, and published lamindb-core
-    # releases pin older lamin-cli versions
+    # releases pin older lamin-cli versions.
     lamindb = f"-e .[full,dev{extras}]"
     # numcodecs<0.16 (required by zarr<3) has no Python 3.14 wheel. Its bundled
     # c-blosc does `typedef _Bool bool`, which GCC 15 rejects because C23 makes
@@ -227,7 +234,7 @@ def install_ci(session, group):
         cflags = build_env.get("CFLAGS", "")
         if "-std=" not in cflags:
             build_env["CFLAGS"] = f"{cflags} -std=gnu17".strip()
-    if IS_PR or group == "docs" or group == "profile":
+    if not ON_RELEASE or group in {"docs", "profile"}:
         run(
             session,
             f"uv pip install --system {lamindb} ./sub/lamindb-setup ./sub/lamin-cli ./sub/bionty ./sub/pertdb",
@@ -347,13 +354,14 @@ def prepare(session):
         "transfer-sqlite",
         "transfer-postgres",
         "cli",
+        "cli-evolve",
         "permissions",
         "minimal",
     ],
 )
 def test(session, group):
     # we likely don't need auth in many other groups, but have to carefully expand this
-    if group not in {"curator", "no-instance", "minimal"}:
+    if group not in {"curator", "no-instance", "minimal", "cli-evolve"}:
         login_testuser2(session)
         login_testuser1(session)
     # this is mostly needed for the docs so that we don't render Django's entire public API
@@ -440,12 +448,15 @@ def test(session, group):
             session,
             f"pytest {coverage_args} ./sub/lamin-cli/tests/core {duration_args}",
         )
+    elif group == "cli-evolve":
+        run(
+            session,
+            f"pytest {coverage_args} ./sub/lamin-cli/tests/evolve {duration_args}",
+        )
     elif group == "permissions":
         run(session, f"pytest {coverage_args} ./tests/permissions")
     elif group == "minimal":
-        env_minimal = os.environ.copy()
-        env_minimal["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
-        run(session, "pytest ./tests/minimal", env=env_minimal)
+        run(session, f"pytest {coverage_args} ./tests/minimal {duration_args}")
     # move artifacts into right place
     if group in {"tutorial", "guide", "tiledbsoma", "biology"}:
         target_dir = Path(f"./docs/{group}")
@@ -506,7 +517,7 @@ def clidocs(session):
                     help_string = normalize_help_usage(help_string)
                     help_docstring = help_dict["docstring"]
 
-                    pyr_alt_delimiter = "→ Python/R alternative:"
+                    pyr_alt_delimiter = "→ Py/R alternative:"
 
                     if pyr_alt_delimiter in help_docstring:
                         help_docstring, pyr_alt_string = help_docstring.split(

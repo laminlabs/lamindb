@@ -114,16 +114,29 @@ def test_feature_init():
     feat1.delete(permanent=True)
 
     # string and list syntax for categorical dtypes should be equivalent and work
+    # Reconstructing a Feature preserves its settings when omitted or passed as None.
     feat2 = ln.Feature(
-        name="feat2", dtype="str", description="feat2", regex="a+"
+        name="feat2",
+        dtype="str",
+        description="feat2",
+        regex="a+",
+        default_value="a",
+        nullable=False,
+        coerce=True,
     ).save()
     feat2_again = ln.Feature(name="feat2", dtype="str", description="feat2").save()
     assert feat2 == feat2_again
     assert feat2_again.regex == "a+"
+    feat2_again = ln.Feature(
+        name="feat2", dtype="str", default_value=None, nullable=None, coerce=None
+    )
     feat2_again.regex = None
     feat2_again.save()
     feat2.refresh_from_db()
     assert feat2.regex is None
+    assert feat2.default_value == "a"
+    assert feat2.nullable is False
+    assert feat2.coerce is True
     feat2.delete(permanent=True)
 
     # categorical dtype with union of registries using string syntax must be valid
@@ -164,6 +177,12 @@ def test_feature_values_through_roundtrip():
     )
     assert get_feature_values_through_source_uid(books_feature) == author_feature.uid
     books_feature.save()
+    # Artifact and Run are valid values_through dtypes, including scalar targets.
+    link_dtypes = (
+        ("values-from-coverage", ln.Artifact, "values-from-commit", ln.Record),
+        ("values-from-run-report", ln.Run, "values-from-run", ln.Run),
+    )
+    extra_features = []
     try:
         assert books_feature._aux["vf"] == author_feature.uid
         assert books_feature.values_through.uid == author_feature.uid
@@ -171,6 +190,14 @@ def test_feature_values_through_roundtrip():
         assert author_feature.related_feature.uid == books_feature.uid
         reloaded_books_feature = ln.Feature.get(uid=books_feature.uid)
         assert reloaded_books_feature.values_through.uid == author_feature.uid
+        for derived_name, derived_dtype, source_name, source_dtype in link_dtypes:
+            source = ln.Feature(name=source_name, dtype=source_dtype).save()
+            extra_features.append(source)
+            derived = ln.Feature(
+                name=derived_name, dtype=derived_dtype, values_through=source
+            ).save()
+            extra_features.append(derived)
+            assert derived.values_through.uid == source.uid
 
         # Derived features cannot be used for ordering, including after reload.
         for model in (ln.Artifact, ln.Run, ln.Record):
@@ -197,6 +224,8 @@ def test_feature_values_through_roundtrip():
                 values_through=author_feature,
             )
     finally:
+        for feature in reversed(extra_features):
+            feature.delete(permanent=True)
         books_feature.delete(permanent=True)
         author_feature.delete(permanent=True)
 
@@ -204,7 +233,7 @@ def test_feature_values_through_roundtrip():
 def test_feature_values_through_sqlrecord_field_roundtrip():
     feature = ln.Feature(
         name="values-from-created-at",
-        dtype="datetime64[ns, UTC]",
+        dtype="datetime[UTC]",
         values_through="created_at",
     ).save()
     try:
@@ -533,11 +562,16 @@ def test_serialize_pandas_datetime_dtypes():
     string_cat_series = pd.Series(["a", "b", "a"], dtype="category")
 
     assert serialize_pandas_dtype(datetime_series.dtype) == "datetime"
-    assert serialize_pandas_dtype(datetime_tz_series.dtype) == "datetime64[ns, UTC]"
+    assert serialize_pandas_dtype(datetime_tz_series.dtype) == "datetime[UTC]"
+    assert (
+        serialize_pandas_dtype(datetime_tz_series.astype("datetime64[us, UTC]").dtype)
+        == "datetime[UTC]"
+    )
     assert serialize_pandas_dtype(string_cat_series.dtype) == "cat[ULabel]"
 
 
 def test_dtype_as_object_covers_simple_fallbacks():
+    assert dtype_as_object("datetime[UTC]") is datetime
     assert dtype_as_object("datetime64[ns, UTC]") is datetime
     assert dtype_as_object("dict") is dict
     assert dtype_as_object(None) is None  # type: ignore[arg-type]

@@ -5,9 +5,11 @@ execute_via: python
 # Query tables in storage
 
 This guide walks through querying tabular datasets stored in parquet and related file formats.
-Queries stream directly from disk or cloud storage with PyArrow, Polars or DuckDB.
+Queries stream directly from disk or cloud storage with PyArrow, Polars, or DuckDB.
 
-For an in-depth example and a complex dataset, read this blog post: [blog.lamin.ai/1000genomes](https://blog.lamin.ai/1000genomes).
+For an in-depth example, read this blog post: [blog.lamin.ai/1000genomes](https://blog.lamin.ai/1000genomes).
+
+For managing datasets using the LanceDB and other array formats, see {doc}`arrays`.
 
 ```python
 import lamindb as ln
@@ -27,7 +29,7 @@ dataset = artifact.open()
 dataset
 ```
 
-To open a **collection** (a sharded dataset), call:
+To open a **collection** of parquet files -- a sharded dataset similar to an Iceberg table -- call:
 
 ```python
 collection = db.Collection.get(key="sharded_parquet_collection")
@@ -35,7 +37,7 @@ dataset = collection.open()
 dataset
 ```
 
-We recommended to use {class}`~lamindb.Collection` to manage large-scale datasets as this gives you typical lakehouse guarantees. For more background, read {doc}`architecture`.
+We recommend to use {class}`~lamindb.Collection` to manage large-scale datasets as this gives you typical lakehouse guarantees. For more background, read {doc}`architecture`.
 
 <!-- #region -->
 
@@ -56,7 +58,7 @@ dataset
 
 ## Queries
 
-Filters push down into Parquet row groups — only matching data is read from storage, not the whole file.
+Stream data via `pyarrow`:
 
 ```python
 import pyarrow.compute as pc
@@ -78,16 +80,14 @@ counts.head()
 
 These filters run the same way on every engine below. For heavier patterns — schema evolution, time travel, appends, and concurrent writers — the [LaminDB lakehouse benchmark](https://lamin.ai/blog/lakehouse-benchmark) walks through all six operations end to end across the five engines on a shared genomics dataset.
 
-## Choosing a query engine
-
-By default `Artifact.open()` and `Collection.open()` use `pyarrow` to lazily open dataframes. `polars` can also be used by passing `engine="polars"`. Note also that `.open(engine="polars")` returns a context manager with [LazyFrame](https://docs.pola.rs/api/python/stable/reference/lazyframe/index.html).
+By default `Artifact.open()` and `Collection.open()` use `pyarrow` to lazily open dataframes. `polars` can also be used by passing `engine="polars"`, which returns a [LazyFrame](https://docs.pola.rs/api/python/stable/reference/lazyframe/index.html).
 
 ```python
 with collection.open(engine="polars") as lazy_df:
     display(lazy_df.collect().to_pandas())
 ```
 
-LaminDB artifacts are plain files or folders on S3, so any engine that reads the format works. DuckDB and Iceberg read Parquet. A `.lance` artifact opens with `artifact.lance.open()` as a LanceDB table. You pick the engine based on your query pattern.
+LaminDB artifacts are plain files or folders on S3, so any engine that reads the format works. DuckDB and Iceberg read Parquet. You pick the engine based on your query pattern.
 
 ::::::{tab-set}
 :::::{tab-item} PyArrow
@@ -150,26 +150,6 @@ table = catalog.create_table("demo.data", schema=arrow.schema)
 table.append(arrow)
 
 result = table.scan(row_filter=NotNull("cell_type")).to_arrow().to_pandas()
-```
-
-:::::
-
-:::::{tab-item} LanceDB
-A `.lance` artifact is one LanceDB table. Register an existing directory with `from_lance()`. `artifact.lance.open()` returns that table, and filters run in Lance.
-
-```{code-block} python
-import pandas as pd
-
-df = pd.DataFrame(
-    {
-        "cell_type": ["T cell", None, "B cell"],
-        "n_genes": [1000, 800, 1200],
-    }
-)
-artifact = ln.Artifact.from_dataframe(df, key="example_datasets/small.lance").save()
-table = artifact.lance.open()
-
-result = table.search().where("cell_type IS NOT NULL", prefilter=True).limit(5).to_pandas()
 ```
 
 :::::

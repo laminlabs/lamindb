@@ -21,6 +21,12 @@ from lamindb_setup.errors import (
     ModuleWasntConfigured,
 )
 
+from lamindb.base.dtypes import (
+    UTC_DATETIME_DTYPE,
+    is_datetime_dtype,
+    is_exact_datetime_dtype,
+    is_utc_datetime_dtype,
+)
 from lamindb.base.fields import (
     BooleanField,
     CharField,
@@ -307,11 +313,7 @@ def dtype_as_object(dtype_str: str) -> type | None:
             from datetime import date
 
             return date
-        elif dtype_str == "datetime":
-            from datetime import datetime
-
-            return datetime
-        elif dtype_str == "datetime64[ns, UTC]":
+        elif is_datetime_dtype(dtype_str):
             from datetime import datetime
 
             return datetime
@@ -653,7 +655,11 @@ def serialize_dtype(
 
 def serialize_pandas_dtype(pandas_dtype: ExtensionDtype) -> str:
     """Convert pandas ExtensionDtype to simplified string representation."""
-    from pandas.api.types import CategoricalDtype, is_string_dtype
+    from pandas.api.types import (
+        CategoricalDtype,
+        is_datetime64_any_dtype,
+        is_string_dtype,
+    )
 
     if is_string_dtype(pandas_dtype):
         if not isinstance(pandas_dtype, CategoricalDtype):
@@ -663,14 +669,17 @@ def serialize_pandas_dtype(pandas_dtype: ExtensionDtype) -> str:
     # there are string-like categoricals and "pure" categoricals (pd.Categorical)
     elif isinstance(pandas_dtype, CategoricalDtype):
         dtype = "cat[ULabel]"
-    elif hasattr(pandas_dtype, "tz") and pandas_dtype.tz is not None:
-        dtype = "datetime64[ns, UTC]"
+    elif is_datetime64_any_dtype(pandas_dtype):
+        # Resolution is a storage detail. datetime64[ns] and datetime64[us, UTC]
+        # are used only when a feature sets them explicitly.
+        tz = getattr(pandas_dtype, "tz", None)
+        dtype = UTC_DATETIME_DTYPE if tz is not None else "datetime"
     else:
         # strip precision qualifiers
         dtype = "".join(dt for dt in pandas_dtype.name if not dt.isdigit())
         if dtype == "uint":
             dtype = "int"
-    if dtype.startswith("datetime") and dtype != "datetime64[ns, UTC]":
+    if dtype.startswith("datetime") and not is_utc_datetime_dtype(dtype):
         dtype = dtype.split("[")[0]
     if dtype != "cat[ULabel]":
         assert dtype in FEATURE_DTYPES  # noqa: S101
@@ -689,7 +698,9 @@ def convert_to_pandas_dtype(lamin_dtype: str) -> str | pd.CategoricalDtype:
         "float": "float64",
         "bool": "boolean",  # Nullable boolean
         "datetime": "datetime64[ns]",
-        "datetime64[ns, UTC]": "datetime64[ns, UTC]",
+        # Concrete dtype used when a column has to be allocated. Validation
+        # accepts every resolution.
+        UTC_DATETIME_DTYPE: "datetime64[us, UTC]",
         "date": "object",  # preserve Date objects
         "dict": "object",  # dicts are stored as object dtype in pandas
     }
@@ -892,7 +903,13 @@ def process_init_feature_arguments(args, kwargs):
     if dtype is not None:
         if not isinstance(dtype, str):
             dtype_str = serialize_dtype(dtype)
-        elif dtype in {"num", "path", "url"}:
+        elif (
+            dtype in {"num", "path", "url"}
+            or is_utc_datetime_dtype(dtype)
+            or is_exact_datetime_dtype(dtype)
+        ):
+            # These strings have no Python type that round-trips. datetime
+            # serializes to "datetime", not "datetime[UTC]".
             dtype_str = dtype
         else:
             logger.warning(
@@ -1099,7 +1116,9 @@ class Feature(SQLRecord, HasType, CanCurate, HasSynonyms, TracksRun, TracksUpdat
 
     A feature that stores values on a :class:`~lamindb.Record` field::
 
-        ln.Feature(name="created_at", dtype=datetime, values_through="created_at").save()
+        ln.Feature(
+            name="created_at", dtype="datetime[UTC]", values_through="created_at"
+        ).save()
         ln.Feature(name="external_id", dtype=str, values_through="reference").save()
 
     General notes
@@ -1431,10 +1450,6 @@ class Feature(SQLRecord, HasType, CanCurate, HasSynonyms, TracksRun, TracksUpdat
             _compile_regex(regex)
         default_value = kwargs.pop("default_value", None)
         nullable = kwargs.pop("nullable", None)
-        # Default nullable to True for non-type features
-        is_type = kwargs.get("is_type", False)
-        if nullable is None and not is_type:
-            nullable = True
         cat_filters = kwargs.pop("cat_filters", None)
         if "coerce_dtype" in kwargs:
             warnings.warn(
@@ -1448,9 +1463,14 @@ class Feature(SQLRecord, HasType, CanCurate, HasSynonyms, TracksRun, TracksUpdat
         values_through = kwargs.pop("values_through", None)
         kwargs = process_init_feature_arguments(args, kwargs)
         super().__init__(*args, **kwargs)
-        self.default_value = default_value
-        self.nullable = nullable
-        self.coerce = coerce
+        if default_value is not None:
+            self.default_value = default_value
+        if nullable is not None:
+            self.nullable = nullable
+        elif self._state.adding and not self.is_type:
+            self.nullable = True
+        if coerce is not None:
+            self.coerce = coerce
         dtype_str = kwargs.pop("_dtype_str", None)
         if cat_filters:
             if "|" in dtype_str:
@@ -1814,18 +1834,26 @@ class Feature(SQLRecord, HasType, CanCurate, HasSynonyms, TracksRun, TracksUpdat
         )
         configured_dtype = parse_dtype(self._dtype_str)
         source_dtype = parse_dtype(values_through._dtype_str)
+        link_registries = {"Record", "Artifact", "Run"}
+        configured_registry = None
+        if len(configured_dtype) == 1:
+            configured_registry = configured_dtype[0].get("registry_str")
+        source_registry = None
+        if len(source_dtype) == 1:
+            source_registry = source_dtype[0].get("registry_str")
         assert (
-            len(configured_dtype) == 1
-            and len(source_dtype) == 1
-            and configured_dtype[0].get("registry_str") == "Record"
-            and source_dtype[0].get("registry_str") == "Record"
+            configured_registry in link_registries
+            and source_registry in link_registries
         ), (
-            "Feature(..., values_through=...) requires both features to have a Record dtype"
+            "Feature(..., values_through=...) requires both features to have a "
+            "Record, Artifact, or Run dtype"
         )
-        assert configured_dtype[0].get("list", False), (
-            "Feature(..., values_through=...) requires the configured feature "
-            "to have a list[Record] dtype"
-        )
+        # Reverse record relations are many-valued. Artifact and Run may be scalar.
+        if configured_registry == "Record":
+            assert configured_dtype[0].get("list", False), (
+                "Feature(..., values_through=...) requires the configured feature "
+                "to have a list[Record] dtype"
+            )
 
     def _clear_values_feature_pair(self) -> None:
         source_uid = self._values_feature_uid

@@ -57,7 +57,7 @@ from ..core._compat import (
     with_package_obj,
 )
 from ..core._settings import settings
-from ..core.storage._lance import LanceAccessor
+from ..core.storage._via import ViaAccessor
 from ..errors import (
     FieldValidationError,
     IntegrityError,
@@ -195,6 +195,7 @@ if TYPE_CHECKING:
         BackedAccessor,
         SpatialDataAccessor,
     )
+    from ..core.storage._lance import LanceAccessor
     from ..core.storage.types import ScverseDataStructures
     from ._label_manager import LabelManager
     from .block import ArtifactBlock
@@ -220,6 +221,7 @@ else:
     AnnDataAccessor = Any
     BackedAccessor = Any
     SpatialDataAccessor = Any
+    LanceAccessor = Any
     ScverseDataStructures = Any
     LabelManager = Any
     ArtifactBlock = Any
@@ -497,11 +499,14 @@ def get_stat_or_artifact(
             return size, hash, hash_type, n_files, None
     elif settings.creation.artifact_skip_size_hash and _run_artifact_space_id is None:
         return None, None, None, n_files, None
+    elif getattr(path, "suffix", None) == ".lance" and path.is_dir():
+        from ..core.storage._lance import hash_lance_directory
+
+        size, hash, hash_type, n_files = hash_lance_directory(path)
     elif not isinstance(path, LocalPathClasses):
         size, hash, hash_type = None, None, None
         try:
-            stat = path.stat()  # one network request
-            if stat is not None:
+            if (stat := path.stat()) is not None:  # one network request
                 # convert UPathStatResult to fsspec info dict
                 stat = stat.as_info()
                 if (store_type := stat["type"]) == "file":
@@ -1522,6 +1527,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         description: `str | None = None` A description.
         kind: `Literal["dataset", "model"] | str | None = None` Distinguish models from datasets from other files & folders.
         features: `dict | None = None` External features to annotate via :class:`~lamindb.models.FeatureManager.set_values`.
+        extra_data: `dict | None = None` Extra data in JSON format, not validated as features.
         schema: `Schema | None = None` A schema to validate features.
         revises: `Artifact | None = None` Previous version of the artifact. An alternative to passing `key` when creating a new version.
         run: `Run | bool | None = None` The run that creates the artifact. If `False`, suppress tracking the run.
@@ -1547,8 +1553,9 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             Create an artifact from a `DataFrame`.
         :meth:`~lamindb.Artifact.from_lance`
             Create an artifact from a `.lance` directory.
-        :attr:`~lamindb.Artifact.lance`
-            Read a `.lance` artifact and save a new version after adding rows or columns.
+        :attr:`~lamindb.Artifact.via`
+            Format-specific accessors. `.lance` reads a `.lance` artifact and
+            saves a new version after adding rows or columns.
         :meth:`~lamindb.Artifact.from_anndata`
             Create an artifact from an `AnnData`.
         :meth:`~lamindb.Artifact.from_spatialdata`
@@ -1808,29 +1815,40 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         return LabelManager(self)
 
     @property
-    def lance(self) -> LanceAccessor:
-        """LanceDB table for this `.lance` artifact.
+    def via(self) -> ViaAccessor:
+        """Access this artifact through a format-specific library.
 
-        :meth:`~lamindb.core.storage.LanceAccessor.open` reads the version pinned on
-        this artifact. :meth:`~lamindb.core.storage.LanceAccessor.add` appends rows
-        and :meth:`~lamindb.core.storage.LanceAccessor.add_columns` adds columns.
-        Both save a new artifact version and leave this one pinned.
+        Libraries that only some artifacts support live here.
+        :attr:`~lamindb.core.storage.ViaAccessor.lance` is the LanceDB table for
+        a `.lance` artifact. Other accessors, for libraries such as Icechunk,
+        will live here too.
 
         Examples:
 
             Open the pinned Lance version::
 
-                table = artifact.lance.open()
+                table = artifact.via.lance.open()
 
             Append rows::
 
-                revised = artifact.lance.add(new_rows)
+                revised = artifact.via.lance.add(new_rows)
 
             Add a column::
 
-                revised = artifact.lance.add_columns({"score": "n_genes * 2"})
+                revised = artifact.via.lance.add_columns({"score": "n_genes * 2"})
         """
-        return LanceAccessor(self)
+        return ViaAccessor(self)
+
+    # Never released. Pre-release callers only; remove soon.
+    @property
+    @deprecated("via.lance")
+    def lance(self) -> LanceAccessor:
+        """LanceDB table for this `.lance` artifact.
+
+        .. deprecated::
+           Use `.via.lance`.
+        """
+        return self.via.lance
 
     id: int = models.AutoField(primary_key=True)
     """Internal id, valid only in one DB instance."""
@@ -2033,6 +2051,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         kind: ArtifactKind | str | None = None,
         otype: str | None = None,
         features: dict[str, Any] | None = None,
+        extra_data: dict | None = None,
         schema: Schema | None = None,
         revises: Artifact | None = None,
         overwrite_versions: bool | None = None,
@@ -2081,6 +2100,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         overwrite_versions: bool | None = kwargs.pop("overwrite_versions", None)
         version_tag: str | None = kwargs.pop("version_tag", kwargs.pop("version", None))
         features: dict[str, Any] | None = kwargs.pop("features", None)
+        extra_data: dict | None = kwargs.pop("extra_data", None)
         skip_hash_lookup: bool | None = kwargs.pop("skip_hash_lookup", None)
         to_disk_kwargs: dict[str, Any] | None = kwargs.pop("to_disk_kwargs", None)
         format = kwargs.pop("format", None)
@@ -2348,7 +2368,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             # update key from inferred value
             key = privates.pop("key")
             # adding "key" here is dangerous because key might be auto-populated
-            attr_to_update = {"description": description}
+            attr_to_update = {"description": description, "extra_data": extra_data}
             if schema is not None:
                 attr_to_update["schema"] = schema
             if kwargs_or_artifact._key_is_virtual and kwargs_or_artifact.key is None:
@@ -2408,6 +2428,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         kwargs["kind"] = kind
         kwargs["version_tag"] = version_tag
         kwargs["description"] = description
+        kwargs["extra_data"] = extra_data
         kwargs["branch"] = branch
         kwargs["space"] = space
         kwargs["otype"] = otype
@@ -2425,6 +2446,12 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         super().__init__(**kwargs)
         if validated_features is not None:
             self._external_features = validated_features
+        # `from_lance()` and `from_dataframe()` also pin this. Doing it here
+        # covers `Artifact(some_dir.lance)` and `lamin save`.
+        if self.suffix == ".lance" and self._state.adding:
+            from ..core.storage._lance import record_current_lance_version
+
+            record_current_lance_version(self)
 
     @property
     @deprecated("run.transform")
@@ -2684,7 +2711,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             Store the same dataframe as one LanceDB table::
 
                 artifact = ln.Artifact.from_dataframe(df, key="examples/dataset1.lance").save()
-                artifact.lance.open()
+                artifact.via.lance.open()
 
             With validation and annotation::
 
@@ -2839,8 +2866,9 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
 
         Registers the directory and opens it once to record the row count and
         the current Lance version. Read the table with
-        :meth:`~lamindb.core.storage.LanceAccessor.open`. On S3, AWS credentials are read
-        from the path when the table is opened.
+        :meth:`~lamindb.core.storage.LanceAccessor.open` through
+        `artifact.via.lance`. On S3, AWS credentials are read from the path
+        when the table is opened.
 
         Support for validating columns will be added soon. Use
         :meth:`~lamindb.Artifact.from_dataframe` to validate columns for now.
@@ -2852,14 +2880,18 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             revises: An old version of the artifact.
             run: The run that creates the artifact.
 
-        Example::
+        Examples:
 
-            import lamindb as ln
+            Register an existing LanceDB table on S3::
 
-            artifact = ln.Artifact.from_lance(
-                "s3://mybucket/table.lance", description="a LanceDB table"
-            ).save()
-            artifact.lance.open()
+                import lamindb as ln
+
+                artifact = ln.Artifact.from_lance(
+                    "s3://mybucket/table.lance", description="a LanceDB table"
+                ).save()
+                artifact.via.lance.open()
+
+            For more, see: :doc:`arrays`.
         """
         if not isinstance(path, (str, Path, UPath)) or UPath(path).suffix != ".lance":
             raise ValueError("Pass a path to a .lance directory.")
@@ -3502,6 +3534,8 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         - `tiledbsoma` (`.tiledbsoma`)
         - generic arrays (`.h5`, `.zarr`)
 
+        A `.lance` artifact opens with `artifact.via.lance.open()`.
+
         Args:
             mode: can be `"r"` or `"w"` (write mode) for `tiledbsoma` stores,
                 `"r"` or `"r+"` for `AnnData` or `SpatialData` `zarr` stores,
@@ -3559,7 +3593,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         if self._overwrite_versions and not self.is_latest:
             raise ValueError(OUTDATED_ARTIFACT_FILES_OVERWRITTEN_MSG)
         if self.suffix == ".lance":
-            raise ValueError("Use artifact.lance.open() to open a .lance artifact.")
+            raise ValueError("Use artifact.via.lance.open() to open a .lance artifact.")
         # all hdf5 suffixes including gzipped
         h5_suffixes = [".h5", ".hdf5", ".h5ad"]
         h5_gz_suffixes = []
@@ -3700,7 +3734,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         if self._overwrite_versions and not self.is_latest:
             raise ValueError(OUTDATED_ARTIFACT_FILES_OVERWRITTEN_MSG)
         if self.suffix == ".lance" and self.otype != "DataFrame":
-            raise ValueError("Use artifact.lance.open() to open a .lance artifact.")
+            raise ValueError("Use artifact.via.lance.open() to open a .lance artifact.")
 
         if hasattr(self, "_memory_rep") and self._memory_rep is not None:
             access_memory = self._memory_rep

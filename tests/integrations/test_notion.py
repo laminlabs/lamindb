@@ -3260,7 +3260,7 @@ def test_plan_metadata_highlights_record_field_mappings_in_feature_details(synce
     feature_plan = [
         ("Name", "str", str),
         ("summary", "str", str),
-        ("created_at", "datetime64[ns, UTC]", datetime),
+        ("created_at", "datetime[UTC]", "datetime[UTC]"),
         ("project", "list[Project]", list[ln.Project]),
     ]
     schema = MagicMock()
@@ -3297,7 +3297,7 @@ def test_plan_metadata_highlights_record_field_mappings_in_feature_details(synce
     assert report.create_features == [
         "Organizations / Name: str -> Schema.index",
         "Organizations / summary: str -> Record.description",
-        "Organizations / created_at: datetime64[ns, UTC] -> Record.created_at",
+        "Organizations / created_at: datetime[UTC] -> Record.created_at",
         "Organizations / project: list[Project] -> LaminDB.Project registry",
     ]
 
@@ -3575,6 +3575,28 @@ def test_feature_dtype_for_date_values_through_date(syncer):
     assert syncer._feature_dtype_label_from_notion_type("date") == "date"
     assert dtype is date
     assert syncer._serialize_feature_dtype(dtype) == "date"
+
+
+def test_feature_dtype_for_created_time_is_utc_datetime(syncer):
+    from lamindb.base.dtypes import is_utc_datetime_dtype
+
+    for notion_type in ("created_time", "last_edited_time"):
+        dtype = syncer._feature_dtype_from_notion_type(notion_type)
+        assert syncer._feature_dtype_label_from_notion_type(notion_type) == (
+            "datetime[UTC]"
+        )
+        assert dtype == "datetime[UTC]"
+        assert is_utc_datetime_dtype(syncer._serialize_feature_dtype(dtype))
+
+
+def test_dtype_from_notion_property_maps_created_time_to_utc_datetime(syncer):
+    dtype_label, dtype = syncer._dtype_from_notion_property(
+        "Notes",
+        "Created",
+        {"type": "created_time"},
+    )
+    assert dtype_label == "datetime[UTC]"
+    assert dtype == "datetime[UTC]"
 
 
 def test_dtype_from_notion_property_maps_date_to_date(syncer):

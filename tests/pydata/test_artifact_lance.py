@@ -45,8 +45,9 @@ def test_lance_table_roundtrip_filter_schema_and_versions(tmp_path: Path):
         assert list(loaded["n_genes"]) == [0, 1, 2]
         with pytest.raises(ValueError, match="lance.open"):
             artifact.open()
-        assert repr(artifact.lance) == "LanceAccessor(lance/cells.lance)"
-        table = artifact.lance.open()
+        assert repr(artifact.via) == "ViaAccessor(lance/cells.lance)"
+        assert repr(artifact.via.lance) == "LanceAccessor(lance/cells.lance)"
+        table = artifact.via.lance.open()
         filtered = (
             table.search()
             .where("cell_type IS NOT NULL", prefilter=True)
@@ -67,7 +68,7 @@ def test_lance_table_roundtrip_filter_schema_and_versions(tmp_path: Path):
         assert from_path.uid != artifact.uid
         assert from_path.suffix == ".lance"
         assert from_path.n_observations == 3
-        table = from_path.lance.open()
+        table = from_path.via.lance.open()
         assert table.count_rows() == 3
         from lamindb.core.storage._lance import lance_version
 
@@ -90,7 +91,7 @@ def test_lance_table_roundtrip_filter_schema_and_versions(tmp_path: Path):
         assert revised._single_path_across_versions is True
         assert artifact._single_path_across_versions is True
         assert not artifact.is_latest
-        assert revised.lance.open().count_rows() == 2
+        assert revised.via.lance.open().count_rows() == 2
         with pytest.raises(ValueError, match="overwritten"):
             artifact.open()
 
@@ -100,8 +101,8 @@ def test_lance_table_roundtrip_filter_schema_and_versions(tmp_path: Path):
         collection = ln.Collection([revised, other], key="lance/release").save()
         with pytest.raises(ValueError, match="separate tables"):
             collection.open()
-        assert revised.lance.open().count_rows() == 2
-        assert other.lance.open().count_rows() == 1
+        assert revised.via.lance.open().count_rows() == 2
+        assert other.via.lance.open().count_rows() == 1
     finally:
         if collection is not None:
             collection.delete(permanent=True)
@@ -116,7 +117,7 @@ def test_lance_add_keeps_one_directory_and_pins_versions():
     ).save()
     revised = None
     try:
-        revised = artifact.lance.add(_cells(["B cell"]))
+        revised = artifact.via.lance.add(_cells(["B cell"]))
         artifact.refresh_from_db()
 
         assert revised.path == artifact.path
@@ -126,16 +127,16 @@ def test_lance_add_keeps_one_directory_and_pins_versions():
         assert revised.n_observations == 2
         assert artifact._single_path_across_versions
         assert revised._single_path_across_versions
-        assert artifact.lance.open().count_rows() == 1
-        assert revised.lance.open().count_rows() == 2
+        assert artifact.via.lance.open().count_rows() == 1
+        assert revised.via.lance.open().count_rows() == 2
         with pytest.raises(ValueError, match="overwritten"):
             artifact.open()
 
-        again = revised.lance.add(_cells(["NK cell"]))
+        again = revised.via.lance.add(_cells(["NK cell"]))
         revised.refresh_from_db()
         assert again.path == revised.path
-        assert again.lance.open().count_rows() == 3
-        assert revised.lance.open().count_rows() == 2
+        assert again.via.lance.open().count_rows() == 3
+        assert revised.via.lance.open().count_rows() == 2
         again.delete(permanent=True)
         revised = None
     finally:
@@ -152,15 +153,15 @@ def test_lance_add_columns_pins_the_previous_schema():
     ).save()
     revised = None
     try:
-        revised = artifact.lance.add_columns({"score": "n_genes * 2"})
+        revised = artifact.via.lance.add_columns({"score": "n_genes * 2"})
         artifact.refresh_from_db()
 
         assert revised.path == artifact.path
         assert revised.is_latest
         assert not artifact.is_latest
         assert revised.n_observations == 1
-        previous = artifact.lance.open().to_arrow()
-        current = revised.lance.open().to_arrow()
+        previous = artifact.via.lance.open().to_arrow()
+        current = revised.via.lance.open().to_arrow()
         assert "score" not in previous.column_names
         assert current.column("score").to_pylist() == [0]
     finally:
@@ -177,10 +178,10 @@ def test_lance_open_and_add_reject_bad_calls_and_pin_missing_version():
         _cells(["parquet"]), key="lance/not-lance.parquet"
     ).save()
     try:
-        with pytest.raises(ValueError, match="artifact.lance"):
-            parquet.lance.open()
-        with pytest.raises(ValueError, match="artifact.lance"):
-            parquet.lance.add(_cells(["B cell"]))
+        with pytest.raises(ValueError, match="artifact.via.lance"):
+            parquet.via.lance.open()
+        with pytest.raises(ValueError, match="artifact.via.lance"):
+            parquet.via.lance.add(_cells(["B cell"]))
     finally:
         parquet.delete(permanent=True)
 
@@ -190,7 +191,7 @@ def test_lance_open_and_add_reject_bad_calls_and_pin_missing_version():
         skip_hash_lookup=True,
     )
     with pytest.raises(ValueError, match="Save the artifact"):
-        unsaved.lance.add(_cells(["B cell"]))
+        unsaved.via.lance.add(_cells(["B cell"]))
 
     artifact = ln.Artifact.from_dataframe(
         _cells(["unpinned"]), key="lance/unpinned.lance"
@@ -203,20 +204,32 @@ def test_lance_open_and_add_reject_bad_calls_and_pin_missing_version():
         artifact.save()
         assert lance_version(artifact) is None
 
-        revised = artifact.lance.add(_cells(["B cell"]))
+        revised = artifact.via.lance.add(_cells(["B cell"]))
         artifact.refresh_from_db()
         pinned = lance_version(artifact)
         assert pinned is not None
         assert pinned != lance_version(revised)
-        assert artifact.lance.open().count_rows() == 1
-        assert revised.lance.open(version=pinned).count_rows() == 1
+        assert artifact.via.lance.open().count_rows() == 1
+        assert revised.via.lance.open(version=pinned).count_rows() == 1
         with pytest.raises(ValueError, match="latest"):
-            artifact.lance.add(_cells(["NK cell"]))
+            artifact.via.lance.add(_cells(["NK cell"]))
     finally:
         if revised is not None:
             revised.delete(permanent=True)
         elif artifact is not None:
             artifact.delete(permanent=True)
+
+
+def test_lance_property_is_deprecated():
+    artifact = ln.Artifact.from_dataframe(
+        _cells(["T cell"]), key="lance/deprecated-alias.lance"
+    ).save()
+    try:
+        with pytest.warns(DeprecationWarning, match="Use via.lance instead of lance"):
+            assert artifact.lance.open().count_rows() == 1
+        assert repr(artifact.via.lance) == "LanceAccessor(lance/deprecated-alias.lance)"
+    finally:
+        artifact.delete(permanent=True)
 
 
 def test_lance_suffix_from_format_dict():
@@ -236,8 +249,8 @@ def test_lance_from_polars_frame_and_lazyframe():
     try:
         assert eager.n_observations == 2
         assert lazy.n_observations == 2
-        assert eager.lance.open().count_rows() == 2
-        assert lazy.lance.open().count_rows() == 2
+        assert eager.via.lance.open().count_rows() == 2
+        assert lazy.via.lance.open().count_rows() == 2
     finally:
         lazy.delete(permanent=True)
         eager.delete(permanent=True)
@@ -346,6 +359,147 @@ def test_record_current_lance_version_keeps_an_existing_pin(monkeypatch):
     monkeypatch.setattr("lamindb.core.storage._lance.open_lance_table", fail)
     record_current_lance_version(artifact)
     assert lance_version(artifact) == 4
+
+
+def _stored_inodes(root: Path) -> dict[str, int]:
+    """Inodes of stored Lance files, excluding the mutable latest-version pointer."""
+    root = Path(root)
+    mutable = {"_versions/latest_version_hint.json", "_latest.manifest"}
+    return {
+        file.relative_to(root).as_posix(): file.stat().st_ino
+        for file in root.rglob("*")
+        if file.is_file() and file.relative_to(root).as_posix() not in mutable
+    }
+
+
+@pytest.mark.parametrize("v2_manifests", [True, False])
+def test_lance_save_keeps_fragments_and_pins_manifest_hash(
+    tmp_path: Path, v2_manifests: bool
+):
+    from lamindb.core.storage._lance import (
+        _copy_lance_file,
+        continues_lance_dataset,
+        lance_manifest_path,
+        lance_version,
+    )
+    from lamindb_setup.core.hashing import hash_file
+
+    local = tmp_path / "cells.lance"
+    database = lancedb.connect(
+        tmp_path.as_posix(),
+        storage_options={
+            "new_table_enable_v2_manifest_paths": str(v2_manifests).lower()
+        },
+    )
+    table = database.create_table("cells", _cells(["T cell"]))
+    key = f"lance/incremental-{v2_manifests}.lance"
+    artifact = ln.Artifact(local, key=key).save()
+    revised = None
+    try:
+        same = ln.Artifact(local, key=key).save()
+        assert same.uid == artifact.uid
+
+        stored = Path(artifact.path)
+        marker = stored / "remote-only.bin"
+        marker.write_bytes(b"remote-only")
+        before = _stored_inodes(stored)
+
+        table.add(_cells(["B cell"]), mode="append")
+        local_version = int(table.version)
+        del table
+        del database
+        revised = ln.Artifact(local, key=key).save()
+        artifact.refresh_from_db()
+
+        after = _stored_inodes(stored)
+        for relative, inode in before.items():
+            assert after[relative] == inode
+        assert marker.read_bytes() == b"remote-only"
+        assert not list(stored.rglob("*.tmp"))
+        assert lance_version(revised) == local_version
+        assert lance_version(artifact) != lance_version(revised)
+        assert artifact.via.lance.open().count_rows() == 1
+        assert revised.via.lance.open().count_rows() == 2
+
+        manifest = lance_manifest_path(stored, lance_version(artifact))
+        _, digest, _ = hash_file(Path(manifest))
+        assert artifact.hash == digest
+        hint = (stored / "_versions" / "latest_version_hint.json").read_text()
+        assert f'"version":{lance_version(revised)}' in hint.replace(" ", "")
+        with pytest.raises(FileNotFoundError):
+            lance_manifest_path(stored, 999)
+
+        occupied = tmp_path / "occupied"
+        occupied.write_text("not a lance directory")
+        assert continues_lance_dataset(local, occupied) is False
+        other = tmp_path / "other.lance"
+        (other / "_versions").mkdir(parents=True)
+        (other / "_versions" / "1.manifest").write_bytes(b"other-table")
+        assert continues_lance_dataset(local, other) is False
+
+        uploaded: dict[str, bytes] = {}
+
+        class CloudFile:
+            def upload_from(
+                self, source, create_folder=False, print_progress=True, **kwargs
+            ):
+                uploaded["body"] = Path(source).read_bytes()
+                uploaded["print_progress"] = print_progress
+
+        hint_file = stored / "_versions" / "latest_version_hint.json"
+        _copy_lance_file(hint_file, CloudFile(), overwrite=False, print_progress=False)
+        assert uploaded["body"] == hint_file.read_bytes()
+        assert uploaded["print_progress"] is False
+    finally:
+        if revised is not None:
+            revised.delete(permanent=True)
+        elif artifact is not None:
+            artifact.delete(permanent=True)
+
+
+def test_lance_save_of_older_copy_keeps_remote_fragment(tmp_path: Path):
+    from lamin_cli._save import save as lamin_save
+
+    local = tmp_path / "older.lance"
+    database = lancedb.connect(tmp_path.as_posix())
+    database.create_table("older", _cells(["T cell"]))
+    del database
+    key = "lance/older-copy.lance"
+    artifact = ln.Artifact(local, key=key).save()
+    revised = None
+    try:
+        stored = Path(artifact.path)
+        before = {
+            path.relative_to(stored).as_posix()
+            for path in stored.rglob("*")
+            if path.is_file()
+        }
+        revised = artifact.via.lance.add(_cells(["B cell"]))
+        artifact.refresh_from_db()
+        remote_only = {
+            path.relative_to(stored).as_posix()
+            for path in stored.rglob("*")
+            if path.is_file()
+        } - before
+        remote_only = {path for path in remote_only if path.startswith("data/")}
+        assert remote_only
+        assert all(not (local / relative).exists() for relative in remote_only)
+        from lamindb.core.storage._lance import store_lance_directory
+
+        store_lance_directory(local, stored, print_progress=False)
+
+        versions = ln.Artifact.filter(key=key).count()
+        assert lamin_save(local, key=key) is None
+        assert ln.Artifact.filter(key=key).count() == versions
+        for relative in remote_only:
+            assert (stored / relative).is_file()
+        assert artifact.via.lance.open().count_rows() == 1
+        assert revised.via.lance.open().count_rows() == 2
+    finally:
+        if revised is not None:
+            revised.delete(permanent=True)
+        elif artifact is not None:
+            artifact.delete(permanent=True)
 
 
 def test_import_lancedb_missing_extra(monkeypatch):
