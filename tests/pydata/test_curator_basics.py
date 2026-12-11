@@ -849,6 +849,318 @@ def test_pandera_dataframe_schema(
     ln.Feature.filter(is_type=True).delete(permanent=True)
 
 
+def test_pandera_column_rules():
+    import pyarrow.parquet as pq
+
+    schema = ln.Schema(
+        features=[
+            ln.Feature(
+                name="rule_id",
+                dtype=str,
+                unique=True,
+            ).save(),
+            ln.Feature(name="rule_group", dtype=str, nullable=True).save(),
+            ln.Feature(name="rule_rank", dtype=int).save(),
+        ],
+        unique=["rule_group", "rule_rank"],
+        sorted_by=["rule_group", ("rule_rank", False)],
+    ).save()
+    df = pd.DataFrame(
+        {
+            "rule_id": [None, "ID-2", "ID-3", "ID-4"],
+            "rule_group": ["a", "a", "b", "b"],
+            "rule_rank": [2, 1, 2, 1],
+        }
+    )
+    curator = ln.curators.DataFrameCurator(df, schema)
+    curator.validate()
+    options = {"row_group_size": 2}
+    artifact = curator.save_artifact(
+        key="curation/rules-pandas.parquet",
+        parquet_kwargs=options,
+    )
+    metadata = pq.ParquetFile(artifact.path).metadata
+    assert options == {"row_group_size": 2}
+    assert metadata.num_row_groups == 2
+    artifact.delete(permanent=True)
+
+    with pytest.raises(ValidationError, match=r"\['rule_id'\] must be unique"):
+        ln.curators.DataFrameCurator(
+            df.assign(rule_id=["ID-1", "ID-1", "ID-3", "ID-4"]), schema
+        ).validate()
+    with pytest.raises(ValidationError, match=r"\['rule_id'\] must be unique"):
+        ln.curators.DataFrameCurator(
+            df.assign(rule_id=[None, "ID-2", None, "ID-4"]), schema
+        ).validate()
+    duplicate_combination = pd.DataFrame(
+        {
+            "rule_id": ["ID-5", "ID-6", "ID-7"],
+            "rule_group": ["a", "a", "a"],
+            "rule_rank": [2, 2, 1],
+        }
+    )
+    with pytest.raises(
+        ValidationError, match=r"\['rule_group', 'rule_rank'\] must be unique"
+    ):
+        ln.curators.DataFrameCurator(duplicate_combination, schema).validate()
+    with pytest.raises(
+        ValidationError, match=r"\['rule_group', 'rule_rank'\] must be unique"
+    ):
+        ln.curators.DataFrameCurator(
+            df.assign(rule_group=["a", "a", None, None], rule_rank=[2, 1, 2, 2]),
+            schema,
+        ).validate()
+    with pytest.raises(ValidationError, match="not sorted"):
+        ln.curators.DataFrameCurator(
+            df.assign(rule_rank=[1, 2, 2, 1]), schema
+        ).validate()
+
+
+@pytest.mark.parametrize("descending", [False, True])
+def test_pandas_list_sort(descending):
+    import pyarrow.parquet as pq
+
+    feature = ln.Feature(name="pd_sort_list", dtype=list[int], nullable=True).save()
+    rank = ln.Feature(name="pd_sort_list_rank", dtype=int).save()
+    schema = ln.Schema(
+        features=[feature, rank],
+        sorted_by=[("pd_sort_list", not descending), ("pd_sort_list_rank", False)],
+        sort_order="ieee",
+    ).save()
+    prefix = [
+        ([], 9),
+        ([1], 9),
+        ([1, 2], 2),
+        ([1, 2], 1),
+        ([1, None], 9),
+        ([2, 0], 9),
+    ]
+    if descending:
+        prefix = [prefix[i] for i in [5, 2, 3, 4, 1, 0]]
+    df = pd.DataFrame(
+        [*prefix, (None, 2), (None, 1)], columns=[feature.name, rank.name]
+    )
+    curator = ln.curators.DataFrameCurator(df, schema)
+    curator.validate()
+    artifact = curator.save_artifact(
+        key=f"curation/pandas-list-sort-{descending}.parquet"
+    )
+    assert pq.read_table(artifact.path).column(feature.name).to_pylist() == [
+        row[0] for row in [*prefix, (None, 2), (None, 1)]
+    ]
+    artifact.delete(permanent=True)
+
+    for rows in [
+        [([1, None], 0), ([1, 2], 0)],
+        [([1, 2], 1), ([1, 2], 2)],
+        [(None, 0), ([1], 0)],
+    ]:
+        with pytest.raises(ValidationError, match="not sorted"):
+            ln.curators.DataFrameCurator(
+                pd.DataFrame(rows, columns=df.columns), schema
+            ).validate()
+    with pytest.raises(ValidationError):
+        ln.curators.DataFrameCurator(
+            pd.DataFrame([(["not an int"], 0)], columns=df.columns), schema
+        ).validate()
+
+
+def test_pandas_list_sort_requires_nonnullable_list():
+    feature = ln.Feature(
+        name="pd_required_list", dtype=list[int], nullable=False
+    ).save()
+    schema = ln.Schema(features=[feature], sorted_by=[feature.name]).save()
+    with pytest.raises(ValidationError):
+        ln.curators.DataFrameCurator(
+            pd.DataFrame({feature.name: [[1], None]}), schema
+        ).validate()
+
+
+@pytest.mark.parametrize("descending", [False, True])
+def test_pandas_struct_sort_with_nested_lists(descending):
+    feature = ln.Feature(name="pd_struct_sort", dtype=dict, nullable=True).save()
+    rank = ln.Feature(name="pd_struct_rank", dtype=int).save()
+    schema = ln.Schema(
+        [feature, rank],
+        sorted_by=[(feature.name, not descending), (rank.name, False)],
+        sort_order="ieee",
+    ).save()
+    first, second = ([2], [1]) if descending else ([1], [2])
+    rows = [
+        ({"x": 1, "n": {"items": first}}, 0),
+        ({"x": 1, "n": {"items": second}}, 0),
+        ({"x": None, "n": {"items": [1]}}, 0),
+        ({"x": None, "n": None}, 2),
+        (None, 1),
+    ]
+    frame = pd.DataFrame(rows, columns=[feature.name, rank.name])
+    curator = ln.curators.DataFrameCurator(frame, schema)
+    curator.validate()
+    artifact = curator.save_artifact(key=f"curation/pandas-struct-{descending}.parquet")
+    assert artifact.load()[feature.name].tolist() == [row[0] for row in rows]
+    artifact.delete(permanent=True)
+
+    invalid_rows = [
+        [(rows[2][0], 0), (rows[0][0], 0)],
+        [({"x": 1, "n": {"items": [None]}}, 0), (rows[0][0], 0)],
+        [(None, 1), ({"x": None, "n": None}, 2)],
+    ]
+    for invalid in invalid_rows:
+        with pytest.raises(ValidationError, match="not sorted"):
+            ln.curators.DataFrameCurator(
+                pd.DataFrame(invalid, columns=frame.columns), schema
+            ).validate()
+
+
+@pytest.mark.parametrize("arrow_backed", [False, True])
+def test_pandas_nested_compound_unique_and_roundtrip(arrow_backed):
+    import numpy as np
+    import pyarrow as pa
+
+    feature = ln.Feature(name="pd_unique_list", dtype=list[float]).save()
+    group = ln.Feature(name="pd_unique_group", dtype=str).save()
+    schema = ln.Schema([feature, group], unique=[feature.name, group.name]).save()
+    values = [[1.0, None], [1.0, float("nan")]]
+    series = (
+        pd.Series(values, dtype=pd.ArrowDtype(pa.list_(pa.float64())))
+        if arrow_backed
+        else pd.Series([np.array(value, dtype=object) for value in values])
+    )
+    frame = pd.DataFrame({feature.name: series, group.name: ["a", "b"]})
+    ln.curators.DataFrameCurator(frame, schema).validate()
+    same_group = frame.assign(**{group.name: ["a", "a"]})
+    if arrow_backed:
+        ln.curators.DataFrameCurator(same_group, schema).validate()
+    else:
+        with pytest.raises(ValidationError, match="must be unique"):
+            ln.curators.DataFrameCurator(same_group, schema).validate()
+    with pytest.raises(ValidationError, match="must be unique"):
+        ln.curators.DataFrameCurator(
+            same_group.iloc[[0, 0]].reset_index(drop=True), schema
+        ).validate()
+
+    artifact = ln.curators.DataFrameCurator(frame, schema).save_artifact(
+        key=f"curation/pandas-unique-list-{arrow_backed}.parquet"
+    )
+    read_kwargs = {"dtype_backend": "pyarrow"} if arrow_backed else {}
+    ln.curators.DataFrameCurator(
+        pd.read_parquet(artifact.path, **read_kwargs), schema
+    ).validate()
+    artifact.delete(permanent=True)
+
+
+def test_pandas_unique_treats_none_and_nan_as_missing():
+    import numpy as np
+
+    feature = ln.Feature(
+        name="pd_unique_missing", dtype=str, nullable=True, unique=True
+    ).save()
+    schema = ln.Schema([feature]).save()
+    frame = pd.DataFrame({feature.name: pd.Series([None, np.nan], dtype=object)})
+    with pytest.raises(ValidationError, match="must be unique"):
+        ln.curators.DataFrameCurator(frame, schema).validate()
+
+
+def test_pandas_index_feature_rules_validation():
+    column = ln.Feature(name="pd_index_rule_column", dtype=int).save()
+    index = ln.Feature(
+        name="pd_index_rules", dtype=int, unique=True, min_value=1, max_value=3
+    ).save()
+    schema = ln.Schema([column], index=index).save()
+
+    def frame(values):
+        return pd.DataFrame(
+            {column.name: [1, 2]}, index=pd.Index(values, name=index.name)
+        )
+
+    ln.curators.DataFrameCurator(frame([1, 2]), schema).validate()
+    for values in ([1, 1], [0, 2], [1, 4]):
+        with pytest.raises(ValidationError):
+            ln.curators.DataFrameCurator(frame(values), schema).validate()
+
+
+@pytest.mark.parametrize("rule", ["unique", "bounds"])
+def test_pandas_curator_rechecks_mutated_feature_rules_on_save(rule):
+    feature = ln.Feature(
+        name=f"pd_mutated_{rule}",
+        dtype=int,
+        unique=rule == "unique",
+        min_value=0 if rule == "bounds" else None,
+    ).save()
+    schema = ln.Schema([feature]).save()
+    curator = ln.curators.DataFrameCurator(pd.DataFrame({feature.name: [1, 2]}), schema)
+    curator.validate()
+    curator.dataset.iloc[0, 0] = 2 if rule == "unique" else -1
+    with pytest.raises(ValidationError):
+        curator.save_artifact(key=f"curation/mutated-{rule}.parquet")
+
+
+@pytest.mark.parametrize(
+    "dtype,values,lower,upper",
+    [
+        (int, [0, 5, 10], 0, 10),
+        (float, [0.0, 5.5, 10.0], 0.0, 10.0),
+        ("num", [0, 5.5, 10], 0, 10),
+    ],
+)
+def test_pandera_numeric_feature_bounds(dtype, values, lower, upper):
+    feature_name = (
+        f"bounded_numeric_{dtype.__name__ if isinstance(dtype, type) else dtype}"
+    )
+    feature = ln.Feature(
+        name=feature_name,
+        dtype=dtype,
+        min_value=lower,
+        max_value=upper,
+    ).save()
+    schema = ln.Schema(features=[feature]).save()
+    assert feature.min_value == lower
+    assert feature.max_value == upper
+    ln.curators.DataFrameCurator(
+        pd.DataFrame({feature_name: values}), schema
+    ).validate()
+
+    for invalid_values in ([lower - 1, upper], [lower, upper + 1]):
+        with pytest.raises(ValidationError):
+            ln.curators.DataFrameCurator(
+                pd.DataFrame({feature_name: invalid_values}), schema
+            ).validate()
+
+
+def test_numeric_feature_bounds_validate_configuration():
+    with pytest.raises(ln.errors.InvalidArgument, match="only valid"):
+        ln.Feature(name="bounded_text", dtype=str, min_value=0)
+    with pytest.raises(ln.errors.InvalidArgument, match="cannot be greater"):
+        ln.Feature(name="inverted_bounds", dtype=int, min_value=10, max_value=0)
+    with pytest.raises(TypeError, match="finite number"):
+        ln.Feature(name="boolean_bound", dtype=int, min_value=True)
+    ln.Feature(name="moved_bounds", dtype=int, min_value=0, max_value=1).save()
+    feature = ln.Feature(name="moved_bounds", dtype=int, min_value=5, max_value=10)
+    assert (feature.min_value, feature.max_value) == (5, 10)
+    feature.delete(permanent=True)
+
+
+def test_pandas_index_feature_rules():
+    index_feature = ln.Feature(
+        name="rule_index", dtype=int, unique=True, min_value=0, max_value=10
+    ).save()
+    value = ln.Feature(name="rule_index_value", dtype=str).save()
+    schema = ln.Schema(features=[value], index=index_feature, otype="DataFrame").save()
+
+    def frame(index):
+        return pd.DataFrame(
+            {"rule_index_value": ["a", "b"]}, index=pd.Index(index, name="rule_index")
+        )
+
+    ln.curators.DataFrameCurator(frame([0, 10]), schema).validate()
+    for index in ([0, 0], [-1, 1], [1, 11]):
+        with pytest.raises(ValidationError):
+            ln.curators.DataFrameCurator(frame(index), schema).validate()
+    schema.delete(permanent=True)
+    value.delete(permanent=True)
+    index_feature.delete(permanent=True)
+
+
 def test_schema_not_saved(df):
     """Attempting to validate an unsaved Schema must error."""
     feature = ln.Feature(name="cell_type", dtype=str).save()
@@ -879,6 +1191,271 @@ def test_schema_artifact_annotated(df):
     ln.Schema.filter().delete(permanent=True)
     ln.Feature.filter(is_type=False).delete(permanent=True)
     ln.Feature.filter(is_type=True).delete(permanent=True)
+
+
+@pytest.mark.parametrize(
+    "suffix,options",
+    [
+        ("h5ad", {"h5ad_kwargs": {"compression": "gzip"}}),
+        ("zarr", {"zarr_kwargs": {"chunks": (1, 1)}}),
+    ],
+)
+def test_generic_curator_save_artifact(suffix, options):
+    from inspect import signature
+
+    import numpy as np
+    from anndata import AnnData
+
+    dataframe_parameters = signature(
+        ln.curators.DataFrameCurator.save_artifact
+    ).parameters
+    assert "parquet_kwargs" in dataframe_parameters
+
+    feature = ln.Feature(name="generic_save_sample", dtype=str).save()
+    obs_schema = ln.Schema(features=[feature]).save()
+    schema = ln.Schema(otype="AnnData", slots={"obs": obs_schema}).save()
+    data = AnnData(
+        X=np.array([[1, 2], [3, 4]]),
+        obs=pd.DataFrame(
+            {"generic_save_sample": ["sample1", "sample2"]},
+            index=["cell1", "cell2"],
+        ),
+    )
+    artifact = ln.curators.AnnDataCurator(data, schema).save_artifact(
+        key=f"curation/generic-save.{suffix}", **options
+    )
+    assert artifact.otype == "AnnData"
+    assert artifact.schema == schema
+    assert artifact.load().obs["generic_save_sample"].tolist() == ["sample1", "sample2"]
+    if suffix == "h5ad":
+        import h5py
+
+        with h5py.File(str(artifact.path)) as file:
+            assert file["X"].compression == "gzip"
+    else:
+        import zarr
+
+        assert zarr.open_group(str(artifact.path), mode="r")["X"].chunks == (1, 1)
+    with pytest.raises(ln.errors.InvalidArgument, match="existing artifact"):
+        ln.curators.AnnDataCurator(artifact, schema).save_artifact(**options)
+    with pytest.raises(ln.errors.InvalidArgument, match="schema and features"):
+        ln.curators.AnnDataCurator(data, schema).save_artifact(schema=schema)
+    artifact.delete(permanent=True)
+    schema.delete(permanent=True)
+    obs_schema.delete(permanent=True)
+    feature.delete(permanent=True)
+
+
+@pytest.mark.parametrize("replace_slot", [False, True])
+@pytest.mark.parametrize("validate_directly", [False, True])
+def test_generic_curator_rechecks_mutated_feature_rules(
+    replace_slot, validate_directly
+):
+    from anndata import AnnData
+
+    feature = ln.Feature(name="generic_unique_obs", dtype=str, unique=True).save()
+    obs_schema = ln.Schema([feature]).save()
+    schema = ln.Schema(otype="AnnData", slots={"obs": obs_schema}).save()
+    data = AnnData(
+        obs=pd.DataFrame({feature.name: ["a", "b"]}, index=["cell1", "cell2"])
+    )
+    curator = ln.curators.AnnDataCurator(data, schema)
+    curator.validate()
+    if replace_slot:
+        data.obs = data.obs.copy()
+    data.obs.loc["cell2", feature.name] = "a"
+    with pytest.raises(ValidationError, match="must be unique"):
+        if validate_directly:
+            curator.validate()
+        else:
+            curator.save_artifact(key="curation/generic-mutated.h5ad")
+    assert "unvalidated" in repr(curator)
+    schema.delete(permanent=True)
+    obs_schema.delete(permanent=True)
+    feature.delete(permanent=True)
+
+
+def test_generic_curator_rechecks_modified_dict_slot():
+    from anndata import AnnData
+
+    feature = ln.Feature(name="generic_uns_min", dtype=int, min_value=1).save()
+    uns_schema = ln.Schema([feature]).save()
+    schema = ln.Schema(otype="AnnData", slots={"uns": uns_schema}).save()
+    data = AnnData(uns={feature.name: 2})
+    curator = ln.curators.AnnDataCurator(data, schema)
+    curator.validate()
+    data.uns[feature.name] = 0
+    with pytest.raises(ValidationError):
+        curator.save_artifact(key="curation/generic-mutated-uns.h5ad")
+    schema.delete(permanent=True)
+    uns_schema.delete(permanent=True)
+    feature.delete(permanent=True)
+
+
+def test_refreshed_composite_slot_keeps_categorical_validation():
+    from anndata import AnnData
+
+    label = ln.ULabel(name="refreshed slot label").save()
+    identifier = ln.Feature(name="refreshed_slot_id", dtype=int, unique=True).save()
+    category = ln.Feature(name="refreshed_slot_category", dtype=ln.ULabel).save()
+    component = ln.Schema([identifier, category]).save()
+    schema = ln.Schema(otype="AnnData", slots={"obs": component}).save()
+    data = AnnData(
+        obs=pd.DataFrame(
+            {
+                identifier.name: [1, 2],
+                category.name: pd.Categorical(
+                    [label.name, label.name],
+                    categories=[label.name, "unknown slot label"],
+                ),
+            },
+            index=["cell1", "cell2"],
+        )
+    )
+    curator = ln.curators.AnnDataCurator(data, schema)
+    vector = curator.slots["obs"].cat._cat_vectors[category.name]
+    curator.validate()
+    data.obs = data.obs.copy()
+    data.obs.loc["cell2", category.name] = "unknown slot label"
+    with pytest.raises(ValidationError, match="not validated"):
+        curator.validate()
+    assert curator.slots["obs"].cat._cat_vectors[category.name] is vector
+    schema.delete(permanent=True)
+    component.delete(permanent=True)
+    identifier.delete(permanent=True)
+    category.delete(permanent=True)
+    label.delete(permanent=True)
+
+
+def test_generic_curator_rechecks_transposed_var():
+    from anndata import AnnData
+
+    first = ln.Feature(name="rule_var_first", dtype=int, min_value=1).save()
+    second = ln.Feature(name="rule_var_second", dtype=int, min_value=1).save()
+    component = ln.Schema([first, second]).save()
+    schema = ln.Schema(otype="AnnData", slots={"var.T": component}).save()
+    data = AnnData(
+        obs=pd.DataFrame(index=["cell1"]),
+        var=pd.DataFrame({"assay": [1, 2]}, index=[first.name, second.name]),
+    )
+    curator = ln.curators.AnnDataCurator(data, schema)
+    curator.validate()
+    data.var = data.var.copy()
+    data.var.loc[first.name, "assay"] = 0
+    with pytest.raises(ValidationError):
+        curator.validate()
+    schema.delete(permanent=True)
+    component.delete(permanent=True)
+    first.delete(permanent=True)
+    second.delete(permanent=True)
+
+
+@pytest.mark.parametrize("kind", ["mudata", "spatialdata", "tiledbsoma"])
+def test_composite_curator_rechecks_current_slot(kind):
+    from anndata import AnnData
+
+    if kind == "mudata":
+        MuData = pytest.importorskip("mudata").MuData
+    feature = ln.Feature(name=f"{kind}_rule_unique", dtype=str, unique=True).save()
+    component = ln.Schema([feature]).save()
+    frame = pd.DataFrame({feature.name: ["a", "b"]}, index=["cell1", "cell2"])
+
+    if kind == "mudata":
+        data = MuData({"rna": AnnData(obs=frame.copy())})
+        slot = "rna:obs"
+        curator_type = ln.curators.MuDataCurator
+    elif kind == "spatialdata":
+
+        class SpatialData:
+            def __init__(self):
+                self.tables = {"table": AnnData(obs=frame.copy())}
+                self.attrs = {}
+
+        data = SpatialData()
+        slot = "tables:table:obs"
+        curator_type = ln.curators.SpatialDataCurator
+    else:
+
+        class Table:
+            def __init__(self):
+                self.frame = frame.copy()
+
+            def read(self):
+                return self
+
+            def concat(self):
+                return self
+
+            def to_pandas(self):
+                return self.frame.copy()
+
+        class Experiment:
+            def __init__(self):
+                self.obs = Table()
+
+        data = Experiment()
+        slot = "obs"
+        curator_type = ln.curators.TiledbsomaExperimentCurator
+
+    schema = ln.Schema(
+        otype=kind
+        if kind == "tiledbsoma"
+        else {
+            "mudata": "MuData",
+            "spatialdata": "SpatialData",
+        }[kind],
+        slots={slot: component},
+    ).save()
+    curator = curator_type(data, schema)
+    curator.validate()
+    changed = frame.copy()
+    changed.loc["cell2", feature.name] = "a"
+    if kind == "mudata":
+        data["rna"].obs = changed
+    elif kind == "spatialdata":
+        data.tables["table"].obs = changed
+    else:
+        data.obs.frame = changed
+    with pytest.raises(ValidationError, match="must be unique"):
+        curator.validate()
+    schema.delete(permanent=True)
+    component.delete(permanent=True)
+    feature.delete(permanent=True)
+
+
+def test_dataframe_curator_rechecks_modified_attrs():
+    column = ln.Feature(name="attrs_rule_column", dtype=int).save()
+    feature = ln.Feature(name="attrs_rule_min", dtype=int, min_value=1).save()
+    attrs_schema = ln.Schema([feature]).save()
+    schema = ln.Schema(
+        [column], otype="DataFrame", slots={"attrs": attrs_schema}
+    ).save()
+    frame = pd.DataFrame({column.name: [1]})
+    frame.attrs[feature.name] = 2
+    curator = ln.curators.DataFrameCurator(frame, schema)
+    curator.validate()
+    frame.attrs[feature.name] = 0
+    with pytest.raises(ValidationError):
+        curator.save_artifact(key="curation/dataframe-mutated-attrs.parquet")
+    schema.delete(permanent=True)
+    attrs_schema.delete(permanent=True)
+    feature.delete(permanent=True)
+    column.delete(permanent=True)
+
+
+def test_dataframe_curator_forwards_csv_options():
+    first = ln.Feature(name="csv_option_first", dtype=int).save()
+    second = ln.Feature(name="csv_option_second", dtype=int).save()
+    schema = ln.Schema([first, second]).save()
+    frame = pd.DataFrame({first.name: [1], second.name: [2]})
+    artifact = ln.curators.DataFrameCurator(frame, schema).save_artifact(
+        key="curation/options.csv", csv_kwargs={"sep": ";", "index": False}
+    )
+    assert artifact.path.read_text().splitlines() == [
+        "csv_option_first;csv_option_second",
+        "1;2",
+    ]
+    artifact.delete(permanent=True)
 
 
 def test_schema_optionals():
