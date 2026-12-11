@@ -55,6 +55,9 @@ polars = [
     "polars>=1.23",
     "pandera[pandas,polars]>=0.24.0",
 ]
+polars-hashfilter = [
+    "polars-hashfilter==0.3.0",
+]
 lance = [
     "lancedb>=0.24",
 ]

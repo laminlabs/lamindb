@@ -11,6 +11,65 @@ For an in-depth example, read this blog post: [blog.lamin.ai/1000genomes](https:
 
 For managing datasets using the LanceDB and other array formats, see {doc}`arrays`.
 
+## Stream a validated Polars LazyFrame
+
+`Artifact.from_dataframe()` and `DataFrameCurator.save_artifact()` write a
+schema-validated Polars LazyFrame directly to a single Parquet file in managed
+local or S3 storage. Polars 1.34.0 or later validates and coerces each ordered
+batch before the native Parquet sink writes it:
+
+```{code-block} python
+artifact = ln.Artifact.from_dataframe(
+    lazy_df, key="results/measurements.parquet", schema=schema
+).save()
+```
+
+Validation checks bounds and other feature rules on every batch, using up to
+four worker threads while preserving batch order, and carries the last sort key
+across batch boundaries. If `sorted_by` starts with columns of a unique key,
+streaming keeps only that key's rows for the current sorted run in memory and
+validates uniqueness exactly within that run. For other unique keys, the native
+backend collects key columns while the file is written and checks them before
+the write completes, so memory grows with the number of rows. Nested dtypes are
+unsupported for run columns.
+For IEEE or portable ordering, float unique keys are checked in a best-effort
+streaming mode and emit a warning: NaN payload/sign and signed-zero edge-cases
+can produce slightly unexpected uniqueness outcomes.
+
+For unsorted unique keys, the default `"auto"` backend uses an exact in-memory
+hash set if `polars-hashfilter==0.3.0` and Polars 2.x are available; otherwise
+it uses the native Polars check. Install `lamindb-core[polars-hashfilter]` to
+enable the hash set. You can also select a backend per write:
+
+```{code-block} python
+artifact = ln.Artifact.from_dataframe(
+    lazy_df, schema=schema, streaming_unique_backend="hashfilter"
+).save()
+# Alternatively: curator.save_artifact(streaming_unique_backend="polars")
+```
+
+`"polars"` forces the native check; `"hashfilter"` requires the compatible
+plugin and raises if it is unavailable. Each unique constraint has its own set,
+and memory grows with the number and encoded size of distinct keys; it does not
+spill to disk. Null keys compare equal, as do signed zeros and NaNs; NaN is
+distinct from null. Sorted-run checks are unchanged in all modes.
+
+The validated file is written during `from_dataframe()`; `.save()` registers it.
+If the returned artifact is never saved, its file remains in managed storage.
+Streaming requires a saved dataframe schema without an index or slots, and a
+single Parquet file. It does not support `overwrite_versions`, Parquet field or
+Arrow schema overrides, or `Artifact.save()` transfer/upload options. Create
+and save these artifacts outside an existing database transaction.
+Local writes record the size but no content hash, avoiding a file readback.
+The managed path is allocated in memory. Serialize writers for the same key and
+version family: there is no durable reservation, and concurrent writers could
+otherwise use the same path. S3 credentials come from the managed storage;
+`storage_options` and `credential_provider` overrides are not accepted. The
+writer needs permission to list multipart uploads for the destination prefix,
+abort uploads, and list upload parts. On failure it aborts newly observed uploads
+for the exact object key and does not register an artifact; cleanup errors are
+surfaced to the caller.
+
 ```python
 import lamindb as ln
 

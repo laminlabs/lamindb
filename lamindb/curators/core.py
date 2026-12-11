@@ -14,7 +14,7 @@ from __future__ import annotations
 import copy
 import importlib.util
 import re
-from typing import TYPE_CHECKING, Any, Callable, cast
+from typing import TYPE_CHECKING, Any, Callable, Literal, cast
 
 import lamindb_setup as ln_setup
 import numpy as np
@@ -3017,43 +3017,47 @@ class DataFrameCurator(SlotsCurator):
         revises: Artifact | None = None,
         run: Run | None = None,
         parquet_kwargs: dict[str, Any] | None = None,
+        streaming_unique_backend: Literal["auto", "polars", "hashfilter"] = "auto",
         **kwargs: Any,
     ) -> Artifact:
         """{}.
 
         Args:
             parquet_kwargs: Parquet writer options.
+            streaming_unique_backend: Unsorted uniqueness backend for validated
+                LazyFrame streaming: `"auto"` (default), `"polars"`, or `"hashfilter"`.
         """
-        snapshot = kwargs.pop("_lamindb_snapshot", False)
-        if not snapshot and self._artifact is None and self._atomic_curator._is_polars:
-            from pathlib import Path
-            from tempfile import TemporaryDirectory
-
+        if self._artifact is None and self._atomic_curator._is_polars:
             import polars as pl
 
             original = self.dataset
             if isinstance(original, pl.LazyFrame):
-                with TemporaryDirectory(prefix="lamindb-validation-") as tmp:
-                    path = Path(tmp) / "snapshot.parquet"
-                    original.sink_parquet(path, maintain_order=True)
-                    self._atomic_curator._set_dataset(pl.scan_parquet(path))
-                    self._dataset = self.dataset
-                    try:
-                        artifact = self.save_artifact(
-                            key=key,
-                            description=description,
-                            revises=revises,
-                            run=run,
-                            parquet_kwargs=parquet_kwargs,
-                            _lamindb_snapshot=True,
-                            **kwargs,
-                        )
-                        artifact._memory_rep = None
-                        return artifact
-                    finally:
-                        self._atomic_curator._set_dataset(original)
-                        self._dataset = original
-                        self._is_validated = False
+                if "schema" in kwargs or "features" in kwargs:
+                    raise InvalidArgument(
+                        "Pass schema and features to the curator, not to save_artifact."
+                    )
+                try:
+                    artifact = Artifact.from_dataframe(
+                        original,
+                        key=key,
+                        description=description,
+                        revises=revises,
+                        run=run,
+                        schema=self._schema,
+                        features=self._external_features,
+                        parquet_kwargs=parquet_kwargs,
+                        streaming_unique_backend=streaming_unique_backend,
+                        **kwargs,
+                    ).save()
+                    self._artifact = artifact
+                    return artifact
+                finally:
+                    self._is_validated = False
+                    self._atomic_curator._is_validated = False
+        if streaming_unique_backend not in {"auto", "polars"}:
+            raise ValueError(
+                "streaming_unique_backend requires an unbound Polars LazyFrame curator."
+            )
         if parquet_kwargs is not None:
             kwargs["parquet_kwargs"] = parquet_kwargs
         deferred_sort = False

@@ -2679,6 +2679,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         features: dict[str, Any] | None = None,
         parquet_kwargs: dict[str, Any] | None = None,
         csv_kwargs: dict[str, Any] | None = None,
+        streaming_unique_backend: Literal["auto", "polars", "hashfilter"] = "auto",
         **kwargs,
     ) -> Artifact:
         """Create from `DataFrame`, optionally validate & annotate.
@@ -2700,6 +2701,8 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             parquet_kwargs: Additional keyword arguments for the pandas or Polars
                 Parquet writer.
             csv_kwargs: Additional keyword arguments passed to the `pandas.DataFrame.to_csv` method.
+            streaming_unique_backend: Unsorted uniqueness backend for validated
+                LazyFrame streaming: `"auto"` (default), `"polars"`, or `"hashfilter"`.
 
         Examples:
 
@@ -2730,36 +2733,64 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             .. literalinclude:: scripts/test_artifact_parquet.py
                :language: python
         """
-        snapshot = kwargs.pop("_lamindb_snapshot", False)
-        if not snapshot and schema is not None and is_polars_dataframe(df):
-            from tempfile import TemporaryDirectory
-
+        if streaming_unique_backend not in {"auto", "polars", "hashfilter"}:
+            raise ValueError(
+                "streaming_unique_backend must be 'auto', 'polars', or 'hashfilter'."
+            )
+        if schema is not None and is_polars_dataframe(df):
             import polars as pl
 
             if isinstance(df, pl.LazyFrame):
-                with TemporaryDirectory(prefix="lamindb-validation-") as tmp:
-                    path = Path(tmp) / "snapshot.parquet"
-                    df.sink_parquet(path, maintain_order=True)
-                    artifact = cls.from_dataframe(
-                        pl.scan_parquet(path),
-                        key=key,
-                        description=description,
-                        revises=revises,
-                        run=run,
-                        schema=schema,
-                        features=features,
-                        parquet_kwargs=parquet_kwargs,
-                        csv_kwargs=csv_kwargs,
-                        _lamindb_snapshot=True,
-                        **kwargs,
+                from ._lazy_artifact import StreamedLazyArtifact
+
+                if schema == "valid_features":
+                    from lamindb import examples
+
+                    schema = examples.schemas.valid_features()
+                if not isinstance(schema, Schema) or schema.pk is None:
+                    raise ValueError("Pass a saved dataframe schema.")
+                format = kwargs.pop("format", None)
+                requested = format.get("suffix") if isinstance(format, dict) else format
+                if requested not in {None, ".parquet"} or (
+                    key is not None and not key.endswith(".parquet")
+                ):
+                    raise ValueError(
+                        "Schema-validated LazyFrame streaming supports Parquet only."
                     )
-                    curator = getattr(artifact, "_curator", None)
-                    if curator is not None:
-                        curator._atomic_curator._set_dataset(df)
-                        curator._dataset = df
-                        curator._sort_validated_artifact = (artifact, df)
-                    artifact._memory_rep = None
-                    return artifact
+                if csv_kwargs is not None or kwargs.pop("overwrite_versions", False):
+                    raise ValueError(
+                        "Schema-validated LazyFrame streaming does not support "
+                        "CSV options or overwrite_versions."
+                    )
+                if revises is not None and key is None:
+                    key = revises.key
+                writer = StreamedLazyArtifact(
+                    key=key,
+                    frame=df,
+                    schema=schema,
+                    parquet_kwargs=parquet_kwargs,
+                    streaming_unique_backend=streaming_unique_backend,
+                    description=description,
+                    run=run,
+                    revises=revises,
+                    features=features,
+                    **kwargs,
+                )
+                writer._sink()
+                try:
+                    writer._read_metadata()
+                except Exception:
+                    writer._cleanup()
+                    raise
+                artifact = writer._artifact
+                artifact.schema = schema
+                artifact._streaming_writer = writer
+                return artifact
+        if streaming_unique_backend == "hashfilter":
+            raise ValueError(
+                "streaming_unique_backend='hashfilter' requires a schema-validated "
+                "Polars LazyFrame."
+            )
         if isinstance(df, (str, Path, UPath)) and UPath(df).suffix == ".lance":
             raise ValueError("Use from_lance() to register a .lance directory.")
         is_polars = is_polars_dataframe(df)
@@ -3934,6 +3965,14 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
 
                 artifact = ln.Artifact("./myfile.csv", key="myfile.parquet").save()
         """
+        writer = getattr(self, "_streaming_writer", None)
+        if writer is not None:
+            if upload or transfer != "sqlrecord" or kwargs:
+                raise ValueError(
+                    "Validated streaming writes directly to managed storage; "
+                    "save options are not supported."
+                )
+            return writer.save()
         if (
             not self._state.adding
             # skip on is_latest change
