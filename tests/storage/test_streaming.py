@@ -1,4 +1,5 @@
 import gzip
+import os
 import shutil
 from pathlib import Path
 
@@ -347,28 +348,47 @@ def test_polars_options():
     assert storage_options["aws_skip_signature"]
 
 
+def _login_lamindb_dev_bot() -> None:
+    api_key = os.environ.get("LAMIN_API_KEY_LAMINDB_DEV_BOT")
+    if not api_key:
+        raise RuntimeError(
+            "Set LAMIN_API_KEY_LAMINDB_DEV_BOT to read laminlabs/lamindb-dev storage"
+        )
+    ln.setup.login(api_key=api_key)
+    handle = ln.setup.settings.user.handle
+    if handle != "lamindb-dev-bot":
+        raise RuntimeError(
+            "LAMIN_API_KEY_LAMINDB_DEV_BOT authenticated as"
+            f" {handle!r}, expected 'lamindb-dev-bot'"
+        )
+
+
 def test_open_dataframe_artifact():
     previous_storage = ln.setup.settings.storage.root_as_str
     ln.settings.storage = "s3://lamindb-test/storage"
-    # open from managed bucket
-    artifact_remote = ln.Artifact.connect("laminlabs/lamin-dev").get(
-        "iw9RRhFApeJVHC1L0001"
-    )
-    with artifact_remote.open(engine="polars") as ldf:
-        assert ldf.collect().shape == (3, 5)
-    # test passing credentials directly
-    artifact_path = artifact_remote.path
-    aws_key = artifact_path.fs.session._credentials._access_key
-    aws_secret = artifact_path.fs.session._credentials._secret_key
-    aws_token = artifact_path.fs.session._credentials._token
-    test_path = ln.UPath(
-        artifact_path.as_posix(),
-        key=aws_key,
-        secret=aws_secret,
-        token=aws_token,
-    )
-    with _open_polars_lazy_df(test_path) as ldf:
-        assert ldf.collect().shape == (3, 5)
+    # open from managed bucket on laminlabs/lamindb-dev
+    try:
+        _login_lamindb_dev_bot()
+        artifact_remote = ln.Artifact.connect("laminlabs/lamindb-dev").get(
+            "iw9RRhFApeJVHC1L0001"
+        )
+        with artifact_remote.open(engine="polars") as ldf:
+            assert ldf.collect().shape == (3, 5)
+        # test passing credentials directly
+        artifact_path = artifact_remote.path
+        aws_key = artifact_path.fs.session._credentials._access_key
+        aws_secret = artifact_path.fs.session._credentials._secret_key
+        aws_token = artifact_path.fs.session._credentials._token
+        test_path = ln.UPath(
+            artifact_path.as_posix(),
+            key=aws_key,
+            secret=aws_secret,
+            token=aws_token,
+        )
+        with _open_polars_lazy_df(test_path) as ldf:
+            assert ldf.collect().shape == (3, 5)
+    finally:
+        ln.setup.login("testuser1")
 
     df = pd.DataFrame({"feat1": [0, 0, 1, 1], "feat2": [6, 7, 8, 9]})
     # check as non-partitioned file

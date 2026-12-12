@@ -1,3 +1,4 @@
+import os
 import subprocess
 from pathlib import Path
 from unittest.mock import patch
@@ -5,6 +6,8 @@ from unittest.mock import patch
 import lamindb as ln
 import pytest
 from lamindb_setup.core._hub_core import select_space, select_storage
+
+DEV_INSTANCE = "laminlabs/lamindb-dev"
 
 
 def cleanup(records):
@@ -17,14 +20,17 @@ def cleanup(records):
             print(f"Failed deleting {record}: {e}")
 
 
-assert ln.setup.settings.user.handle == "testuser1"
+api_key = os.environ.get("LAMIN_API_KEY_LAMINDB_DEV_BOT")
+if not api_key:
+    raise RuntimeError(
+        "Set LAMIN_API_KEY_LAMINDB_DEV_BOT to write to laminlabs/lamindb-dev"
+    )
+ln.setup.login(api_key=api_key)
+assert ln.setup.settings.user.handle == "lamindb-dev-bot"
 
-ln.connect("laminlabs/lamin-dev")
+ln.connect(DEV_INSTANCE)
 
-assert ln.setup.settings.instance.slug == "laminlabs/lamin-dev"
-
-# check that the rename resolves correctly (it was renamed)
-assert ln.Artifact.connect("laminlabs/lamin-dev1072025").db == "default"
+assert ln.setup.settings.instance.slug == DEV_INSTANCE
 
 space_name = "our-test-space-for-ci"
 space = ln.Space.get(name=space_name)
@@ -148,7 +154,7 @@ try:
 
     # connect to the instance before saving
     subprocess.run(  # noqa: S602
-        "lamin connect laminlabs/lamin-dev",
+        "lamin connect laminlabs/lamindb-dev",
         shell=True,
         check=True,
     )

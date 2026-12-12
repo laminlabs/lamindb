@@ -173,6 +173,9 @@ jobs:
       - run: nox -s "test(group='${{ matrix.group }}')"
         env:
           NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+          # Own name so login() does not treat it as the session user.
+          # Tests that write to laminlabs/lamindb-dev log in with this key explicitly.
+          LAMIN_API_KEY_LAMINDB_DEV_BOT: ${{ secrets.LAMIN_API_KEY_LAMINDB_DEV_BOT }}
 
       - name: upload coverage
         uses: actions/upload-artifact@v4
