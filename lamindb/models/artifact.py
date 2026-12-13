@@ -494,7 +494,7 @@ def get_stat_or_artifact(
 ) -> Union[tuple[int, str | None, str | None, int | None, Artifact | None], Artifact]:
     """Retrieves file statistics or an existing artifact based on the path, hash, and key."""
     n_files = None
-    first_last_hash = None
+    legacy_hash = None
     if stats is not None:
         size, hash, hash_type, n_files = _validate_stats(stats)
         if hash is None:
@@ -531,9 +531,11 @@ def get_stat_or_artifact(
             size, hash, hash_type, n_files = hash_dir(path)
         else:
             size, hash, hash_type = hash_file(path)
-            if size > 50 * 1024**2:
-                # earlier versions of hash_file() hashed these with "sha1-fl"
-                first_last_hash = hash_file_first_last_50MB(path, file_size=size)[1]
+            # earlier versions of hash_file() saved "md5" for files up to 50 MiB
+            # and "sha1-fl" for larger ones
+            _, legacy_hash, legacy_hash_type = hash_file_first_last_50MB(
+                path, file_size=size
+            )
     if not check_hash:
         return size, hash, hash_type, n_files, None
     # Empty files all share the same content hash; skip cross-artifact hash
@@ -543,8 +545,8 @@ def get_stat_or_artifact(
     previous_artifact_version = None
     artifacts_qs = Artifact.objects.using(instance)
     same_hash = Q(hash=hash)
-    if first_last_hash is not None:
-        same_hash |= Q(hash=first_last_hash, _hash_type="sha1-fl")
+    if legacy_hash is not None:
+        same_hash |= Q(hash=legacy_hash, _hash_type=legacy_hash_type)
     # Only run key-based latest version lookup when creating a new artifact version from key.
     # If explicit `revises` was passed in the constructor, this flag is False so that we
     # do not override/validate version from key lookup during init.
@@ -621,7 +623,7 @@ def get_stat_or_artifact(
             queryset_same_hash.filter(hash=hash).first() or queryset_same_hash.first()
         )
         if artifact_with_same_hash.hash != hash:
-            _update_first_last_hash(artifact_with_same_hash, hash, hash_type, instance)
+            _update_legacy_hash(artifact_with_same_hash, hash, hash_type, instance)
         logger.important(
             f"returning artifact with same hash: {artifact_with_same_hash}; to track this artifact as an input, use: ln.Artifact.get()"
         )
@@ -630,10 +632,10 @@ def get_stat_or_artifact(
         return size, hash, hash_type, n_files, previous_artifact_version
 
 
-def _update_first_last_hash(
+def _update_legacy_hash(
     artifact: Artifact, hash: str, hash_type: str, instance: str | None
 ) -> None:
-    """Replace a "sha1-fl" hash of an earlier hash_file() with the full-content hash."""
+    """Replace the hash of an earlier hash_file() with the full-content hash."""
     try:
         Artifact.objects.using(instance).filter(id=artifact.id).update(
             hash=hash, _hash_type=hash_type

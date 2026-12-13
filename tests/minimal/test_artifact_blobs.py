@@ -581,26 +581,29 @@ def test_stats_dedups_by_hash(tmp_path):
     artifact_1.delete(permanent=True)
 
 
-def test_finds_and_updates_first_last_hash(tmp_path):
+@pytest.mark.parametrize(
+    "size, legacy_hash_type",
+    [(3, "md5"), (60 * 1024**2, "sha1-fl")],
+)
+def test_finds_and_updates_legacy_hash(tmp_path, size, legacy_hash_type):
     from lamindb_setup.core.hashing import hash_file, hash_file_first_last_50MB
 
-    # earlier versions hashed files over 50 MiB with "sha1-fl"
-    filepath = tmp_path / "big.bin"
-    size = 60 * 1024**2
+    # earlier versions saved "md5" up to 50 MiB and "sha1-fl" above
+    filepath = tmp_path / "file.bin"
     with open(filepath, "wb") as f:
         f.truncate(size)
         f.seek(size // 2)
         f.write(b"a")
-    _, first_last_hash, first_last_type = hash_file_first_last_50MB(filepath)
-    assert first_last_type == "sha1-fl"
-    stats = {"size": size, "hash": first_last_hash, "hash_type": first_last_type}
-    artifact_1 = ln.Artifact(filepath, key="uploads/big.bin", _stats=stats).save()
+    _, legacy_hash, hash_type = hash_file_first_last_50MB(filepath)
+    assert hash_type == legacy_hash_type
+    stats = {"size": size, "hash": legacy_hash, "hash_type": legacy_hash_type}
+    artifact_1 = ln.Artifact(filepath, key="uploads/file.bin", _stats=stats).save()
 
-    artifact_2 = ln.Artifact(filepath, key="uploads/big.bin")
+    artifact_2 = ln.Artifact(filepath, key="uploads/file.bin")
     assert not artifact_2._state.adding
     assert artifact_2.id == artifact_1.id
     _, hash, hash_type = hash_file(filepath)
-    assert hash_type == "md5"
+    assert hash_type == "blake3"
     assert (artifact_2.hash, artifact_2._hash_type) == (hash, hash_type)
     artifact_1 = ln.Artifact.get(id=artifact_1.id)
     assert (artifact_1.hash, artifact_1._hash_type) == (hash, hash_type)
