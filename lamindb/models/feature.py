@@ -24,6 +24,7 @@ from lamindb_setup.errors import (
 from lamindb.base.dtypes import (
     UTC_DATETIME_DTYPE,
     is_datetime_dtype,
+    is_exact_datetime_dtype,
     is_utc_datetime_dtype,
 )
 from lamindb.base.fields import (
@@ -902,7 +903,13 @@ def process_init_feature_arguments(args, kwargs):
     if dtype is not None:
         if not isinstance(dtype, str):
             dtype_str = serialize_dtype(dtype)
-        elif dtype in {"num", "path", "url"}:
+        elif (
+            dtype in {"num", "path", "url"}
+            or is_utc_datetime_dtype(dtype)
+            or is_exact_datetime_dtype(dtype)
+        ):
+            # These strings have no Python type that round-trips. datetime
+            # serializes to "datetime", not "datetime[UTC]".
             dtype_str = dtype
         else:
             logger.warning(
