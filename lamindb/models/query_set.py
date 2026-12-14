@@ -379,8 +379,11 @@ def get(
             # handle the case in which the is_latest injection led to a missed query
             if "is_latest" in expressions and is_latest_was_not_in_expressions:
                 expressions.pop("is_latest")
-                result = qs.filter(**expressions).order_by("-created_at").first()
-                if result is not None:
+                # Skip an upload that has not finished. It is not latest yet,
+                # and its file may still be missing.
+                for result in qs.filter(**expressions).order_by("-created_at"):
+                    if getattr(result, "_storage_ongoing", False):
+                        continue
                     return result
             raise e
 

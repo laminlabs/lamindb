@@ -88,7 +88,11 @@ from .feature import Feature, JsonValue
 from .has_parents import view_lineage
 from .query_set import QuerySet, SQLRecordList
 from .run import Run, TracksRun, TracksUpdates, User
-from .save import check_and_attempt_clearing, check_and_attempt_upload
+from .save import (
+    _finish_artifact_storage,
+    check_and_attempt_clearing,
+    check_and_attempt_upload,
+)
 from .schema import (
     Schema,
     external_slot_schema,
@@ -2489,8 +2493,11 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         - `True`: write started but not completed
         - `False`: storage completed or not yet started
 
-        In the JSON `_aux`field, `True` is represented as `{"so": 1}` and `False` as
-        an absent `"so"` key.
+        A new artifact stays `is_latest=False` while this is `True`.
+
+        In the JSON `_aux` field, `True` is represented as `{"so": 1}` and `False` as
+        an absent `"so"` key. `{"pl": 1}` marks a new artifact that becomes latest
+        after the upload finishes.
         This mirrors `SQLRecordSettings.single_space`, which stores either `1`
         or a space `uid` under `_aux["ss"]`.
         """
@@ -4111,10 +4118,9 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             raise exception_clear
         # the saving / upload process has been successful
         if flag_complete:
-            self._storage_ongoing = False
             # pass kwargs below because it can contain `using` or other things
-            # affecting the connection
-            super().save(**kwargs)
+            # affecting the connection. A new version becomes latest here.
+            _finish_artifact_storage(self, **kwargs)
 
         # this is only for keep_artifacts_local
         if local_path is not None and not state_was_adding:

@@ -832,6 +832,24 @@ def suggest_records_with_similar_names(
     return None
 
 
+def _defer_artifact_version_publication(record) -> bool:
+    """Insert a new artifact without making it latest while its upload is pending.
+
+    `_aux["pl"]` is cleared after the upload, when the artifact is published.
+    """
+    if (
+        get_registry_name(record) != "Artifact"
+        or not record._state.adding
+        or not getattr(record, "_storage_ongoing", False)
+    ):
+        return False
+    record.is_latest = False
+    aux = {} if record._aux is None else dict(record._aux)
+    aux["pl"] = 1
+    record._aux = aux
+    return True
+
+
 def delete_record(record: BaseSQLRecord, is_soft: bool = True):
     def delete():
         if is_soft:
@@ -1679,6 +1697,7 @@ class BaseSQLRecord(models.Model, metaclass=Registry):
                     # (is_latest is per-branch) -- we look it up. Same-branch explicit heads
                     # (the common case) thus skip this query.
                     cross_branch = has_branch_id and revises.branch_id != self.branch_id
+                    deferred = False
                     with transaction.atomic():
                         if refresh or cross_branch:
                             head_qs = self.__class__.objects.filter(
@@ -1720,7 +1739,10 @@ class BaseSQLRecord(models.Model, metaclass=Registry):
                                     "This usually means a newer revision was created concurrently "
                                     "or an older record was selected for `revises`."
                                 )
-                        if demote_target is not None:
+                        # The file is not stored yet. Stay off the latest-version
+                        # pointer until the upload finishes.
+                        deferred = _defer_artifact_version_publication(self)
+                        if demote_target is not None and not deferred:
                             # if the head we demote is the very object the caller passed as
                             # `revises`, demote that in-memory object so the caller observes
                             # is_latest=False without a refresh
@@ -1730,9 +1752,12 @@ class BaseSQLRecord(models.Model, metaclass=Registry):
                             demote_target._revises = None  # avoid recursion
                             demote_target.save()
                         super().save(*args, **kwargs)  # type: ignore
-                    self._revises = None
+                    # Keep `_revises` so a deferred upload can demote that same object.
+                    if not deferred:
+                        self._revises = None
                 # save unversioned record
                 else:
+                    _defer_artifact_version_publication(self)
                     super().save(*args, **kwargs)
             except (IntegrityError, ProgrammingError) as e:
                 error_msg = str(e)

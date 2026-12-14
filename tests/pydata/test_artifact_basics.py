@@ -753,6 +753,243 @@ def test_explicit_revises_skips_key_lineage_latest_check(
             artifact.delete(permanent=True)
 
 
+def _delete_artifact_family(artifact: ln.Artifact) -> None:
+    for record in ln.Artifact.objects.filter(uid__startswith=artifact.stem_uid):
+        record.delete(permanent=True)
+
+
+def _while_uploading(monkeypatch, check):
+    import lamindb.models.save as save_module
+
+    original = save_module.upload_artifact
+
+    def wrapped(artifact, *args, **kwargs):
+        check(artifact)
+        return original(artifact, *args, **kwargs)
+
+    monkeypatch.setattr(save_module, "upload_artifact", wrapped)
+
+
+def _check_revision_hidden_until_upload(tmp_path, monkeypatch, explicit):
+    key = f"pending-latest-{uuid4().hex[:8]}.txt"
+    previous_path = tmp_path / "previous.txt"
+    previous_path.write_text("version one")
+    previous = ln.Artifact(previous_path, key=key, description="previous").save()
+    next_path = tmp_path / "next.txt"
+    next_path.write_text("version two")
+    if explicit:
+        new = ln.Artifact(next_path, key=key, description="next", revises=previous)
+    else:
+        new = ln.Artifact(next_path, key=key, description="next")
+    seen = {}
+
+    def check(artifact):
+        if artifact.uid != new.uid:
+            return
+        row = ln.Artifact.objects.get(uid=new.uid)
+        previous_row = ln.Artifact.objects.get(uid=previous.uid)
+        seen["checked"] = True
+        assert not row.is_latest
+        assert row._storage_ongoing
+        assert row._aux.get("pl") == 1
+        assert previous_row.is_latest
+        assert previous_row.path.read_text() == "version one"
+        assert ln.Artifact.get(key=key).uid == previous.uid
+
+    _while_uploading(monkeypatch, check)
+    try:
+        new.save()
+        assert seen["checked"]
+        stored = ln.Artifact.objects.get(uid=new.uid)
+        assert stored.is_latest
+        assert not stored._storage_ongoing
+        assert "pl" not in (stored._aux or {})
+        assert stored.path.read_text() == "version two"
+        assert stored.hash == new.hash
+        if explicit:
+            assert not previous.is_latest
+        previous.refresh_from_db()
+        assert not previous.is_latest
+        assert ln.Artifact.get(key=key).uid == new.uid
+    finally:
+        _delete_artifact_family(previous)
+
+
+def test_revision_is_not_latest_until_upload_finishes_explicit(tmp_path, monkeypatch):
+    _check_revision_hidden_until_upload(tmp_path, monkeypatch, explicit=True)
+
+
+def test_revision_is_not_latest_until_upload_finishes_inferred(tmp_path, monkeypatch):
+    _check_revision_hidden_until_upload(tmp_path, monkeypatch, explicit=False)
+
+
+def test_failed_upload_does_not_replace_the_latest_version(tmp_path, monkeypatch):
+    key = f"failed-upload-{uuid4().hex[:8]}.txt"
+    previous_path = tmp_path / "previous.txt"
+    previous_path.write_text("version one")
+    previous = ln.Artifact(previous_path, key=key, description="previous").save()
+    next_path = tmp_path / "next.txt"
+    next_path.write_text("version two")
+    new = ln.Artifact(next_path, key=key, revises=previous)
+
+    def fail_upload(artifact, *args, **kwargs):
+        row = ln.Artifact.objects.get(uid=artifact.uid)
+        assert not row.is_latest
+        assert ln.Artifact.objects.get(uid=previous.uid).is_latest
+        raise RuntimeError("upload failed")
+
+    import lamindb.models.save as save_module
+
+    monkeypatch.setattr(save_module, "upload_artifact", fail_upload)
+    try:
+        with pytest.raises(RuntimeError, match="upload failed"):
+            new.save()
+        assert not ln.Artifact.objects.filter(uid=new.uid).exists()
+        previous.refresh_from_db()
+        assert previous.is_latest
+        assert previous.path.read_text() == "version one"
+        assert ln.Artifact.get(key=key).uid == previous.uid
+    finally:
+        _delete_artifact_family(previous)
+
+
+def test_first_artifact_is_not_latest_until_upload_finishes(tmp_path, monkeypatch):
+    key = f"first-pending-{uuid4().hex[:8]}.txt"
+    path = tmp_path / "first.txt"
+    path.write_text("only version")
+    artifact = ln.Artifact(path, key=key, description="first")
+    seen = {}
+
+    def check(uploading):
+        if uploading.uid != artifact.uid:
+            return
+        row = ln.Artifact.objects.get(uid=artifact.uid)
+        seen["checked"] = True
+        assert not row.is_latest
+        assert row._storage_ongoing
+        assert not ln.Artifact.objects.filter(key=key, is_latest=True).exists()
+        with pytest.raises(ln.Artifact.DoesNotExist):
+            ln.Artifact.get(key=key)
+
+    _while_uploading(monkeypatch, check)
+    try:
+        artifact.save()
+        assert seen["checked"]
+        stored = ln.Artifact.objects.get(uid=artifact.uid)
+        assert stored.is_latest
+        assert stored.path.read_text() == "only version"
+        assert ln.Artifact.get(key=key).uid == artifact.uid
+    finally:
+        _delete_artifact_family(artifact)
+
+
+def test_interrupted_upload_is_published_on_the_next_save(tmp_path, monkeypatch):
+    key = f"resume-upload-{uuid4().hex[:8]}.txt"
+    previous_path = tmp_path / "previous.txt"
+    previous_path.write_text("version one")
+    previous = ln.Artifact(previous_path, key=key, description="previous").save()
+    next_path = tmp_path / "next.txt"
+    next_path.write_text("version two")
+    new = ln.Artifact(next_path, key=key, revises=previous)
+
+    import lamindb.models.artifact as artifact_module
+
+    original_finish = artifact_module._finish_artifact_storage
+
+    def crash(*args, **kwargs):
+        raise RuntimeError("crash before publish")
+
+    monkeypatch.setattr(artifact_module, "_finish_artifact_storage", crash)
+    try:
+        with pytest.raises(RuntimeError, match="crash before publish"):
+            new.save()
+        pending = ln.Artifact.objects.get(uid=new.uid)
+        assert not pending.is_latest
+        assert pending._storage_ongoing
+        assert pending.path.read_text() == "version two"
+        previous.refresh_from_db()
+        assert previous.is_latest
+
+        monkeypatch.setattr(
+            artifact_module, "_finish_artifact_storage", original_finish
+        )
+        resumed = ln.Artifact(next_path, key=key, description="next")
+        assert resumed.uid == new.uid
+        resumed.save()
+        stored = ln.Artifact.objects.get(uid=new.uid)
+        assert stored.is_latest
+        assert not stored._storage_ongoing
+        assert "pl" not in (stored._aux or {})
+        assert stored.path.read_text() == "version two"
+        assert stored.hash == new.hash
+        previous.refresh_from_db()
+        assert not previous.is_latest
+    finally:
+        _delete_artifact_family(previous)
+
+
+def test_replace_stays_latest_while_the_new_file_uploads(tmp_path, monkeypatch):
+    key = f"replace-latest-{uuid4().hex[:8]}.txt"
+    path = tmp_path / "original.txt"
+    path.write_text("original")
+    artifact = ln.Artifact(path, key=key, description="replace").save()
+    replacement = tmp_path / "replacement.txt"
+    replacement.write_text("replacement")
+    artifact.replace(replacement)
+    seen = {}
+
+    def check(uploading):
+        if uploading.uid != artifact.uid:
+            return
+        row = ln.Artifact.objects.get(uid=artifact.uid)
+        seen["checked"] = True
+        assert row.is_latest
+        assert row._storage_ongoing
+        assert row._aux is None or row._aux.get("pl") != 1
+
+    _while_uploading(monkeypatch, check)
+    try:
+        artifact.save()
+        assert seen["checked"]
+        stored = ln.Artifact.objects.get(uid=artifact.uid)
+        assert stored.is_latest
+        assert not stored._storage_ongoing
+        assert stored.path.read_text() == "replacement"
+    finally:
+        _delete_artifact_family(artifact)
+
+
+def test_bulk_save_publishes_the_new_version_after_upload(tmp_path, monkeypatch):
+    key = f"bulk-latest-{uuid4().hex[:8]}.txt"
+    previous_path = tmp_path / "previous.txt"
+    previous_path.write_text("version one")
+    previous = ln.Artifact(previous_path, key=key, description="previous").save()
+    next_path = tmp_path / "next.txt"
+    next_path.write_text("version two")
+    new = ln.Artifact(next_path, key=key, revises=previous)
+    seen = {}
+
+    def check(artifact):
+        if artifact.uid != new.uid:
+            return
+        row = ln.Artifact.objects.get(uid=new.uid)
+        seen["checked"] = True
+        assert not row.is_latest
+        assert ln.Artifact.objects.get(uid=previous.uid).is_latest
+
+    _while_uploading(monkeypatch, check)
+    try:
+        ln.save([new])
+        assert seen["checked"]
+        assert new.is_latest
+        assert not previous.is_latest
+        stored = ln.Artifact.objects.get(uid=new.uid)
+        assert stored.path.read_text() == "version two"
+        assert stored.hash == new.hash
+    finally:
+        _delete_artifact_family(previous)
+
+
 def test_delete_and_restore_artifact(example_dataframe: pd.DataFrame):
     df = example_dataframe
     artifact = ln.Artifact.from_dataframe(

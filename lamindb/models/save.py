@@ -434,6 +434,49 @@ def copy_or_move_to_cache(
         os.utime(cache_path, times=(mts, mts))
 
 
+def _finish_artifact_storage(artifact, **kwargs) -> None:
+    """Clear the in-progress upload flag and publish a deferred version.
+
+    A new artifact is inserted with `is_latest=False` while its file is still
+    uploading. `_aux["pl"]` asks for that flag to be set once the upload works.
+    """
+    from .artifact import Artifact
+
+    pending_latest = bool(artifact._aux and artifact._aux.get("pl") == 1)
+    if not pending_latest:
+        artifact._storage_ongoing = False
+        super(Artifact, artifact).save(**kwargs)
+        return
+
+    using = kwargs.get("using", None)
+    revises = getattr(artifact, "_revises", None)
+    atomic_kwargs = {} if using is None else {"using": using}
+    with transaction.atomic(**atomic_kwargs):
+        heads = artifact.__class__.objects
+        if using is not None:
+            heads = heads.using(using)
+        heads = heads.filter(
+            uid__startswith=artifact.stem_uid,
+            branch_id=artifact.branch_id,
+            is_latest=True,
+        ).exclude(pk=artifact.pk)
+        for head in heads:
+            target = revises if revises is not None and head.pk == revises.pk else head
+            target.is_latest = False
+            target._revises = None
+            if using is None:
+                target.save()
+            else:
+                target.save(using=using)
+        aux = dict(artifact._aux or {})
+        aux.pop("pl", None)
+        aux.pop("so", None)
+        artifact._aux = aux or None
+        artifact._revises = None
+        artifact.is_latest = True
+        super(Artifact, artifact).save(**kwargs)
+
+
 # This is also used within Artifact.save()
 def check_and_attempt_clearing(
     artifact: Artifact,
@@ -470,8 +513,6 @@ def store_artifacts(artifacts: Iterable[Artifact], using: str | None = None) -> 
 
     If any upload fails, subsequent artifacts are cleaned up from the DB.
     """
-    from .artifact import Artifact
-
     exception: Exception | None = None
     # because uploads might fail, we need to maintain a new list of the succeeded uploads
     stored_artifacts = []
@@ -492,9 +533,8 @@ def store_artifacts(artifacts: Iterable[Artifact], using: str | None = None) -> 
         # TODO: there should also be some kind of exception handling here
         # but this requires refactoring
         if artifact._storage_ongoing:
-            artifact._storage_ongoing = False
-            # each .save() is a separate transaction below
-            super(Artifact, artifact).save(using=using)
+            # each publish is a separate transaction below
+            _finish_artifact_storage(artifact, using=using)
         # if check_and_attempt_upload was successful
         # then this can have only ._clear_storagekey from .replace
         exception = check_and_attempt_clearing(
