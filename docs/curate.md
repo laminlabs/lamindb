@@ -252,12 +252,7 @@ pandas NaN is missing, while Polars and Arrow-backed pandas NaN is a value.
 Uniqueness uses the same distinction; repeated nulls and repeated NaNs are
 duplicates, but a null and a NaN are different.
 
-LazyFrame saves stage a streaming Parquet snapshot before validating and
-writing, so the checked rows are the rows saved even when the source is
-nondeterministic. This requires temporary disk space. These schema rules refer
-to column names; create a new schema with updated rules if columns are renamed.
-Some pandas and PyArrow versions require `artifact.load(dtype_backend="pyarrow")`
-to restore Arrow-backed nested columns from Parquet.
+Schema-validated LazyFrame saves validate and write the same batches without staging a full local Parquet copy; see [streaming validated LazyFrames](tables.md#stream-a-validated-polars-lazyframe).
 
 ### (4) Fix validation errors
 
