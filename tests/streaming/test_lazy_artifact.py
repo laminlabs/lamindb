@@ -472,6 +472,254 @@ def test_lazy_destination_checked_only_at_save(monkeypatch, validated):
     assert ln.Artifact.objects.count() == count
 
 
+@pytest.mark.parametrize("suffix", [".parquet", ".csv"])
+@pytest.mark.parametrize("case", ["valid", "unique", "sorted", "bounds", "external"])
+def test_existing_managed_file_validation(monkeypatch, suffix, case):
+    import lamindb as ln
+    from lamindb.errors import ValidationError
+
+    column = ln.Feature(
+        name=f"column_{uuid4().hex}", dtype=int, min_value=0, unique=True
+    ).save()
+    external = ln.Feature(name=f"external_{uuid4().hex}", dtype=int, min_value=1).save()
+    external_schema = ln.Schema([external]).save()
+    schema = ln.Schema(
+        [column],
+        sorted_by=[column.name],
+        slots={"__external__": external_schema},
+        otype="DataFrame",
+    ).save()
+    values = {
+        "valid": [1, 2, 3],
+        "unique": [1, 2, 2],
+        "sorted": [1, 3, 2],
+        "bounds": [1, 2, -1],
+        "external": [1, 2, 3],
+    }[case]
+    frame = pl.DataFrame({column.name: values})
+    path = ln.setup.settings.storage.record.path / f"existing/{uuid4().hex}{suffix}"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if suffix == ".parquet":
+        frame.write_parquet(path)
+    else:
+        frame.write_csv(path)
+    original = path.read_bytes()
+    _chunk(monkeypatch, 1)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("In-place registration must not write a dataframe")
+
+    monkeypatch.setattr(pl.LazyFrame, "sink_parquet", unexpected)
+    monkeypatch.setattr(pl.LazyFrame, "sink_csv", unexpected)
+    count = ln.Artifact.objects.count()
+
+    def register():
+        return ln.Artifact.from_dataframe(
+            path,
+            schema=schema,
+            features={external.name: 0 if case == "external" else 3},
+        ).save()
+
+    if case == "valid":
+        artifact = register()
+        assert artifact.path == path
+        assert artifact.n_observations == 3
+        assert artifact.schema_id == schema.id
+        assert artifact.features.get_values()[external.name] == 3
+        assert ln.Artifact.objects.count() == count + 1
+    else:
+        with pytest.raises(ValidationError):
+            register()
+        assert ln.Artifact.objects.count() == count
+    assert path.read_bytes() == original
+
+
+def test_existing_managed_file_rejects_changing_coercion():
+    import lamindb as ln
+    from lamindb.errors import ValidationError
+
+    name, schema = _schema(coerce=True)
+    path = ln.setup.settings.storage.record.path / f"existing/{uuid4().hex}.parquet"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({name: ["1", "2"]}).write_parquet(path)
+    original = path.read_bytes()
+    count = ln.Artifact.objects.count()
+    with pytest.raises(ValidationError, match="coercion would change"):
+        ln.Artifact.from_dataframe(path, schema=schema)
+    assert path.read_bytes() == original
+    assert ln.Artifact.objects.count() == count
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_existing_managed_file_unchanged_coercion_and_empty(empty):
+    import lamindb as ln
+
+    name, schema = _schema(coerce=True)
+    path = ln.setup.settings.storage.record.path / f"existing/{uuid4().hex}.parquet"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        {name: pl.Series([], dtype=pl.Int64) if empty else [1, 2]}
+    ).write_parquet(path)
+    original = path.read_bytes()
+    artifact = ln.Artifact.from_dataframe(path, schema=schema).save()
+    assert artifact.path == path
+    assert artifact.n_observations == (0 if empty else 2)
+    assert path.read_bytes() == original
+
+
+def test_existing_managed_file_scan_failure_does_not_fallback(monkeypatch):
+    import lamindb as ln
+    import lamindb.models.artifact as artifact_module
+    from lamindb.errors import ValidationError
+
+    name, schema = _schema()
+    path = ln.setup.settings.storage.record.path / f"existing/{uuid4().hex}.parquet"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({name: [1]}).write_parquet(path)
+    original = path.read_bytes()
+    count = ln.Artifact.objects.count()
+    monkeypatch.setattr(artifact_module, "_scan_dataframe_file", lambda path: None)
+    with pytest.raises(ValidationError, match="Cannot scan"):
+        ln.Artifact.from_dataframe(path, schema=schema)
+    assert path.read_bytes() == original
+    assert ln.Artifact.objects.count() == count
+
+
+def test_existing_managed_file_invalid_unschematized_external_feature():
+    import lamindb as ln
+    from lamindb.errors import ValidationError
+
+    name, schema = _schema()
+    external = ln.Feature(name=f"external_{uuid4().hex}", dtype=int).save()
+    path = ln.setup.settings.storage.record.path / f"existing/{uuid4().hex}.parquet"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({name: [1]}).write_parquet(path)
+    original = path.read_bytes()
+    count = ln.Artifact.objects.count()
+    artifact = ln.Artifact.from_dataframe(
+        path, schema=schema, features={external.name: "invalid"}
+    )
+    with pytest.raises(ValidationError):
+        artifact.save()
+    assert ln.Artifact.objects.count() == count
+    assert path.read_bytes() == original
+    with pytest.raises(ValueError, match="construct a new artifact"):
+        artifact.save()
+
+
+def test_existing_managed_file_annotation_failure_rolls_back(monkeypatch):
+    import lamindb as ln
+    import lamindb.curators.core as core
+
+    name, schema = _schema()
+    path = ln.setup.settings.storage.record.path / f"existing/{uuid4().hex}.parquet"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({name: [1]}).write_parquet(path)
+    original = path.read_bytes()
+    count = ln.Artifact.objects.count()
+    artifact = ln.Artifact.from_dataframe(path, schema=schema)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("annotation failure")
+
+    monkeypatch.setattr(core, "annotate_artifact", fail)
+    with pytest.raises(RuntimeError, match="annotation failure"):
+        artifact.save()
+    assert ln.Artifact.objects.count() == count
+    assert path.read_bytes() == original
+    with pytest.raises(ValueError, match="construct a new artifact"):
+        artifact.save()
+
+
+def test_existing_managed_file_requires_supported_polars(monkeypatch):
+    import lamindb as ln
+
+    name, schema = _schema()
+    path = ln.setup.settings.storage.record.path / f"existing/{uuid4().hex}.parquet"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({name: [1]}).write_parquet(path)
+    original = path.read_bytes()
+    count = ln.Artifact.objects.count()
+    monkeypatch.setattr(pl, "__version__", "1.33.0")
+    with pytest.raises(RuntimeError, match="requires Polars >= 1.34.0"):
+        ln.Artifact.from_dataframe(path, schema=schema)
+    assert path.read_bytes() == original
+    assert ln.Artifact.objects.count() == count
+
+
+def test_existing_managed_file_unsorted_unique_cross_batch(monkeypatch):
+    import lamindb as ln
+    from lamindb.errors import ValidationError
+
+    name, schema = _schema(unique=True)
+    path = ln.setup.settings.storage.record.path / f"existing/{uuid4().hex}.parquet"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({name: [1, 2, 1]}).write_parquet(path)
+    original = path.read_bytes()
+    _chunk(monkeypatch, 1)
+    with pytest.raises(ValidationError, match="must be unique"):
+        ln.Artifact.from_dataframe(path, schema=schema)
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("backend", ["auto", "polars", "hashfilter"])
+def test_existing_managed_file_unsorted_backend(monkeypatch, backend):
+    import lamindb as ln
+    from lamindb.curators._streaming_validation import _StreamingValidator
+
+    if backend == "hashfilter":
+        _require_hashfilter()
+    name, schema = _schema(unique=True)
+    path = ln.setup.settings.storage.record.path / f"existing/{uuid4().hex}.parquet"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({name: [1, 2, 3]}).write_parquet(path)
+    original = _StreamingValidator._load_hashfilter
+    loads = []
+
+    def observe():
+        loads.append(True)
+        return original()
+
+    monkeypatch.setattr(_StreamingValidator, "_load_hashfilter", staticmethod(observe))
+    _chunk(monkeypatch, 1)
+    artifact = ln.Artifact.from_dataframe(
+        path, schema=schema, streaming_unique_backend=backend
+    ).save()
+    assert artifact.path == path
+    assert bool(loads) == (backend != "polars")
+    assert len(loads) <= 1
+
+
+def test_existing_managed_file_categorical_annotations(monkeypatch):
+    import lamindb as ln
+
+    labels = [ln.ULabel(name=f"label_{uuid4().hex}").save() for _ in range(2)]
+    feature = ln.Feature(name=f"category_{uuid4().hex}", dtype=ln.ULabel).save()
+    schema = ln.Schema([feature]).save()
+    path = ln.setup.settings.storage.record.path / f"existing/{uuid4().hex}.parquet"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({feature.name: [label.name for label in labels]}).write_parquet(path)
+    _chunk(monkeypatch, 1)
+    artifact = ln.Artifact.from_dataframe(path, schema=schema).save()
+    assert set(artifact.ulabels.values_list("uid", flat=True)) == {
+        label.uid for label in labels
+    }
+
+
+def test_external_local_file_preserves_copy_on_save(tmp_path):
+    import lamindb as ln
+
+    name, schema = _schema()
+    path = tmp_path / "external.parquet"
+    pl.DataFrame({name: [1, 2]}).write_parquet(path)
+    original = path.read_bytes()
+    artifact = ln.Artifact.from_dataframe(
+        path, schema=schema, key=f"streaming/{uuid4().hex}.parquet"
+    ).save()
+    assert artifact.path != path
+    assert artifact.path.read_bytes() == original == path.read_bytes()
+
+
 @pytest.mark.parametrize("validated", [True, False])
 def test_lazy_unsupported_formats_and_save_options(validated):
     import lamindb as ln
@@ -1711,6 +1959,61 @@ def test_s3_direct_sink_and_failure(monkeypatch, api, backend):
             assert pl.read_parquet(file)[name].to_list() == [1, 2]
 
         if backend == "polars" and api == "artifact":
+            from io import BytesIO
+
+            from lamindb.errors import ValidationError
+
+            existing_name, existing_schema = _schema(unique=True, sorted_by=True)
+            for suffix in (".parquet", ".csv"):
+                for values in ([1, 2, 3], [1, 2, 2]):
+                    existing = storage.path / f"existing/{uuid4().hex}{suffix}"
+                    data = pl.DataFrame({existing_name: values})
+                    buffer = BytesIO()
+                    if suffix == ".parquet":
+                        data.write_parquet(buffer)
+                    else:
+                        buffer.write(data.write_csv().encode())
+                    with existing.open("wb") as file:
+                        file.write(buffer.getvalue())
+                    with existing.open("rb") as file:
+                        original = file.read()
+                    count_before = ln.Artifact.objects.count()
+                    keys_before = {
+                        item["Key"]
+                        for item in client.list_objects_v2(Bucket=bucket).get(
+                            "Contents", []
+                        )
+                    }
+                    with monkeypatch.context() as patch:
+                        _chunk(patch, 1)
+
+                        def no_sink(*args, **kwargs):
+                            pytest.fail(
+                                "In-place validation must not write a dataframe"
+                            )
+
+                        patch.setattr(pl.LazyFrame, "sink_parquet", no_sink)
+                        patch.setattr(pl.LazyFrame, "sink_csv", no_sink)
+                        if values[-1] == 2:
+                            with pytest.raises(ValidationError, match="must be unique"):
+                                ln.Artifact.from_dataframe(
+                                    existing, schema=existing_schema
+                                )
+                            assert ln.Artifact.objects.count() == count_before
+                        else:
+                            result = ln.Artifact.from_dataframe(
+                                existing, schema=existing_schema
+                            ).save()
+                            assert result.path == existing
+                            assert result.n_observations == 3
+                    with existing.open("rb") as file:
+                        assert file.read() == original
+                    assert {
+                        item["Key"]
+                        for item in client.list_objects_v2(Bucket=bucket).get(
+                            "Contents", []
+                        )
+                    } == keys_before
             import importlib.util
 
             formats = [".csv", ".tsv"]

@@ -29,14 +29,29 @@ artifact = ln.Artifact.from_dataframe(
 ).save()
 ```
 
+For an existing Parquet or CSV file in registered local or S3 storage, pass its
+path and schema to `Artifact.from_dataframe(path, schema=schema).save()`. The
+file is read in batches for validation and registered in place, without copying
+or rewriting it; existing stat and hash behavior is unchanged. A local file
+outside registered storage retains the usual
+copy-on-save behavior. In-place validation requires Polars 1.34.0 or later
+and a non-flexible schema without an index or unsupported slots. If coercion
+would change the file's data or types, write the coerced dataframe as a new
+artifact instead. Keep the input unchanged from validation through registration;
+in-place validation does not lock the file against concurrent changes. CSV
+scanning uses Polars' default parsing and type inference.
+
 Validation checks bounds and other feature rules on every batch, using up to
 four worker threads while preserving batch order, and carries the last sort key
 across batch boundaries. If `sorted_by` starts with columns of a unique key,
 streaming keeps only that key's rows for the current sorted run in memory and
 validates uniqueness exactly within that run. For other unique keys, the native
 backend collects key columns while the file is written and checks them before
-the write completes, so memory grows with the number of rows. Nested dtypes are
-unsupported for run columns.
+the write completes, so memory grows with the number of rows; the hash-set
+backend grows with the number of unique keys. A sorted run can also span the
+entire input. These memory limits apply to existing-file validation too; future
+spill-to-disk support may reduce them. Nested dtypes are unsupported for run
+columns.
 For IEEE or portable ordering, float unique keys are checked in a best-effort
 streaming mode and emit a warning: NaN payload/sign and signed-zero edge-cases
 can produce slightly unexpected uniqueness outcomes.

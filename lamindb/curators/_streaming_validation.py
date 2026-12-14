@@ -25,13 +25,20 @@ STREAMING_VALIDATION_WORKERS = min(4, os.cpu_count() or 1)
 class _StreamingValidator:
     """Stateless per-batch validation plus serial cross-batch checks."""
 
-    def __init__(self, schema: Schema, unique_backend: str = "auto"):
+    def __init__(
+        self,
+        schema: Schema,
+        unique_backend: str = "auto",
+        *,
+        require_unchanged: bool = False,
+    ):
         if set(schema.slots) - {"__external__"}:
             raise ValidationError(
                 "Schema slots are unsupported in streaming validation"
             )
         self.schema = schema
         self.unique_backend = unique_backend
+        self.require_unchanged = require_unchanged
         self._update_hashfilter = None
         self.previous: pl.DataFrame | None = None
         self.groups: list[list[str]] | None = None
@@ -51,6 +58,13 @@ class _StreamingValidator:
         result = curator._dataset
         if isinstance(result, pl.LazyFrame):
             result = result.collect()
+        if self.require_unchanged and (
+            batch.schema != result.schema or not batch.equals(result)
+        ):
+            raise ValidationError(
+                "Schema coercion would change the existing file's data or types. "
+                "Write the coerced dataframe as a new artifact instead."
+            )
         return result, curator, curator._unique_groups(result.columns)
 
     def validate_in_worker(self, batch: pl.DataFrame):
@@ -278,3 +292,38 @@ class _StreamingValidator:
                     f"Columns {group} must be unique; duplicate keys such as "
                     f"{examples} were found"
                 )
+
+
+def validate_existing_dataframe_file(
+    frame: pl.LazyFrame, schema: Schema, unique_backend: str = "auto"
+) -> _StreamingValidator:
+    """Validate an existing file in batches without changing its stored contents."""
+    import polars as pl
+    from packaging.version import Version
+
+    if Version(pl.__version__) < Version("1.34.0") or not hasattr(
+        frame, "collect_batches"
+    ):
+        raise RuntimeError(
+            "Existing-file streaming validation requires Polars >= 1.34.0 "
+            "with LazyFrame.collect_batches()."
+        )
+    validator = _StreamingValidator(schema, unique_backend, require_unchanged=True)
+    batches = iter(frame.collect_batches(maintain_order=True))
+    validated = None
+    try:
+        first = next(batches, None)
+        if first is None:
+            first = pl.DataFrame(schema=frame.collect_schema())
+        validator.validate(first)
+        validated = validator.validated_batches(batches)
+        for _ in validated:
+            pass
+    finally:
+        if validated is not None:
+            validated.close()
+        close = getattr(batches, "close", None)
+        if close is not None:
+            close()
+        batches = None
+    return validator

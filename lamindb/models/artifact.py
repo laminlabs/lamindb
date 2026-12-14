@@ -1504,10 +1504,16 @@ def _schema_coerces(schema: Any) -> bool:
 
 def _scan_dataframe_file(data: UPath) -> PolarsLazyFrame | None:
     """Lazily scan a local or remote dataframe file, `None` if Polars can't access it."""
-    from ..core.storage._polars_lazy_df import _open_polars_lazy_df
+    from ..core.storage._polars_lazy_df import _open_polars_lazy_df, _polars_options
 
     try:
-        with _open_polars_lazy_df(data, use_fsspec=False) as lazy:
+        options = _polars_options(data) if data.protocol == "s3" else {}
+        if "storage_options" in options:
+            options["storage_options"] = {
+                key: str(value).lower() if isinstance(value, bool) else value
+                for key, value in options["storage_options"].items()
+            }
+        with _open_polars_lazy_df(data, use_fsspec=False, **options) as lazy:
             # probe readability; use_fsspec is false, so this scans a path string and closes nothing
             lazy.collect_schema()
         return lazy
@@ -2706,7 +2712,8 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
                 Parquet writer.
             csv_kwargs: Additional keyword arguments passed to the `pandas.DataFrame.to_csv` method.
             streaming_unique_backend: Unsorted uniqueness backend for validated
-                LazyFrame streaming: `"auto"` (default), `"polars"`, or `"hashfilter"`.
+                LazyFrame streaming or in-place file validation: `"auto"` (default),
+                `"polars"`, or `"hashfilter"`.
 
         Examples:
 
@@ -2803,11 +2810,6 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
                 artifact.schema = schema
                 artifact._streaming_writer = writer
                 return artifact
-        if streaming_unique_backend == "hashfilter":
-            raise ValueError(
-                "streaming_unique_backend='hashfilter' requires a schema-validated "
-                "Polars LazyFrame."
-            )
         if isinstance(df, (str, Path, UPath)) and UPath(df).suffix == ".lance":
             raise ValueError("Use from_lance() to register a .lance directory.")
         is_polars = is_polars_dataframe(df)
@@ -2836,6 +2838,30 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
 
             schema = examples.schemas.valid_features()
         polars_curator = None
+        file_validator = None
+        registered_file = None
+        if schema is not None and (
+            isinstance(df, (str, PurePath)) or hasattr(df, "protocol")
+        ):
+            candidate = create_path(df)
+            if candidate.suffix in {".parquet", ".csv"} and candidate.protocol in {
+                "",
+                "file",
+                "s3",
+            }:
+                registered_file = check_path_in_existing_storage(candidate)
+                if registered_file is not None and not _can_scan_lazily(
+                    candidate, schema
+                ):
+                    raise ValidationError(
+                        "In-place dataframe validation requires Polars and a saved "
+                        "non-flexible dataframe schema without an index or attrs slots."
+                    )
+        if streaming_unique_backend == "hashfilter" and registered_file is None:
+            raise ValueError(
+                "streaming_unique_backend='hashfilter' requires a schema-validated "
+                "Polars LazyFrame or a registered Parquet/CSV file."
+            )
         # df is a Polars DataFrame or LazyFrame
         if is_polars and schema is not None:
             from lamindb.curators.core import DataFrameCurator
@@ -2866,11 +2892,38 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             df = create_path(df)
 
             lazy = _scan_dataframe_file(df)
+            in_place = (
+                registered_file is not None
+                and df.suffix in {".parquet", ".csv"}
+                and df.protocol in {"", "file", "s3"}
+            )
+            if in_place and lazy is None:
+                raise ValidationError(
+                    f"Cannot scan {df} for in-place dataframe validation with Polars."
+                )
             if lazy is not None:
                 path_suffix = df.suffix
                 polars_curator = DataFrameCurator(lazy, schema, features=features)
-                polars_curator.validate()
-                if _schema_coerces(schema):
+                if in_place:
+                    from lamindb.curators._streaming_validation import (
+                        validate_existing_dataframe_file,
+                    )
+                    from lamindb.curators.core import (
+                        validate_external_features,
+                        validate_external_schema,
+                    )
+
+                    external_schema = external_slot_schema(schema)
+                    if external_schema is not None:
+                        validate_external_schema(external_schema)
+                        validate_external_features(schema, features)
+                    file_validator = validate_existing_dataframe_file(
+                        lazy, schema, streaming_unique_backend
+                    )
+                    polars_curator._atomic_curator = file_validator.curator
+                else:
+                    polars_curator.validate()
+                if not in_place and _schema_coerces(schema):
                     # replace the path with the coerced frame and store that instead
                     df = polars_curator.dataset
                     is_polars = True
@@ -2927,6 +2980,8 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
                     if isinstance(df, pl.LazyFrame)
                     else df.height
                 )
+        elif file_validator is not None:
+            artifact.n_observations = file_validator.rows
         elif data_is_dataframe(df):
             # df is a pandas DataFrame
             artifact.n_observations = len(df)
@@ -2946,10 +3001,15 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         if schema is not None:
             from lamindb.curators.core import DataFrameCurator
 
-            if not artifact._state.adding and artifact.suffix not in {
-                ".parquet",
-                ".lance",
-            }:
+            if (
+                file_validator is None
+                and not artifact._state.adding
+                and artifact.suffix
+                not in {
+                    ".parquet",
+                    ".lance",
+                }
+            ):
                 logger.warning(
                     f"not re-validating existing artifact as it was stored as {artifact.suffix}, "
                     "which does not maintain categorical dtype information"
@@ -2959,6 +3019,9 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             if polars_curator is not None:
                 curator = polars_curator
                 curator._artifact = artifact
+                if file_validator is not None:
+                    curator._sort_validated_artifact = (artifact, curator.dataset)
+                    artifact._validated_file_atomic_save = True
                 if lazy_sorted_by:
                     curator._sort_validated_artifact = (artifact, df)
             else:
@@ -4004,6 +4067,21 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
                     "save options are not supported."
                 )
             return writer.save()
+        if getattr(self, "_validated_file_save_failed", False):
+            raise ValueError(
+                "The in-place file registration failed; construct a new artifact "
+                "and validate the file again."
+            )
+        if getattr(self, "_validated_file_atomic_save", False):
+            from django.db import transaction
+
+            del self._validated_file_atomic_save
+            try:
+                with transaction.atomic(using=self._state.db):
+                    return self.save(upload=upload, transfer=transfer, **kwargs)
+            except BaseException:
+                self._validated_file_save_failed = True
+                raise
         if (
             not self._state.adding
             # skip on is_latest change
