@@ -25,6 +25,14 @@ To prevent dangling metadata or orphaned files, LaminDB executes a save operatio
 
 If an upload process is externally killed during Phase 2, the artifact remains flagged with `_storage_ongoing = True`. This is visible in the UI, and the system knows the data is incomplete. You can then re-run `lamin save` or `artifact.save()` to attempt uploading the artifact a second time.
 
+Streamed Polars LazyFrames are an exception: they do not use `_storage_ongoing`
+and publish metadata only after the write. A process or machine crash can leave
+a destination object or incomplete multipart upload; a retry may be refused
+because the destination remains occupied. The recovery described above does
+not apply. Crash recovery and concurrent-writer coordination need a future
+shared design; see {doc}`tables`.
+A durable version reservation—a database row claimed before writing—would remove both limits: parallel writers would get separate paths, and crashed writes would stay visible and recoverable.
+
 ### ACID guarantees for collections
 
 In tabular lakehouse formats like Iceberg or DuckLake, appending rows to a table means writing new Parquet files to storage and atomically updating a metadata file (or relational database, in DuckLake's case) to point to a new snapshot.

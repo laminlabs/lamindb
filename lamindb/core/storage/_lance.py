@@ -5,6 +5,7 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from lamindb_setup import logger
 from lamindb_setup.core.hashing import hash_file
 from lamindb_setup.core.upath import LocalPathClasses
 
@@ -356,6 +357,33 @@ def write_lance_table(data: Any, filepath: Path | str, **kwargs: Any) -> None:
     database.create_table(path.stem, data, **write_kwargs)
 
 
+def warn_lance_sorted_snapshot(schema: Any) -> None:
+    if schema is not None and schema.sorted_by:
+        logger.warning(
+            "Lance sorted_by validation applies to the input snapshot only; "
+            "it does not guarantee ordering for future writes or query results."
+        )
+
+
+def _warn_lance_revision(schema: Any, *, operation: str) -> None:
+    if schema is None or not (
+        schema.sorted_by
+        or schema.unique
+        or any(getattr(member, "unique", False) for member in schema.members)
+    ):
+        return
+    if operation == "add":
+        logger.warning(
+            "Lance add() appends without checking new rows or their ordering "
+            "against the existing table; sortedness or uniqueness may be violated."
+        )
+    else:
+        logger.warning(
+            "Lance add_columns() does not revalidate the revised table against "
+            "its sortedness or uniqueness constraints."
+        )
+
+
 class LanceAccessor:
     """Read and revise a `.lance` artifact.
 
@@ -436,6 +464,7 @@ class LanceAccessor:
         """
 
         def append_rows(table: LanceTable) -> None:
+            _warn_lance_revision(self._artifact.schema, operation="add")
             table.add(data, mode="append")
 
         return self._revise(append_rows, run=run)
@@ -473,6 +502,7 @@ class LanceAccessor:
         """
 
         def append_columns(table: LanceTable) -> None:
+            _warn_lance_revision(self._artifact.schema, operation="add_columns")
             table.add_columns(transforms, computed=computed)
 
         return self._revise(append_columns, run=run)

@@ -3098,6 +3098,18 @@ class DataFrameCurator(SlotsCurator):
                 self.validate()
         self._dataset = self.dataset
         self._slots["columns"] = self._atomic_curator
+        format_value = kwargs.get("format")
+        suffix = (
+            format_value.get("suffix")
+            if isinstance(format_value, dict)
+            else format_value
+        )
+        if self._artifact is None and (
+            suffix == ".lance" or (suffix is None and (key or "").endswith(".lance"))
+        ):
+            from lamindb.core.storage._lance import warn_lance_sorted_snapshot
+
+            warn_lance_sorted_snapshot(self._schema)
         succeeded = False
         try:
             artifact = self._save_artifact(

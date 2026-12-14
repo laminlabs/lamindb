@@ -13,10 +13,15 @@ For managing datasets using the LanceDB and other array formats, see {doc}`array
 
 ## Stream a validated Polars LazyFrame
 
-`Artifact.from_dataframe()` and `DataFrameCurator.save_artifact()` write a
-schema-validated Polars LazyFrame directly to a single Parquet file in managed
-local or S3 storage. Polars 1.34.0 or later validates and coerces each ordered
-batch before the native Parquet sink writes it:
+`Artifact.from_dataframe()` constructs an unsaved artifact for a Polars
+LazyFrame; `.save()` streams it directly to managed local or S3 storage.
+Construction allocates the destination without checking whether it exists;
+the existence check happens at save time. Construction may still query the
+database to allocate the artifact version.
+Parquet, CSV, TSV and new Lance datasets are supported.
+`DataFrameCurator.save_artifact()` uses the same save path.
+With a schema, Polars 1.34.0 or later validates and coerces each ordered batch
+before the writer stores it:
 
 ```{code-block} python
 artifact = ln.Artifact.from_dataframe(
@@ -54,13 +59,30 @@ and memory grows with the number and encoded size of distinct keys; it does not
 spill to disk. Null keys compare equal, as do signed zeros and NaNs; NaN is
 distinct from null. Sorted-run checks are unchanged in all modes.
 
-The validated file is written during `from_dataframe()`; `.save()` registers it.
-If the returned artifact is never saved, its file remains in managed storage.
-Streaming requires a saved dataframe schema without an index or slots, and a
-single Parquet file. It does not support `overwrite_versions`, Parquet field or
-Arrow schema overrides, or `Artifact.save()` transfer/upload options. Create
-and save these artifacts outside an existing database transaction.
-Local writes record the size but no content hash, avoiding a file readback.
+Without a schema, the native sink writes the LazyFrame without validation;
+`n_observations` is unknown because the output is not read back. An artifact
+that is never saved writes no file. Streaming does not support
+`overwrite_versions` or `Artifact.save()`
+transfer/upload options. Validated streaming requires a saved dataframe schema
+without an index or slots other than `__external__` and does not support Parquet
+field or Arrow schema overrides. Create and save these artifacts outside an
+existing database transaction.
+Streaming a new Lance dataframe into an existing Lance version family is not
+supported because those versions share the published dataset directory.
+For Lance, `sorted_by` validates the initial input snapshot; it does not
+guarantee the order of future writes or query results. `via.lance.add()` does
+not validate appended rows or their ordering against the existing table and may
+violate sortedness or uniqueness. `via.lance.add_columns()` does not
+revalidate the revised table against these constraints. These warnings use the
+source artifact's schema; the unvalidated revision does not inherit that schema,
+so later revisions will not emit warnings based on those constraints.
+On S3, deduplication happens after the full upload, so it saves neither upload
+time nor bandwidth. When an ETag is available, a match on storage, key, ETag and
+size reuses the existing artifact, applies the supplied schema and external
+features, and removes the redundant upload rather than creating a version. Lance
+directory writes do not record a content hash. Local streaming records no content
+hash to avoid reading the file back, so rerunning identical content with the same
+key creates a new version.
 The managed path is allocated in memory. Serialize writers for the same key and
 version family: there is no durable reservation, and concurrent writers could
 otherwise use the same path. S3 credentials come from the managed storage;
@@ -68,7 +90,13 @@ otherwise use the same path. S3 credentials come from the managed storage;
 writer needs permission to list multipart uploads for the destination prefix,
 abort uploads, and list upload parts. On failure it aborts newly observed uploads
 for the exact object key and does not register an artifact; cleanup errors are
-surfaced to the caller.
+surfaced to the caller. Cleanup also runs on `KeyboardInterrupt`, but cannot
+guarantee recovery after a hard process or machine crash. Streamed LazyFrames
+do not use `_storage_ongoing`; a crash may leave a destination object or
+incomplete multipart upload, and a retry may be refused because the destination
+remains occupied. Normal `lamin save` recovery does not apply; a future shared
+design must address crash recovery.
+A durable version reservation—a database row claimed before writing—would remove both limits: parallel writers would get separate paths, and crashed writes would stay visible and recoverable.
 
 ```python
 import lamindb as ln

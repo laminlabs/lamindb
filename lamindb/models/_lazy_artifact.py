@@ -28,8 +28,10 @@ class StreamedLazyArtifact:
         *,
         key: str | None,
         frame: LazyFrame,
-        schema: Schema,
+        schema: Schema | None,
+        suffix: str = ".parquet",
         parquet_kwargs: dict[str, Any] | None = None,
+        csv_kwargs: dict[str, Any] | None = None,
         streaming_unique_backend: str = "auto",
         **kwargs,
     ):
@@ -56,7 +58,13 @@ class StreamedLazyArtifact:
             raise ValueError(f"Unsupported streaming arguments: {sorted(unsupported)}")
         storage = kwargs.pop("storage", None)
         if storage is None:
-            storage = setup_settings.storage.record
+            if (
+                setup_settings.instance.keep_artifacts_local
+                and setup_settings.instance._local_storage is not None
+            ):
+                storage = setup_settings.instance.local_storage.record
+            else:
+                storage = setup_settings.storage.record
             from lamindb import context
 
             space = context.space or setup_settings.space
@@ -80,8 +88,13 @@ class StreamedLazyArtifact:
         self._cleanup_pending = False
         self._frame = frame
         self._schema = schema
+        self._suffix = suffix
         self._streaming_unique_backend = streaming_unique_backend
-        self._sink_options = dict(parquet_kwargs or {})
+        self._sink_options = dict(
+            (csv_kwargs if suffix in {".csv", ".tsv"} else parquet_kwargs) or {}
+        )
+        if suffix == ".tsv":
+            self._sink_options.setdefault("separator", "\t")
         self._sink_complete = False
         self._sink_failed = False
         if self._sink_options.get("lazy") or "path" in self._sink_options:
@@ -98,16 +111,24 @@ class StreamedLazyArtifact:
                 "S3 streaming uses the managed storage credentials; do not override "
                 "storage_options or credential_provider."
             )
-        if schema.index is not None:
+        if schema is not None and schema.index is not None:
             raise ValueError(
                 "Dataframe indexes are not supported for LazyFrame streaming."
             )
-        if {"field_overwrites", "arrow_schema"} & self._sink_options.keys():
+        if (
+            suffix == ".parquet"
+            and schema is not None
+            and {
+                "field_overwrites",
+                "arrow_schema",
+            }
+            & self._sink_options.keys()
+        ):
             raise ValueError(
                 "Schema-validated streaming does not support Parquet field or "
                 "Arrow schema overrides."
             )
-        if self._sink_options.get("maintain_order") is False:
+        if schema is not None and self._sink_options.get("maintain_order") is False:
             raise ValueError("Schema validation requires maintain_order=True.")
         revises = kwargs.get("revises")
         if revises is not None and (
@@ -171,7 +192,7 @@ class StreamedLazyArtifact:
             space=self._storage.space,
             branch=self._branch,
             revises=revises,
-            overwrite_versions=False,
+            overwrite_versions=self._suffix == ".lance",
             _is_internal_call=True,
             skip_check_exists=True,
             skip_hash_lookup=True,
@@ -197,27 +218,29 @@ class StreamedLazyArtifact:
                 "revises does not belong to the current key's version family."
             )
         revises = head or explicit_revises
+        if self._suffix == ".lance" and revises is not None:
+            raise ValueError(
+                "Streaming a new Lance dataframe over an existing version is "
+                "not supported: its directory is shared by published versions."
+            )
         uid = create_uid(revises=revises, version_tag=self._kwargs.get("version_tag"))
         path = self._root / auto_storage_key_from_artifact_uid(
-            uid, ".parquet", single_path_across_versions=False
+            uid, self._suffix, single_path_across_versions=self._suffix == ".lance"
         )
-        if path.exists():
-            raise IntegrityError(
-                f"Streaming destination already exists at {path}. "
-                "Clean up its unfinished writer before starting another write."
-            )
         self._baseline_uid = revises.uid if revises is not None else None
         self._artifact = self._make_artifact(uid, path, revises, {})
         self._uid = uid
         self.path: UPath = path
-        if isinstance(path, LocalPathClasses):
-            path.parent.mkdir(parents=True, exist_ok=True)
 
     def _read_metadata(self) -> None:
         path = self.path
-        if path.is_dir():
-            raise ValueError("Streaming currently supports single-file Parquet only.")
-        if isinstance(path, LocalPathClasses):
+        if self._suffix == ".lance":
+            from lamindb.core.storage._lance import _directory_size
+
+            size, n_files = _directory_size(path)
+            self._artifact.n_files = n_files
+            hash_value, hash_type = None, None
+        elif isinstance(path, LocalPathClasses):
             size, hash_value, hash_type = path.stat().st_size, None, None
         else:
             from lamindb_setup.core.upath import get_stat_file_cloud
@@ -228,7 +251,7 @@ class StreamedLazyArtifact:
         self._artifact.size = size
         self._artifact.hash = hash_value
         self._artifact._hash_type = hash_type
-        self._artifact.n_observations = self._validated_rows
+        self._artifact.n_observations = getattr(self, "_validated_rows", None)
         self._metadata_ready = True
 
     def _sink(self) -> None:
@@ -238,7 +261,7 @@ class StreamedLazyArtifact:
                 "refusing to overwrite it. Writers must be serialized."
             )
         options = dict(self._sink_options)
-        if self.path.protocol == "s3":
+        if self.path.protocol == "s3" and self._suffix != ".lance":
             from lamindb.core.storage._polars_lazy_df import _polars_options
 
             for name, value in _polars_options(self.path).items():
@@ -249,24 +272,51 @@ class StreamedLazyArtifact:
                     }
                 options.setdefault(name, value)
         existing_uploads = (
-            self._multipart_uploads() if self.path.protocol == "s3" else set()
+            self._multipart_uploads()
+            if self.path.protocol == "s3" and self._suffix != ".lance"
+            else set()
         )
-        if existing_uploads:
+        existing_lance_uploads = (
+            self._lance_multipart_uploads()
+            if self.path.protocol == "s3" and self._suffix == ".lance"
+            else set()
+        )
+        if existing_uploads or existing_lance_uploads:
             raise IntegrityError(
                 f"An unfinished multipart upload already exists at {self.path}; "
                 "writers must be serialized."
             )
         try:
-            self._sink_validated(options)
-        except Exception:
+            if isinstance(self.path, LocalPathClasses):
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+            if self._suffix == ".lance":
+                self._sink_lance()
+            elif self._schema is None:
+                sink = (
+                    self._frame.sink_csv
+                    if self._suffix in {".csv", ".tsv"}
+                    else self._frame.sink_parquet
+                )
+                sink(self.path.as_posix(), **options)
+            else:
+                self._sink_validated(options)
+            self._sink_complete = True
+        except BaseException as error:
             self._sink_failed = True
             try:
-                if self.path.protocol == "s3":
-                    self._abort_uploads(existing_uploads)
-            finally:
-                self._cleanup()
+                try:
+                    if self.path.protocol == "s3" and self._suffix != ".lance":
+                        self._abort_uploads(existing_uploads)
+                    elif self.path.protocol == "s3":
+                        self._abort_lance_uploads(existing_lance_uploads)
+                finally:
+                    self._cleanup()
+            except Exception as cleanup_error:
+                if not isinstance(error, KeyboardInterrupt):
+                    raise
+                logger.error(f"Streaming cleanup failed: {cleanup_error}")
+                error.add_note(f"Streaming cleanup failed: {cleanup_error}")
             raise
-        self._sink_complete = True
 
     def _sink_validated(self, options: dict[str, Any]) -> None:
         import polars as pl
@@ -309,15 +359,21 @@ class StreamedLazyArtifact:
                     yield first
                     yield from validated_batches
                     exhausted = True
-                except Exception as error:
+                except (Exception, KeyboardInterrupt) as error:
                     source_error = error
                     raise
 
             try:
-                register_io_source(
+                frame = register_io_source(
                     source, schema=first.schema, validate_schema=True
-                ).sink_parquet(self.path.as_posix(), **options)
-            except Exception as error:
+                )
+                sink = (
+                    frame.sink_csv
+                    if self._suffix in {".csv", ".tsv"}
+                    else frame.sink_parquet
+                )
+                sink(self.path.as_posix(), **options)
+            except (Exception, KeyboardInterrupt) as error:
                 if source_error is not None:
                     raise source_error from error
                 raise
@@ -329,6 +385,91 @@ class StreamedLazyArtifact:
             if validated_batches is not None:
                 validated_batches.close()
             # Polars 1.34 cancels its producer in the batch iterator destructor.
+            close = getattr(batches, "close", None)
+            if close is not None:
+                close()
+            batches = None
+
+    def _sink_lance(self) -> None:
+        import polars as pl
+        import pyarrow as pa
+        from packaging.version import Version
+
+        from lamindb.core.storage._lance import (
+            import_lancedb,
+            lance_storage_options,
+            set_lance_version,
+            warn_lance_sorted_snapshot,
+        )
+
+        warn_lance_sorted_snapshot(self._schema)
+        if Version(pl.__version__) < Version("1.34.0") or not hasattr(
+            self._frame, "collect_batches"
+        ):
+            raise RuntimeError("Lance streaming requires Polars >= 1.34.0.")
+        validator = None
+        if self._schema is not None:
+            from lamindb.curators._streaming_validation import _StreamingValidator
+
+            validator = _StreamingValidator(
+                self._schema, self._streaming_unique_backend
+            )
+        batches = iter(self._frame.collect_batches(maintain_order=True))
+        validated_batches = None
+        try:
+            first = next(batches, None)
+            if first is None:
+                first = pl.DataFrame(schema=self._frame.collect_schema())
+            if validator is not None:
+                first = validator.validate(first)
+                validated_batches = validator.validated_batches(batches)
+            first_arrow = first.to_arrow()
+            source_error = None
+            exhausted = False
+
+            def arrow_batches():
+                nonlocal source_error, exhausted
+                remaining = None
+                try:
+                    yield from first_arrow.to_batches()
+                    remaining = validated_batches if validator is not None else batches
+                    for batch in remaining:
+                        yield from batch.to_arrow().to_batches()
+                    exhausted = True
+                except (Exception, KeyboardInterrupt) as error:
+                    source_error = error
+                    raise
+                finally:
+                    remaining = None
+
+            arrow_source = arrow_batches()
+            reader = pa.RecordBatchReader.from_batches(first_arrow.schema, arrow_source)
+            storage_options = lance_storage_options(self.path)
+            connection_options = (
+                {"storage_options": storage_options} if storage_options else {}
+            )
+            database = import_lancedb().connect(
+                self.path.parent.as_posix(), **connection_options
+            )
+            try:
+                try:
+                    table = database.create_table(self.path.stem, reader, mode="create")
+                finally:
+                    reader.close()
+                    arrow_source.close()
+            except (Exception, KeyboardInterrupt) as error:
+                if source_error is not None:
+                    raise source_error from error
+                raise
+            if not exhausted:
+                raise RuntimeError("Validated source was not consumed completely.")
+            set_lance_version(self._artifact, int(table.version))
+            if validator is not None:
+                self._validated_rows = validator.rows
+                self._batch_curator = validator.curator
+        finally:
+            if validated_batches is not None:
+                validated_batches.close()
             close = getattr(batches, "close", None)
             if close is not None:
                 close()
@@ -359,26 +500,59 @@ class StreamedLazyArtifact:
         fs = self.path.fs
         bucket, key, _ = fs.split_path(self.path.as_posix())
         for upload_id in self._multipart_uploads() - existing:
-            arguments = {"Bucket": bucket, "Key": key, "UploadId": upload_id}
-            for _ in range(3):
-                try:
-                    fs.call_s3("abort_multipart_upload", **arguments)
-                    parts = fs.call_s3("list_parts", **arguments)
-                except FileNotFoundError as error:
-                    response = getattr(error.__cause__, "response", {})
-                    if response.get("Error", {}).get("Code") == "NoSuchUpload":
-                        break
-                    raise
-                if not parts.get("Parts"):
+            self._abort_multipart_upload(bucket, key, upload_id, self.path)
+
+    def _abort_multipart_upload(
+        self, bucket: str, key: str, upload_id: str, location: Any
+    ) -> None:
+        arguments = {"Bucket": bucket, "Key": key, "UploadId": upload_id}
+        for _ in range(3):
+            try:
+                self.path.fs.call_s3("abort_multipart_upload", **arguments)
+                parts = self.path.fs.call_s3("list_parts", **arguments)
+            except FileNotFoundError as error:
+                response = getattr(error.__cause__, "response", {})
+                if response.get("Error", {}).get("Code") == "NoSuchUpload":
                     break
-            else:
-                raise RuntimeError(
-                    f"Multipart upload {upload_id} at {self.path} still has parts "
-                    "after repeated aborts."
-                )
+                raise
+            if not parts.get("Parts"):
+                break
+        else:
+            raise RuntimeError(
+                f"Multipart upload {upload_id} at {location} still has parts "
+                "after repeated aborts."
+            )
+
+    def _lance_multipart_uploads(self) -> set[tuple[str, str]]:
+        fs = self.path.fs
+        bucket, key, _ = fs.split_path(self.path.as_posix())
+        prefix = key.rstrip("/") + "/"
+        marker = {}
+        uploads = set()
+        while True:
+            response = fs.call_s3(
+                "list_multipart_uploads", Bucket=bucket, Prefix=prefix, **marker
+            )
+            uploads.update(
+                (item["Key"], item["UploadId"])
+                for item in response.get("Uploads", [])
+                if item["Key"].startswith(prefix)
+            )
+            if not response.get("IsTruncated"):
+                return uploads
+            marker = {
+                "KeyMarker": response["NextKeyMarker"],
+                "UploadIdMarker": response["NextUploadIdMarker"],
+            }
+
+    def _abort_lance_uploads(self, existing: set[tuple[str, str]]) -> None:
+        fs = self.path.fs
+        bucket, _, _ = fs.split_path(self.path.as_posix())
+        for key, upload_id in self._lance_multipart_uploads() - existing:
+            self._abort_multipart_upload(bucket, key, upload_id, key)
 
     def save(self) -> Artifact:
-        """Publish an already-written file without renaming it."""
+        """Write and publish the file without staging or renaming it."""
         if self._result is not None:
             if self._cleanup_pending:
                 self._cleanup()
@@ -390,19 +564,61 @@ class StreamedLazyArtifact:
             )
         if self._sink_failed:
             raise ValueError("The sink failed; start a new write.")
+        if (
+            self._artifact.uid != self._uid
+            or self._artifact.key != self._key
+            or self._artifact.storage_id != self._storage.id
+            or self._artifact.branch_id != self._branch.id
+            or self._artifact.schema_id
+            != (self._schema.id if self._schema is not None else None)
+        ):
+            raise ValueError(
+                "Cannot change the UID, key, storage, branch, or schema of a "
+                "pending streamed artifact; create a new artifact instead."
+            )
         if self._artifact.__class__.objects.filter(uid=self._uid).exists():
             raise IntegrityError(
                 f"The streaming UID {self._uid} was published by another writer; "
                 "refusing to finalize or remove its object. Writers must be serialized."
             )
-        if not self._sink_complete:
-            self._sink()
         try:
+            if not self._sink_complete:
+                head = self._head()
+                if (head.uid if head is not None else None) != self._baseline_uid:
+                    raise IntegrityError(
+                        f"A different version of {self._key!r} was published before "
+                        "streaming. Start a new write to revise the current head."
+                    )
+                if self._schema is not None:
+                    from lamindb.curators.core import (
+                        validate_external_features,
+                        validate_external_schema,
+                    )
+                    from lamindb.models.schema import external_slot_schema
+
+                    external_schema = external_slot_schema(self._schema)
+                    if external_schema is not None:
+                        validate_external_schema(external_schema)
+                        validate_external_features(
+                            self._schema,
+                            getattr(self._artifact, "_external_features", None),
+                        )
+                self._sink()
             return self._publish()
-        except Exception:
-            if self._result is None:
+        except BaseException as error:
+            if self._result is None and self._sink_complete and not self._sink_failed:
                 self._sink_failed = True
-                self._cleanup()
+                try:
+                    if not self._artifact.__class__.objects.filter(
+                        uid=self._uid
+                    ).exists():
+                        self._artifact._streaming_writer = self
+                        self._cleanup()
+                except Exception as cleanup_error:
+                    if not isinstance(error, KeyboardInterrupt):
+                        raise
+                    logger.error(f"Streaming cleanup failed: {cleanup_error}")
+                    error.add_note(f"Streaming cleanup failed: {cleanup_error}")
             raise
 
     def _publish(self) -> Artifact:
@@ -422,9 +638,12 @@ class StreamedLazyArtifact:
                     .first()
                 )
             if match is not None:
-                if match.schema_id != self._schema.id:
+                if self._schema is not None and match.schema_id != self._schema.id:
                     match.schema = self._schema
                     match.save(update_fields=["schema"])
+                external_features = getattr(self._artifact, "_external_features", None)
+                if external_features is not None:
+                    match.features.set_values(external_features)
                 result = match
                 duplicate = True
             else:
@@ -441,7 +660,7 @@ class StreamedLazyArtifact:
                     del artifact._streaming_writer
                 try:
                     result = artifact.save()
-                except Exception:
+                except BaseException:
                     if pending is not None:
                         artifact._streaming_writer = pending
                     raise
@@ -450,15 +669,16 @@ class StreamedLazyArtifact:
                         "Finalization changed the streaming artifact UID."
                     )
                 duplicate = False
-            from lamindb.curators.core import DataFrameCurator, annotate_artifact
+            if self._schema is not None:
+                from lamindb.curators.core import DataFrameCurator, annotate_artifact
 
-            curator = DataFrameCurator(self._frame, self._schema)
-            curator._slots["columns"] = self._batch_curator
-            annotate_artifact(
-                result,
-                curator=curator,
-                cat_vectors=self._batch_curator.cat._cat_vectors,
-            )
+                curator = DataFrameCurator(self._frame, self._schema)
+                curator._slots["columns"] = self._batch_curator
+                annotate_artifact(
+                    result,
+                    curator=curator,
+                    cat_vectors=self._batch_curator.cat._cat_vectors,
+                )
         self._result = result
         if duplicate:
             self._cleanup_pending = True
@@ -472,7 +692,15 @@ class StreamedLazyArtifact:
                 "Cannot remove an object belonging to a published artifact."
             )
         try:
-            self.path.unlink(missing_ok=True)
+            if self._suffix == ".lance" and self.path.exists():
+                if isinstance(self.path, LocalPathClasses):
+                    import shutil
+
+                    shutil.rmtree(self.path)
+                else:
+                    self.path.fs.rm(self.path.as_posix(), recursive=True)
+            elif self._suffix != ".lance":
+                self.path.unlink(missing_ok=True)
         except Exception:
             logger.error(
                 f"Could not remove redundant or abandoned streaming object at "

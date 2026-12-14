@@ -45,7 +45,7 @@ jobs:
         shell: bash
         run: |
           DOCS_GROUPS=("tutorial" "guide" "tiledbsoma" "biology" "faq" "storage")
-          CORE_NON_DOCS_GROUPS=("unit-pydata-sqlite" "unit-pydata-postgres" "unit-storage" "transfer-sqlite" "transfer-postgres" "cli" "cli-evolve" "permissions" "no-instance" "minimal")
+          CORE_NON_DOCS_GROUPS=("unit-pydata-sqlite" "unit-pydata-postgres" "unit-storage" "streaming" "transfer-sqlite" "transfer-postgres" "cli" "cli-evolve" "permissions" "no-instance" "minimal")
           CORE_GROUPS=("${CORE_NON_DOCS_GROUPS[@]}" "${DOCS_GROUPS[@]}")
           SELECTED_GROUPS=()
 
@@ -117,6 +117,7 @@ jobs:
         with:
           python-version: |
             ${{ matrix.group == 'minimal' && '3.11' ||
+                matrix.group == 'streaming' && '3.12' ||
                 matrix.group == 'tiledbsoma' && '3.13' ||
                 matrix.group == 'permissions' && '3.14' ||
                 github.ref == 'refs/heads/release' && '3.12' ||
@@ -169,7 +170,7 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: us-east-1
       - run: nox -s prepare
-        if: ${{ !startsWith(matrix.group, 'unit-') && !startsWith(matrix.group, 'permissions') && matrix.group != 'minimal' && matrix.group != 'cli-evolve' }}
+        if: ${{ !startsWith(matrix.group, 'unit-') && !startsWith(matrix.group, 'permissions') && matrix.group != 'minimal' && matrix.group != 'cli-evolve' && matrix.group != 'streaming' }}
       - run: nox -s "test(group='${{ matrix.group }}')"
         env:
           NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}

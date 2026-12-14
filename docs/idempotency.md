@@ -21,6 +21,14 @@ the `Artifact()` constructor returns the existing artifact based on a hash looku
 For paths that already live in a registered storage location, hash lookup is skipped by default.
 You can override this via `skip_hash_lookup=False` (or force skipping via `skip_hash_lookup=True`).
 
+For streamed Polars LazyFrames, S3 deduplication happens after the full upload
+and does not save upload time or bandwidth. A match on storage, key, ETag and
+size reuses the existing artifact and applies the supplied schema and external
+features instead of creating a version. Lance directory writes do not record a
+content hash. Local streaming avoids readback and records no content hash, so
+rerunning identical content with the same key creates a new version. See
+{doc}`tables` for streaming details.
+
 :::
 
 Let's create a test database:

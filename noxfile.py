@@ -86,6 +86,7 @@ def install(session):
         "unit-pydata-sqlite",
         "unit-pydata-postgres",
         "unit-storage",
+        "streaming",
         "no-instance",
         "tutorial",
         "guide",
@@ -130,6 +131,9 @@ def install_ci(session, group):
         run(session, "uv pip install --system polars")
         run(session, "uv pip install --system s3fs==2026.9.0")  # check the upper bound
         run(session, "uv pip install --system huggingface_hub")
+    elif group == "streaming":
+        extras += "polars,lance,polars-hashfilter"
+        run(session, "uv pip install --system 'polars>=2,<3' 'moto[server]>=5' boto3")
     elif group == "tutorial":
         # anndata here to prevent installing older version on release
         run(
@@ -265,7 +269,7 @@ def configure_coverage(session) -> None:
     # so that we don't change this away from string
     assert isinstance(groups_str, str)  # noqa: S101
 
-    if "curator" not in groups_str and "tiledbsoma" not in groups_str:
+    if not any(group in groups_str for group in ("curator", "tiledbsoma", "streaming")):
         extra_omit_patterns = ["**/curators/*"]
     else:
         extra_omit_patterns = []
@@ -342,6 +346,7 @@ def prepare(session):
         "unit-pydata-sqlite",
         "unit-pydata-postgres",
         "unit-storage",
+        "streaming",
         "no-instance",
         "curator",
         "integrations",
@@ -361,7 +366,7 @@ def prepare(session):
 )
 def test(session, group):
     # we likely don't need auth in many other groups, but have to carefully expand this
-    if group not in {"curator", "no-instance", "minimal", "cli-evolve"}:
+    if group not in {"curator", "no-instance", "minimal", "cli-evolve", "streaming"}:
         login_testuser2(session)
         login_testuser1(session)
     # this is mostly needed for the docs so that we don't render Django's entire public API
@@ -387,6 +392,13 @@ def test(session, group):
     elif group == "unit-storage":
         login_testuser2(session)  # shouldn't be necessary but is for now
         run(session, f"pytest {coverage_args} ./tests/storage {duration_args}")
+    elif group == "streaming":
+        env["LAMIN_STREAMING_CI"] = "1"
+        run(
+            session,
+            f"pytest {coverage_args} ./tests/streaming {duration_args}",
+            env=env,
+        )
     elif group == "no-instance":
         run(session, "lamin disconnect")
         run(session, f"pytest {coverage_args} ./tests/no_instance {duration_args}")

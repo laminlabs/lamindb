@@ -26,7 +26,7 @@ class _StreamingValidator:
     """Stateless per-batch validation plus serial cross-batch checks."""
 
     def __init__(self, schema: Schema, unique_backend: str = "auto"):
-        if schema.slots:
+        if set(schema.slots) - {"__external__"}:
             raise ValidationError(
                 "Schema slots are unsupported in streaming validation"
             )
@@ -228,13 +228,9 @@ class _StreamingValidator:
             )
             if result.height == 0:
                 continue
-            last_run = result.select(run).tail(1)
             condition = None
             for name in run:
-                value = last_run.get_column(name)[0]
-                predicate = pl.col(name).eq_missing(
-                    pl.lit(value, dtype=block.schema[name])
-                )
+                predicate = pl.col(name).eq_missing(pl.col(name).last())
                 condition = predicate if condition is None else condition & predicate
             carry_rows = block.filter(condition)
             state["carry"] = pl.DataFrame.deserialize(BytesIO(carry_rows.serialize()))

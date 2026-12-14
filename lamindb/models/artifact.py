@@ -2448,7 +2448,11 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             self._external_features = validated_features
         # `from_lance()` and `from_dataframe()` also pin this. Doing it here
         # covers `Artifact(some_dir.lance)` and `lamin save`.
-        if self.suffix == ".lance" and self._state.adding:
+        if (
+            self.suffix == ".lance"
+            and self._state.adding
+            and not (_is_internal_call and skip_check_exists)
+        ):
             from ..core.storage._lance import record_current_lance_version
 
             record_current_lance_version(self)
@@ -2737,7 +2741,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             raise ValueError(
                 "streaming_unique_backend must be 'auto', 'polars', or 'hashfilter'."
             )
-        if schema is not None and is_polars_dataframe(df):
+        if is_polars_dataframe(df):
             import polars as pl
 
             if isinstance(df, pl.LazyFrame):
@@ -2747,28 +2751,47 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
                     from lamindb import examples
 
                     schema = examples.schemas.valid_features()
-                if not isinstance(schema, Schema) or schema.pk is None:
-                    raise ValueError("Pass a saved dataframe schema.")
-                format = kwargs.pop("format", None)
-                requested = format.get("suffix") if isinstance(format, dict) else format
-                if requested not in {None, ".parquet"} or (
-                    key is not None and not key.endswith(".parquet")
+                if schema is not None and (
+                    not isinstance(schema, Schema) or schema.pk is None
                 ):
+                    raise ValueError("Pass a saved dataframe schema.")
+                if schema is None and streaming_unique_backend == "hashfilter":
                     raise ValueError(
-                        "Schema-validated LazyFrame streaming supports Parquet only."
+                        "streaming_unique_backend='hashfilter' requires a "
+                        "schema-validated Polars LazyFrame."
                     )
-                if csv_kwargs is not None or kwargs.pop("overwrite_versions", False):
+                format = kwargs.pop("format", None)
+                if isinstance(format, dict) and set(format) - {"suffix"}:
                     raise ValueError(
-                        "Schema-validated LazyFrame streaming does not support "
-                        "CSV options or overwrite_versions."
+                        "LazyFrame streaming only supports a format suffix; "
+                        "pass Parquet options through parquet_kwargs."
                     )
+                requested = format.get("suffix") if isinstance(format, dict) else format
                 if revises is not None and key is None:
                     key = revises.key
+                key_suffix = PurePosixPath(key).suffix if key is not None else None
+                suffix = requested or key_suffix or ".parquet"
+                if suffix not in {".parquet", ".csv", ".tsv", ".lance"}:
+                    raise ValueError(
+                        f"Unsupported LazyFrame streaming format {suffix!r}."
+                    )
+                if requested and key_suffix and requested != key_suffix:
+                    raise ValueError("The key suffix and requested format must match.")
+                if kwargs.pop("overwrite_versions", False):
+                    raise ValueError(
+                        "LazyFrame streaming does not support overwrite_versions."
+                    )
+                if csv_kwargs is not None and suffix not in {".csv", ".tsv"}:
+                    raise ValueError("csv_kwargs require CSV or TSV output.")
+                if parquet_kwargs is not None and suffix != ".parquet":
+                    raise ValueError("parquet_kwargs require Parquet output.")
                 writer = StreamedLazyArtifact(
                     key=key,
                     frame=df,
                     schema=schema,
+                    suffix=suffix,
                     parquet_kwargs=parquet_kwargs,
+                    csv_kwargs=csv_kwargs,
                     streaming_unique_backend=streaming_unique_backend,
                     description=description,
                     run=run,
@@ -2776,12 +2799,6 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
                     features=features,
                     **kwargs,
                 )
-                writer._sink()
-                try:
-                    writer._read_metadata()
-                except Exception:
-                    writer._cleanup()
-                    raise
                 artifact = writer._artifact
                 artifact.schema = schema
                 artifact._streaming_writer = writer
@@ -2869,6 +2886,20 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
                 "_lamindb_sorted_by": lazy_sorted_by,
                 "_lamindb_sort_order": lazy_sort_order,
             }
+        format_value = kwargs.get("format")
+        requested_suffix = (
+            format_value.get("suffix")
+            if isinstance(format_value, dict)
+            else format_value
+        )
+        if (
+            isinstance(schema, Schema)
+            and requested_suffix == ".lance"
+            and data_is_dataframe(df)
+        ):
+            from ..core.storage._lance import warn_lance_sorted_snapshot
+
+            warn_lance_sorted_snapshot(schema)
         artifact = Artifact(  # type: ignore
             path=df,
             key=key,
@@ -3969,7 +4000,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         if writer is not None:
             if upload or transfer != "sqlrecord" or kwargs:
                 raise ValueError(
-                    "Validated streaming writes directly to managed storage; "
+                    "LazyFrame streaming writes directly to managed storage; "
                     "save options are not supported."
                 )
             return writer.save()
