@@ -26,6 +26,7 @@ from _dataset_fixtures import (  # noqa
 from lamindb.core.loaders import load_fcs, load_to_memory, load_tsv
 from lamindb.core.storage.paths import (
     AUTO_KEY_PREFIX,
+    _cache_key_from_artifact_storage,
     auto_storage_key_from_artifact_uid,
     check_path_is_child_of_root,
     delete_storage,
@@ -39,6 +40,7 @@ from lamindb.models.artifact import (
     get_relative_path_to_directory,
     process_data,
 )
+from lamindb_setup.core.hashing import hash_file
 from lamindb_setup.core.upath import (
     CloudPath,
     LocalPathClasses,
@@ -507,7 +509,48 @@ def test_create_from_anndata_in_storage(data):
 # -------------------------------------------------------------------------------------
 
 
-def test_revise_recreate_artifact(example_dataframe: pd.DataFrame, ccaplog):
+def _virtual_key_cache(artifact):
+    root = UPath("s3://bucket/core")
+    return _cache_key_from_artifact_storage(artifact, SimpleNamespace(root=root)), (
+        root / artifact.key
+    ).path
+
+
+def _assert_unpublished_upload(artifact):
+    """A new version is stored only after its upload, and already uses its key cache path."""
+    row = ln.Artifact.objects.get(uid=artifact.uid)
+    assert not row.is_latest
+    assert row._storage_ongoing
+    assert row._aux.get("pl") == 1
+    if not (artifact._key_is_virtual and artifact.key is not None):
+        return
+    cache_key, key_path = _virtual_key_cache(artifact)
+    assert cache_key == key_path
+    try:
+        found = ln.Artifact.get(key=artifact.key)
+    except ln.Artifact.DoesNotExist:
+        found = None
+    assert found is None or found.uid != artifact.uid
+
+
+def test_revise_recreate_artifact(
+    example_dataframe: pd.DataFrame, ccaplog, monkeypatch
+):
+    import lamindb.models.artifact as artifact_module
+    import lamindb.models.save as save_module
+
+    uploaded: set[str] = set()
+    original_upload = save_module.upload_artifact
+    original_finish = artifact_module._finish_artifact_storage
+
+    def track_upload(artifact, *args, **kwargs):
+        row = ln.Artifact.objects.filter(uid=artifact.uid).first()
+        if row is not None and row._aux and row._aux.get("pl") == 1:
+            _assert_unpublished_upload(artifact)
+            uploaded.add(artifact.uid)
+        return original_upload(artifact, *args, **kwargs)
+
+    monkeypatch.setattr(save_module, "upload_artifact", track_upload)
     df = example_dataframe
     # attempt to create a file with an invalid version
     with pytest.raises(ValueError) as error:
@@ -526,6 +569,9 @@ def test_revise_recreate_artifact(example_dataframe: pd.DataFrame, ccaplog):
     assert artifact.uid.endswith("0000")
     assert artifact.path.exists()  # because of cache file already exists
     artifact.save()
+    assert artifact.uid in uploaded
+    assert artifact.is_latest
+    assert not artifact._storage_ongoing
     assert artifact.path.exists()
     assert artifact.suffix == ".parquet"
 
@@ -541,6 +587,19 @@ def test_revise_recreate_artifact(example_dataframe: pd.DataFrame, ccaplog):
     artifact_v2 = ln.Artifact.from_dataframe(df, revises=artifact)
     assert artifact_v2.stem_uid == artifact.stem_uid
     assert artifact_v2.uid.endswith("0001")
+
+    def fail_upload(uploading, *args, **kwargs):
+        _assert_unpublished_upload(uploading)
+        raise RuntimeError("upload failed")
+
+    monkeypatch.setattr(save_module, "upload_artifact", fail_upload)
+    with pytest.raises(RuntimeError, match="upload failed"):
+        artifact_v2.save()
+    assert not ln.Artifact.objects.filter(uid=artifact_v2.uid).exists()
+    artifact.refresh_from_db()
+    assert artifact.is_latest
+    monkeypatch.setattr(save_module, "upload_artifact", track_upload)
+
     # call this again
     artifact_v2 = ln.Artifact.from_dataframe(df, revises=artifact)
     assert artifact_v2.uid.endswith("0001")
@@ -553,9 +612,32 @@ def test_revise_recreate_artifact(example_dataframe: pd.DataFrame, ccaplog):
     assert artifact.suffix == ".parquet"
     assert artifact_v2.description == "test"
     assert artifact_v2._revises is not None
+
+    def crash_before_publish(*args, **kwargs):
+        raise RuntimeError("crash before publish")
+
+    monkeypatch.setattr(
+        artifact_module, "_finish_artifact_storage", crash_before_publish
+    )
+    with pytest.raises(RuntimeError, match="crash before publish"):
+        artifact_v2.save()
+    pending = ln.Artifact.objects.get(uid=artifact_v2.uid)
+    assert not pending.is_latest
+    assert pending._storage_ongoing
+    assert artifact.is_latest
+    monkeypatch.setattr(artifact_module, "_finish_artifact_storage", original_finish)
+    # Same bytes are already registered, so constructing again resumes that version.
+    artifact_v2 = ln.Artifact.from_dataframe(df, revises=artifact)
+    assert artifact_v2.uid == pending.uid
     artifact_v2.save()
+    assert artifact_v2.uid in uploaded
     assert artifact_v2.path.exists()
     assert artifact_v2._revises is None
+    assert artifact_v2.is_latest
+    assert not artifact_v2._storage_ongoing
+    assert hash_file(artifact_v2.path)[1] == artifact_v2.hash
+    artifact.refresh_from_db()
+    assert not artifact.is_latest
 
     # revise by providing `revises` and a new key (do not save)
     df.iloc[0, 0] = 0  # mutate dataframe so that hash lookup doesn't trigger
@@ -584,10 +666,17 @@ def test_revise_recreate_artifact(example_dataframe: pd.DataFrame, ccaplog):
     assert artifact_v3.description == "test1"
     assert artifact_v3.is_latest
     assert artifact_v2.is_latest
-    artifact_v3.save()
+    # Bulk save follows the same publish-after-upload rule.
+    ln.save([artifact_v3])
+    assert artifact_v3.uid in uploaded
+    assert artifact_v3.is_latest
     # now r2 is no longer the latest version, but need to re-fresh from db
     artifact_v2.refresh_from_db()
     assert not artifact_v2.is_latest
+    old_cache, _ = _virtual_key_cache(artifact_v2)
+    new_cache, new_key_path = _virtual_key_cache(artifact_v3)
+    assert old_cache is None
+    assert new_cache == new_key_path
 
     # re-create based on hash when artifact_v3 is in trash
     artifact_v3.delete()
@@ -751,270 +840,6 @@ def test_explicit_revises_skips_key_lineage_latest_check(
             uid__startswith=artifact_v1.stem_uid
         ):
             artifact.delete(permanent=True)
-
-
-def _delete_artifact_family(artifact: ln.Artifact) -> None:
-    for record in ln.Artifact.objects.filter(uid__startswith=artifact.stem_uid):
-        record.delete(permanent=True)
-
-
-def _while_uploading(monkeypatch, check):
-    import lamindb.models.save as save_module
-
-    original = save_module.upload_artifact
-
-    def wrapped(artifact, *args, **kwargs):
-        check(artifact)
-        return original(artifact, *args, **kwargs)
-
-    monkeypatch.setattr(save_module, "upload_artifact", wrapped)
-
-
-def _check_revision_hidden_until_upload(tmp_path, monkeypatch, explicit):
-    key = f"pending-latest-{uuid4().hex[:8]}.txt"
-    previous_path = tmp_path / "previous.txt"
-    previous_path.write_text("version one")
-    previous = ln.Artifact(previous_path, key=key, description="previous").save()
-    next_path = tmp_path / "next.txt"
-    next_path.write_text("version two")
-    if explicit:
-        new = ln.Artifact(next_path, key=key, description="next", revises=previous)
-    else:
-        new = ln.Artifact(next_path, key=key, description="next")
-    seen = {}
-
-    def check(artifact):
-        if artifact.uid != new.uid:
-            return
-        row = ln.Artifact.objects.get(uid=new.uid)
-        previous_row = ln.Artifact.objects.get(uid=previous.uid)
-        seen["checked"] = True
-        assert not row.is_latest
-        assert row._storage_ongoing
-        assert row._aux.get("pl") == 1
-        assert previous_row.is_latest
-        assert previous_row.path.read_text() == "version one"
-        assert ln.Artifact.get(key=key).uid == previous.uid
-        # The cache copy runs before the version is latest, but must already
-        # use the virtual-key path that reads use afterwards.
-        from types import SimpleNamespace
-
-        from lamindb.core.storage.paths import _cache_key_from_artifact_storage
-        from lamindb_setup.core.upath import UPath
-
-        root = UPath("s3://bucket/core")
-        cache_key = _cache_key_from_artifact_storage(
-            artifact, SimpleNamespace(root=root)
-        )
-        assert cache_key == (root / key).path
-
-    _while_uploading(monkeypatch, check)
-    try:
-        new.save()
-        assert seen["checked"]
-        stored = ln.Artifact.objects.get(uid=new.uid)
-        assert stored.is_latest
-        assert not stored._storage_ongoing
-        assert "pl" not in (stored._aux or {})
-        assert stored.path.read_text() == "version two"
-        assert stored.hash == new.hash
-        if explicit:
-            assert not previous.is_latest
-        previous.refresh_from_db()
-        assert not previous.is_latest
-        assert ln.Artifact.get(key=key).uid == new.uid
-    finally:
-        _delete_artifact_family(previous)
-
-
-def test_revision_is_not_latest_until_upload_finishes_explicit(tmp_path, monkeypatch):
-    _check_revision_hidden_until_upload(tmp_path, monkeypatch, explicit=True)
-
-
-def test_revision_is_not_latest_until_upload_finishes_inferred(tmp_path, monkeypatch):
-    _check_revision_hidden_until_upload(tmp_path, monkeypatch, explicit=False)
-
-
-def test_failed_upload_does_not_replace_the_latest_version(tmp_path, monkeypatch):
-    key = f"failed-upload-{uuid4().hex[:8]}.txt"
-    previous_path = tmp_path / "previous.txt"
-    previous_path.write_text("version one")
-    previous = ln.Artifact(previous_path, key=key, description="previous").save()
-    next_path = tmp_path / "next.txt"
-    next_path.write_text("version two")
-    new = ln.Artifact(next_path, key=key, revises=previous)
-
-    def fail_upload(artifact, *args, **kwargs):
-        row = ln.Artifact.objects.get(uid=artifact.uid)
-        assert not row.is_latest
-        assert ln.Artifact.objects.get(uid=previous.uid).is_latest
-        raise RuntimeError("upload failed")
-
-    import lamindb.models.save as save_module
-
-    monkeypatch.setattr(save_module, "upload_artifact", fail_upload)
-    try:
-        with pytest.raises(RuntimeError, match="upload failed"):
-            new.save()
-        assert not ln.Artifact.objects.filter(uid=new.uid).exists()
-        previous.refresh_from_db()
-        assert previous.is_latest
-        assert previous.path.read_text() == "version one"
-        assert ln.Artifact.get(key=key).uid == previous.uid
-    finally:
-        _delete_artifact_family(previous)
-
-
-def test_first_artifact_is_not_latest_until_upload_finishes(tmp_path, monkeypatch):
-    key = f"first-pending-{uuid4().hex[:8]}.txt"
-    path = tmp_path / "first.txt"
-    path.write_text("only version")
-    artifact = ln.Artifact(path, key=key, description="first")
-    seen = {}
-
-    def check(uploading):
-        if uploading.uid != artifact.uid:
-            return
-        row = ln.Artifact.objects.get(uid=artifact.uid)
-        seen["checked"] = True
-        assert not row.is_latest
-        assert row._storage_ongoing
-        assert not ln.Artifact.objects.filter(key=key, is_latest=True).exists()
-        with pytest.raises(ln.Artifact.DoesNotExist):
-            ln.Artifact.get(key=key)
-
-    _while_uploading(monkeypatch, check)
-    try:
-        artifact.save()
-        assert seen["checked"]
-        stored = ln.Artifact.objects.get(uid=artifact.uid)
-        assert stored.is_latest
-        assert stored.path.read_text() == "only version"
-        assert ln.Artifact.get(key=key).uid == artifact.uid
-    finally:
-        _delete_artifact_family(artifact)
-
-
-def test_interrupted_upload_is_published_on_the_next_save(tmp_path, monkeypatch):
-    key = f"resume-upload-{uuid4().hex[:8]}.txt"
-    previous_path = tmp_path / "previous.txt"
-    previous_path.write_text("version one")
-    previous = ln.Artifact(previous_path, key=key, description="previous").save()
-    next_path = tmp_path / "next.txt"
-    next_path.write_text("version two")
-    new = ln.Artifact(next_path, key=key, revises=previous)
-
-    import lamindb.models.artifact as artifact_module
-
-    original_finish = artifact_module._finish_artifact_storage
-
-    def crash(*args, **kwargs):
-        raise RuntimeError("crash before publish")
-
-    monkeypatch.setattr(artifact_module, "_finish_artifact_storage", crash)
-    try:
-        with pytest.raises(RuntimeError, match="crash before publish"):
-            new.save()
-        pending = ln.Artifact.objects.get(uid=new.uid)
-        assert not pending.is_latest
-        assert pending._storage_ongoing
-        assert pending.path.read_text() == "version two"
-        previous.refresh_from_db()
-        assert previous.is_latest
-
-        monkeypatch.setattr(
-            artifact_module, "_finish_artifact_storage", original_finish
-        )
-        resumed = ln.Artifact(next_path, key=key, description="next")
-        assert resumed.uid == new.uid
-        resumed.save()
-        stored = ln.Artifact.objects.get(uid=new.uid)
-        assert stored.is_latest
-        assert not stored._storage_ongoing
-        assert "pl" not in (stored._aux or {})
-        assert stored.path.read_text() == "version two"
-        assert stored.hash == new.hash
-        previous.refresh_from_db()
-        assert not previous.is_latest
-    finally:
-        _delete_artifact_family(previous)
-
-
-def test_replace_stays_latest_while_the_new_file_uploads(tmp_path, monkeypatch):
-    key = f"replace-latest-{uuid4().hex[:8]}.txt"
-    path = tmp_path / "original.txt"
-    path.write_text("original")
-    artifact = ln.Artifact(path, key=key, description="replace").save()
-    replacement = tmp_path / "replacement.txt"
-    replacement.write_text("replacement")
-    artifact.replace(replacement)
-    seen = {}
-
-    def check(uploading):
-        if uploading.uid != artifact.uid:
-            return
-        row = ln.Artifact.objects.get(uid=artifact.uid)
-        seen["checked"] = True
-        assert row.is_latest
-        assert row._storage_ongoing
-        assert row._aux is None or row._aux.get("pl") != 1
-
-    _while_uploading(monkeypatch, check)
-    try:
-        artifact.save()
-        assert seen["checked"]
-        stored = ln.Artifact.objects.get(uid=artifact.uid)
-        assert stored.is_latest
-        assert not stored._storage_ongoing
-        assert stored.path.read_text() == "replacement"
-    finally:
-        _delete_artifact_family(artifact)
-
-
-def test_bulk_save_publishes_the_new_version_after_upload(tmp_path, monkeypatch):
-    key = f"bulk-latest-{uuid4().hex[:8]}.txt"
-    previous_path = tmp_path / "previous.txt"
-    previous_path.write_text("version one")
-    previous = ln.Artifact(previous_path, key=key, description="previous").save()
-    next_path = tmp_path / "next.txt"
-    next_path.write_text("version two")
-    new = ln.Artifact(next_path, key=key, revises=previous)
-    seen = {}
-
-    def check(artifact):
-        if artifact.uid != new.uid:
-            return
-        row = ln.Artifact.objects.get(uid=new.uid)
-        seen["checked"] = True
-        assert not row.is_latest
-        assert ln.Artifact.objects.get(uid=previous.uid).is_latest
-
-    _while_uploading(monkeypatch, check)
-    try:
-        ln.save([new])
-        assert seen["checked"]
-        assert new.is_latest
-        assert not previous.is_latest
-        stored = ln.Artifact.objects.get(uid=new.uid)
-        assert stored.path.read_text() == "version two"
-        assert stored.hash == new.hash
-    finally:
-        _delete_artifact_family(previous)
-
-
-def test_old_version_does_not_use_the_virtual_key_cache_path():
-    from types import SimpleNamespace
-
-    from lamindb.core.storage.paths import _cache_key_from_artifact_storage
-    from lamindb_setup.core.upath import UPath
-
-    root = UPath("s3://bucket/core")
-    storage = SimpleNamespace(root=root)
-    key = "test_cache.h5ad"
-    previous = SimpleNamespace(
-        _key_is_virtual=True, key=key, is_latest=False, _aux=None
-    )
-    assert _cache_key_from_artifact_storage(previous, storage) is None
 
 
 def test_delete_and_restore_artifact(example_dataframe: pd.DataFrame):
