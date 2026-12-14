@@ -795,6 +795,18 @@ def _check_revision_hidden_until_upload(tmp_path, monkeypatch, explicit):
         assert previous_row.is_latest
         assert previous_row.path.read_text() == "version one"
         assert ln.Artifact.get(key=key).uid == previous.uid
+        # The cache copy runs before the version is latest, but must already
+        # use the virtual-key path that reads use afterwards.
+        from types import SimpleNamespace
+
+        from lamindb.core.storage.paths import _cache_key_from_artifact_storage
+        from lamindb_setup.core.upath import UPath
+
+        root = UPath("s3://bucket/core")
+        cache_key = _cache_key_from_artifact_storage(
+            artifact, SimpleNamespace(root=root)
+        )
+        assert cache_key == (root / key).path
 
     _while_uploading(monkeypatch, check)
     try:
@@ -988,6 +1000,21 @@ def test_bulk_save_publishes_the_new_version_after_upload(tmp_path, monkeypatch)
         assert stored.hash == new.hash
     finally:
         _delete_artifact_family(previous)
+
+
+def test_old_version_does_not_use_the_virtual_key_cache_path():
+    from types import SimpleNamespace
+
+    from lamindb.core.storage.paths import _cache_key_from_artifact_storage
+    from lamindb_setup.core.upath import UPath
+
+    root = UPath("s3://bucket/core")
+    storage = SimpleNamespace(root=root)
+    key = "test_cache.h5ad"
+    previous = SimpleNamespace(
+        _key_is_virtual=True, key=key, is_latest=False, _aux=None
+    )
+    assert _cache_key_from_artifact_storage(previous, storage) is None
 
 
 def test_delete_and_restore_artifact(example_dataframe: pd.DataFrame):
