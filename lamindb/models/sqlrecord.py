@@ -855,6 +855,31 @@ def _reassign_colliding_artifact_uid(record, error: BaseException) -> bool:
     return True
 
 
+# Stores that keep their own history may share one directory across artifact versions.
+_VERSIONED_SHARED_PATH_SUFFIXES = frozenset({".lance", ".tiledbsoma"})
+
+
+def _reject_shared_storage_path(record) -> None:
+    """Refuse a new version that would overwrite the current version's files."""
+    if get_registry_name(record) != "Artifact" or not record._state.adding:
+        return
+    if not getattr(record, "_overwrite_versions", False):
+        return
+    if record.suffix in _VERSIONED_SHARED_PATH_SUFFIXES:
+        return
+    family = record.__class__.objects.filter(uid__startswith=record.stem_uid)
+    if not family.exists():
+        return
+    # Same bytes are the existing artifact, not a new version that overwrites it.
+    if record.hash is not None and family.filter(hash=record.hash).exists():
+        return
+    raise ValueError(
+        "Cannot create a new version of an artifact that shares one storage path. "
+        "The write would replace files while an older version is still latest. "
+        "Use a versioned store such as Lance or icechunk, or store each version as its own file."
+    )
+
+
 def _defer_artifact_version_publication(record) -> bool:
     """Keep a new artifact unpublished while its upload is pending.
 
@@ -1710,6 +1735,7 @@ class BaseSQLRecord(models.Model, metaclass=Registry):
             # TODO: refactor to use _TRACK_FIELDS
             check_name_change(self)
             try:
+                _reject_shared_storage_path(self)
                 # save versioned record in presence of self._revises
                 if isinstance(self, IsVersioned) and self._revises is not None:
                     revises = self._revises
