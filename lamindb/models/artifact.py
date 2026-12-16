@@ -2191,11 +2191,8 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
                         "Do not pass key_is_virtual=False with _is_internal_call=True."
                     )
                 is_automanaged_path = True
-                # Infer the storage key without validating the virtual key we
-                # restore below after extracting the UID from the managed path.
                 user_provided_key = key
                 key = None
-                _key_is_virtual = None
         else:
             is_automanaged_path = False
 
@@ -2328,7 +2325,8 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             single_path_across_versions=overwrite_versions,
             skip_hash_lookup=skip_hash_lookup,
             to_disk_kwargs=to_disk_kwargs,
-            key_is_virtual=_key_is_virtual,
+            # Managed paths get their virtual key after we extract the UID.
+            key_is_virtual=None if is_automanaged_path else _key_is_virtual,
             skip_key_revises_lookup=revises is not None,
             target_branch_id=branch.id,
             stats=stats,

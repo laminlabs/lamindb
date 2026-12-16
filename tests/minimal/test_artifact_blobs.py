@@ -347,29 +347,44 @@ def test_create_from_path_file_with_explicit_key_is_virtual(
     artifact.delete(permanent=True, storage=True)
 
 
+@pytest.fixture
+def managed_artifact_path():
+    path = lamindb_setup.settings.storage.root / ".lamindb/abcdefghijklmnop0000.json"
+    path.write_text("{}")
+    yield path
+    path.unlink(missing_ok=True)
+
+
 @pytest.mark.parametrize(
-    "key_is_virtual", [True, False, None], ids=["true", "false", "omitted"]
+    "kwargs",
+    [
+        pytest.param({"key_is_virtual": True}, id="explicit"),
+        pytest.param({}, id="omitted"),
+    ],
 )
-def test_from_lazy_key_is_virtual(key_is_virtual):
-    kwargs = {} if key_is_virtual is None else {"key_is_virtual": key_is_virtual}
-    key = "experiments/results.json"
-    lazy = ln.Artifact.from_lazy(
-        suffix=".json", overwrite_versions=False, key=key, **kwargs
-    )
-    lazy.path.write_text("{}")
+def test_register_managed_path_with_virtual_key(managed_artifact_path, kwargs):
+    artifact = ln.Artifact(
+        managed_artifact_path,
+        key="experiments/results.json",
+        _is_internal_call=True,
+        **kwargs,
+    ).save()
 
-    if key_is_virtual is False:
-        with pytest.raises(ValueError, match="Do not pass key_is_virtual=False"):
-            lazy.save()
-        lazy.path.unlink()
-        return
-
-    artifact = lazy.save()
     assert artifact._key_is_virtual is True
-    assert artifact.key == key
-    assert artifact.uid == lazy.path.stem
-    assert artifact.path == lazy.path
+    assert artifact.key == "experiments/results.json"
+    assert artifact.uid == managed_artifact_path.stem
+    assert artifact.path == managed_artifact_path
     artifact.delete(permanent=True, storage=True)
+
+
+def test_register_managed_path_rejects_non_virtual_key(managed_artifact_path):
+    with pytest.raises(ValueError, match="Do not pass key_is_virtual=False"):
+        ln.Artifact(
+            managed_artifact_path,
+            key="experiments/results.json",
+            _is_internal_call=True,
+            key_is_virtual=False,
+        )
 
 
 def test_create_from_path_file_with_both_key_is_virtual_args_raises(tsv_file):
