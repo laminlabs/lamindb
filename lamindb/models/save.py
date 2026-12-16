@@ -509,6 +509,18 @@ def _lock_version_family(artifact, using: str | None) -> None:
         family.filter(pk=anchor_pk).update(is_locked=F("is_locked"))
 
 
+def _stored_pending_upload(artifact) -> bool:
+    """The file is already stored and publication still has to run."""
+    if not (artifact._aux and artifact._aux.get("pl") == 1):
+        return False
+    if getattr(artifact, "_local_filepath", None) is not None:
+        return False
+    try:
+        return artifact.path.exists()
+    except OSError:
+        return False
+
+
 def _finish_artifact_storage(artifact, **kwargs) -> None:
     """Clear the in-progress upload flag and publish a deferred version.
 

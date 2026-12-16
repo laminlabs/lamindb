@@ -627,9 +627,9 @@ def test_revise_recreate_artifact(
     assert pending._storage_ongoing
     assert artifact.is_latest
     monkeypatch.setattr(artifact_module, "_finish_artifact_storage", original_finish)
-    # Same bytes are already registered, so constructing again resumes that version.
-    artifact_v2 = ln.Artifact.from_dataframe(df, revises=artifact)
-    assert artifact_v2.uid == pending.uid
+    # The file is stored and the local path is gone. Saving again publishes.
+    assert artifact.is_latest
+    assert not hasattr(artifact_v2, "_local_filepath")
     artifact_v2.save()
     assert artifact_v2.uid in uploaded
     assert artifact_v2.path.exists()

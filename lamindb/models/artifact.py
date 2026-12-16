@@ -90,6 +90,7 @@ from .query_set import QuerySet, SQLRecordList
 from .run import Run, TracksRun, TracksUpdates, User
 from .save import (
     _finish_artifact_storage,
+    _stored_pending_upload,
     check_and_attempt_clearing,
     check_and_attempt_upload,
 )
@@ -4118,8 +4119,9 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             raise exception_upload
         if exception_clear is not None:
             raise exception_clear
-        # the saving / upload process has been successful
-        if flag_complete:
+        # the saving / upload process has been successful, or a previous
+        # attempt stored the file and failed while publishing it
+        if flag_complete or _stored_pending_upload(self):
             # pass kwargs below because it can contain `using` or other things
             # affecting the connection. A new version becomes latest here.
             _finish_artifact_storage(self, **kwargs)

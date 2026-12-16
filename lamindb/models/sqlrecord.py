@@ -856,20 +856,26 @@ def _reassign_colliding_artifact_uid(record, error: BaseException) -> bool:
 
 
 def _defer_artifact_version_publication(record) -> bool:
-    """Insert a new artifact without making it latest while its upload is pending.
+    """Keep a new artifact unpublished while its upload is pending.
 
     `_aux["pl"]` is cleared after the upload, when the artifact is published.
+    A row that is already inserted and still pending stays unpublished here
+    too, so a retry does not demote the current head before publication runs.
     """
-    if (
-        get_registry_name(record) != "Artifact"
-        or not record._state.adding
-        or not getattr(record, "_storage_ongoing", False)
-    ):
+    if get_registry_name(record) != "Artifact":
+        return False
+    pending = bool(record._aux and record._aux.get("pl") == 1)
+    if record._state.adding:
+        if not getattr(record, "_storage_ongoing", False):
+            return False
+        record.is_latest = False
+        aux = {} if record._aux is None else dict(record._aux)
+        aux["pl"] = 1
+        record._aux = aux
+        return True
+    if not pending:
         return False
     record.is_latest = False
-    aux = {} if record._aux is None else dict(record._aux)
-    aux["pl"] = 1
-    record._aux = aux
     return True
 
 
