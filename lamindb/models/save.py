@@ -488,7 +488,8 @@ def _version_suffix_value(uid: str) -> int:
 
 def _upload_finished(record) -> bool:
     aux = record._aux or {}
-    return aux.get("so") != 1 and aux.get("pl") != 1
+    # `so` is absent once the upload has finished. A token or legacy `1` means it has not.
+    return "so" not in aux and aux.get("pl") != 1
 
 
 def _lock_version_family(artifact, using: str | None) -> None:
@@ -508,11 +509,13 @@ def _lock_version_family(artifact, using: str | None) -> None:
 
 
 def _clear_finished_upload(artifact) -> None:
-    """Drop the in-progress flags once the upload has been published or abandoned."""
+    """Drop the in-progress upload once it has been published or abandoned.
+
+    `so` holds the writer token while the upload runs, so removing it clears both.
+    """
     aux = dict(artifact._aux or {})
     aux.pop("so", None)
     aux.pop("pl", None)
-    aux.pop("ow", None)
     artifact._aux = aux or None
     artifact._upload_owner = None
 
@@ -520,14 +523,16 @@ def _clear_finished_upload(artifact) -> None:
 def _claim_upload_owner(artifact) -> None:
     """Record which writer is uploading this artifact.
 
-    A new row gets a fresh token. A retry keeps the token already stored on it.
+    A new row gets a fresh token in `so`. A retry keeps the token already stored.
     """
-    from uuid import uuid4
+    from ..base.uids import base62_8
 
     aux = {} if artifact._aux is None else dict(artifact._aux)
-    if artifact._state.adding or not aux.get("ow"):
-        aux["ow"] = getattr(artifact, "_upload_owner", None) or uuid4().hex
-    artifact._upload_owner = aux["ow"]
+    token = aux.get("so")
+    if artifact._state.adding or not isinstance(token, str):
+        token = getattr(artifact, "_upload_owner", None) or base62_8()
+    aux["so"] = token
+    artifact._upload_owner = token
     artifact._aux = aux
 
 

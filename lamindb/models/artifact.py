@@ -49,6 +49,7 @@ from ..base.fields import (
     ForeignKey,
     TextField,
 )
+from ..base.uids import base62_8
 from ..base.users import current_user_id
 from ..base.utils import deprecated, strict_classmethod
 from ..core._compat import (
@@ -771,11 +772,9 @@ def get_artifact_kwargs_from_data(
                     "Retry save() on the writer that started it, or construct it "
                     "again with recover_upload=True after that writer has stopped."
                 )
-            from uuid import uuid4
-
             aux = {} if existing_artifact._aux is None else dict(existing_artifact._aux)
-            token = uuid4().hex
-            aux["ow"] = token
+            token = base62_8()
+            aux["so"] = token
             existing_artifact._aux = aux
             existing_artifact._upload_owner = token
             privates["key"] = key
@@ -2097,8 +2096,8 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         **kwargs,
     ):
         # `_aux` abbreviations:
-        # "so": storage_ongoing
-        # "ow": token of the writer that owns an in-progress upload
+        # "so": storage ongoing. Absent when finished; while uploading, the
+        # writer's 8-character token. Older rows store 1.
         # "lv": lance version pinned for this artifact version
         # check whether we are called with db args
         if len(args) == len(self._meta.concrete_fields):
@@ -2519,19 +2518,15 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
 
         A new artifact stays `is_latest=False` while this is `True`.
 
-        In the JSON `_aux` field, `True` is represented as `{"so": 1}` and `False` as
-        an absent `"so"` key. `{"pl": 1}` marks a new artifact that becomes latest
-        after the upload finishes. `{"ow": "<token>"}` is the writer that owns
-        that in-progress upload.
-        This mirrors `SQLRecordSettings.single_space`, which stores either `1`
-        or a space `uid` under `_aux["ss"]`.
+        In the JSON `_aux` field, an absent `"so"` key means storage is complete.
+        While an upload is in progress, `"so"` holds that writer's 8-character
+        token, the same way `_aux["ss"]` holds either `1` or a space uid.
+        Older rows store `1` in `"so"`. `"pl": 1` marks a new artifact that
+        becomes latest after the upload finishes.
         """
         if self._aux is None:
             return False
-        if self._aux.get("so") == 1:
-            return True
-        else:
-            return False
+        return "so" in self._aux
 
     @_storage_ongoing.setter
     def _storage_ongoing(self, value: bool | None) -> None:
@@ -2544,7 +2539,9 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             if self._aux is None:
                 self._aux = {}
             assert value is True
-            self._aux["so"] = 1
+            # Keep a writer token. `1` is the ongoing mark for rows without one.
+            if not isinstance(self._aux.get("so"), str):
+                self._aux["so"] = 1
 
     @property
     @deprecated("schemas")

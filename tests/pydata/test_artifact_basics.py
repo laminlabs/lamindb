@@ -954,7 +954,7 @@ def test_second_writer_does_not_resume_an_active_upload(
             ln.Artifact.from_dataframe(df, key=key, description="other", revises=first)
         stored = ln.Artifact.objects.get(uid=pending.uid)
         assert stored._storage_ongoing
-        assert stored._aux.get("ow")
+        assert isinstance(stored._aux.get("so"), str) and len(stored._aux["so"]) == 8
         first.refresh_from_db()
         assert first.is_latest
         assert hash_file(pending.path)[1] == pending.hash
