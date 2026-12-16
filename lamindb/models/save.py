@@ -147,12 +147,10 @@ def save(
         _ensure_using_connection(Artifact, using)
         with transaction.atomic():
             for record in artifacts:
-                # will switch to True after the successful upload / saving
                 if getattr(record, "_local_filepath", None) is not None and getattr(
                     record, "_to_store", False
                 ):
-                    _claim_upload_owner(record)
-                    record._storage_ongoing = True
+                    record._assign_storage_ongoing()
                 super(Artifact, record).save(using=using)
         store_artifacts(artifacts, using=using)
 
@@ -486,13 +484,6 @@ def _version_suffix_value(uid: str) -> int:
     return base62_to_int(uid[-4:])
 
 
-def _upload_finished(record) -> bool:
-    # `so` is absent once the upload has finished. A token or legacy `1`
-    # means it has not. A version that never uploaded also counts as finished.
-    aux = record._aux or {}
-    return "so" not in aux
-
-
 def _lock_version_family(artifact, using: str | None) -> None:
     """Block other publishers in this version family until this transaction ends."""
     family = artifact.__class__.objects.using(using).filter(
@@ -509,37 +500,9 @@ def _lock_version_family(artifact, using: str | None) -> None:
         family.filter(pk=anchor_pk).update(is_locked=F("is_locked"))
 
 
-def _clear_finished_upload(artifact) -> None:
-    """Drop the in-progress upload once it has been published.
-
-    Removing `so` is what publishes the row. While `so` is set, a new version
-    stays off `is_latest` and the previous head is left in place.
-    """
-    aux = dict(artifact._aux or {})
-    aux.pop("so", None)
-    artifact._aux = aux or None
-    artifact._upload_owner = None
-
-
-def _claim_upload_owner(artifact) -> None:
-    """Record which writer is uploading this artifact.
-
-    A new row gets a fresh token in `so`. A retry keeps the token already stored.
-    """
-    from ..base.uids import base62_8
-
-    aux = {} if artifact._aux is None else dict(artifact._aux)
-    token = aux.get("so")
-    if artifact._state.adding or not isinstance(token, str):
-        token = getattr(artifact, "_upload_owner", None) or base62_8()
-    aux["so"] = token
-    artifact._upload_owner = token
-    artifact._aux = aux
-
-
 def _stored_pending_upload(artifact) -> bool:
-    """The file is already stored and `so` has not been cleared yet."""
-    if not getattr(artifact, "_storage_ongoing", False):
+    """The file is already stored and the upload has not finished."""
+    if not artifact._storage_ongoing:
         return False
     if getattr(artifact, "_local_filepath", None) is not None:
         return False
@@ -567,10 +530,10 @@ def _finish_artifact_storage(artifact, **kwargs) -> None:
             )
         )
         self_rank = _version_suffix_value(artifact.uid)
-        # Higher uid suffix = newer version. Ignore rows whose upload is still going.
+        # Higher uid suffix = newer version. A row still uploading does not count.
         newer_is_published = any(
             member.pk != artifact.pk
-            and _upload_finished(member)
+            and not member._storage_ongoing
             and _version_suffix_value(member.uid) > self_rank
             for member in members
         )
@@ -584,7 +547,8 @@ def _finish_artifact_storage(artifact, **kwargs) -> None:
                 target.is_latest = False
                 target._revises = None
                 target.save(using=using)
-        _clear_finished_upload(artifact)
+        # Removing `so` publishes this row. While it is set, the previous head stays.
+        artifact._storage_ongoing = False
         artifact._revises = None
         artifact.is_latest = not newer_is_published
         super(Artifact, artifact).save(**kwargs)

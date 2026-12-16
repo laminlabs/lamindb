@@ -49,7 +49,6 @@ from ..base.fields import (
     ForeignKey,
     TextField,
 )
-from ..base.uids import base62_8
 from ..base.users import current_user_id
 from ..base.utils import deprecated, strict_classmethod
 from ..core._compat import (
@@ -90,7 +89,6 @@ from .has_parents import view_lineage
 from .query_set import QuerySet, SQLRecordList
 from .run import Run, TracksRun, TracksUpdates, User
 from .save import (
-    _claim_upload_owner,
     _finish_artifact_storage,
     _stored_pending_upload,
     check_and_attempt_clearing,
@@ -772,11 +770,7 @@ def get_artifact_kwargs_from_data(
                     "Retry save() on the writer that started it, or construct it "
                     "again with recover_upload=True after that writer has stopped."
                 )
-            aux = {} if existing_artifact._aux is None else dict(existing_artifact._aux)
-            token = base62_8()
-            aux["so"] = token
-            existing_artifact._aux = aux
-            existing_artifact._upload_owner = token
+            existing_artifact._assign_storage_ongoing(renew=True)
             privates["key"] = key
             returned_privates = privates  # re-upload necessary
         else:
@@ -2097,7 +2091,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
     ):
         # `_aux` abbreviations:
         # "so": storage ongoing. Absent when finished; while uploading, the
-        # writer's 8-character token. Older rows store 1.
+        # writer's 8-character token.
         # "lv": lance version pinned for this artifact version
         # check whether we are called with db args
         if len(args) == len(self._meta.concrete_fields):
@@ -2520,8 +2514,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
 
         In the JSON `_aux` field, an absent `"so"` key means storage is complete.
         While an upload is in progress, `"so"` holds that writer's 8-character
-        token, the same way `_aux["ss"]` holds either `1` or a space uid.
-        Older rows store `1` in `"so"`.
+        token. Assigning `False` removes it.
         """
         if self._aux is None:
             return False
@@ -2529,18 +2522,32 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
 
     @_storage_ongoing.setter
     def _storage_ongoing(self, value: bool | None) -> None:
-        if value is None or value is False:
-            if self._aux is not None and "so" in self._aux:
-                del self._aux["so"]
-                if not self._aux:
-                    self._aux = None
-        else:
-            if self._aux is None:
-                self._aux = {}
-            assert value is True
-            # Keep a writer token. `1` is the ongoing mark for rows without one.
-            if not isinstance(self._aux.get("so"), str):
-                self._aux["so"] = 1
+        if not value:
+            aux = {} if self._aux is None else dict(self._aux)
+            aux.pop("so", None)
+            self._upload_owner = None
+            self._aux = aux or None
+
+    def _assign_storage_ongoing(self, *, renew: bool = False) -> None:
+        """Write this upload's token into `so`.
+
+        A new row gets a fresh token. A retry keeps the token already stored.
+        `renew` replaces it when another writer takes over a stopped upload.
+        """
+        from ..base.uids import base62_8
+
+        aux = {} if self._aux is None else dict(self._aux)
+        token = aux.get("so")
+        kept = not renew and not self._state.adding and isinstance(token, str)
+        if not kept:
+            token = (
+                base62_8()
+                if renew
+                else getattr(self, "_upload_owner", None) or base62_8()
+            )
+        aux["so"] = token
+        self._upload_owner = token
+        self._aux = aux
 
     @property
     @deprecated("schemas")
@@ -4107,9 +4114,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
                 raise ValueError(
                     "Cannot save an artifact to a storage location that is not managed by the current instance."
                 )
-            # _storage_ongoing indicates whether the storage saving / upload process is ongoing
-            _claim_upload_owner(self)
-            self._storage_ongoing = True  # will be updated to False once complete
+            self._assign_storage_ongoing()
 
         super().save(**kwargs)
 

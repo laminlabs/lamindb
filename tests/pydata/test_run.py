@@ -404,7 +404,7 @@ def test_run_attachment_replace_duplicate(tmp_path, match):
             space = ln.Space(name="replacement-space").save()
             ln.Artifact.objects.filter(pk=duplicate.pk).update(space=space)
         elif match == "incomplete":
-            duplicate._storage_ongoing = True
+            duplicate._assign_storage_ongoing()
             ln.Artifact.objects.filter(pk=duplicate.pk).update(_aux=duplicate._aux)
         if match in {"ordinary", "other_space"}:
             with pytest.raises(_UnsafeRunArtifact, match="incompatible artifact"):

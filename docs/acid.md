@@ -110,12 +110,12 @@ The save operation works:
 artifact.save()
 ```
 
-Now, we simulate an upload that was killed mid-flight by manually setting the ongoing flag and deleting the file:
+Now, we simulate an upload that was killed mid-flight by recording a writer token in `so` and deleting the stored file:
 
 ```python
-artifact._storage_ongoing = True
 # The file from the successful save is still stored. Remove it before `save()`,
-# or that save finishes the upload and clears the flag.
+# or that save finishes the upload and clears the token in `so`.
+artifact._assign_storage_ongoing()
 artifact.path.unlink()
 artifact.save()
 assert artifact._storage_ongoing
