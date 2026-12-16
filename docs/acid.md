@@ -114,9 +114,11 @@ Now, we simulate an upload that was killed mid-flight by manually setting the on
 
 ```python
 artifact._storage_ongoing = True
-artifact.save()
+# The file from the successful save is still stored. Remove it before `save()`,
+# or that save finishes the upload and clears the flag.
 artifact.path.unlink()
-assert artifact._aux == {"so": 1}  # storage/upload is ongoing
+artifact.save()
+assert artifact._storage_ongoing
 ```
 
 Because the system knows the upload is incomplete, pass `recover_upload=True` to take over that row and re-run the save:
