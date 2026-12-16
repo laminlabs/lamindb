@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from ..models.query_manager import SEARCH_QUERY_DEFAULT_LIMIT
+
 if TYPE_CHECKING:
     from ..base.types import TransferMode
     from ..models.sqlrecord import Registry, SQLRecord
@@ -14,6 +16,7 @@ def sync(
     source_db: str,
     transfer: TransferMode | None = None,
     depth: int = 0,
+    limit: int | None = SEARCH_QUERY_DEFAULT_LIMIT,
 ) -> SQLRecord:
     """Sync one object from a source database into the current database.
 
@@ -36,6 +39,11 @@ def sync(
             only this object, plus the related objects selected by `transfer`.
             Only `record`, `feature`, `schema`, `project`, `ulabel`, and
             `reference` accept `depth > 0`.
+        limit: Maximum number of records to transfer at each type level when
+            `depth > 0`. Defaults to 20, the same default as
+            :meth:`~lamindb.models.BaseSQLRecord.to_dataframe` and
+            :meth:`~lamindb.models.BaseSQLRecord.search`. The most recent records
+            are kept. Pass `None` to transfer every record at each level.
 
     Returns:
         The saved `SQLRecord` object on the current database.
@@ -60,7 +68,7 @@ def sync(
     `space`, `branch`, and `created_on` are handled differently from those foreign keys.
 
     - `space` is mapped by uid. Transfer raises
-      :class:`~lamindb.setup.errors.NoWriteAccess` when that space is not attached to the target
+      :exc:`~lamindb_setup.errors.NoWriteAccess` when that space is not attached to the target
       database. Attach the space, then re-run the sync. Transfer does not create a space.
     - `branch` and `created_on` are each mapped by uid when that branch already exists
       on the target. The built-in branches `main`, `archive`, and `trash` always do.
@@ -108,12 +116,44 @@ def sync(
     first run with `transfer="sqlrecord"` and a second run with
     `transfer="annotations"` completes annotations.
 
-    Every row this transfer writes has `.run` set to a run of the transform
-    `__lamindb_transfer__/{source_database_uid}`. To undo it, find that run and
-    delete the objects whose `.run` is that run. Objects that were already on
-    the target and only got mapped are not part of that run.
+    Each call creates a new run of the transform
+    `__lamindb_transfer__/{source_database_uid}`. `SQLRecord` objects this call writes have
+    `.run` set to that run. When a run context is active, it is
+    stored as `run.initiated_by_run`. Objects that were already on the target and only
+    got mapped keep their previous `.run`.
+
+    Repeated `.save()` calls under the same initiating run share one run of
+    that transform. `sync()` does not: every call is its own run.
     """
     if type(depth) is not int or depth < 0:
         raise ValueError("depth must be an int >= 0.")
+    if limit is not None and (type(limit) is not int or limit < 0):
+        raise ValueError("limit must be an int >= 0 or None.")
+    from lamindb.base.utils import get_registry_name
+
+    from ..models._transfer import finish_transfer_run, start_sync_run
+
     sqlrecord = registry.connect(source_db).get(uid)
-    return sqlrecord.save(depth=depth, transfer=transfer)
+    run = start_sync_run(
+        sqlrecord,
+        params={
+            "registry": get_registry_name(sqlrecord),
+            "uid": uid,
+            "source_db": source_db,
+            "transfer": transfer,
+            "depth": depth,
+            "limit": limit,
+        },
+    )
+    try:
+        saved = sqlrecord.save(
+            depth=depth,
+            limit=limit,
+            transfer=transfer,
+            _transfer_logs={"mapped": [], "transferred": [], "run": run},
+        )
+    except Exception:
+        finish_transfer_run(run, status_code=1)
+        raise
+    finish_transfer_run(run, status_code=0)
+    return saved

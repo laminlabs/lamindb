@@ -28,16 +28,16 @@ def auto_storage_key_from_artifact(artifact: Artifact):
     key = artifact.key
     if key is None or artifact._key_is_virtual:
         return auto_storage_key_from_artifact_uid(
-            artifact.uid, artifact.suffix, artifact.overwrite_versions
+            artifact.uid, artifact.suffix, artifact._single_path_across_versions
         )
     return artifact.key
 
 
 def auto_storage_key_from_artifact_uid(
-    uid: str, suffix: str, overwrite_versions: bool
+    uid: str, suffix: str, single_path_across_versions: bool
 ) -> str:
     assert isinstance(suffix, str)  # noqa: S101 Suffix cannot be None.
-    if overwrite_versions:
+    if single_path_across_versions:
         uid_storage = uid[:16]  # 16 chars, leave 4 chars for versioning
     else:
         uid_storage = uid
@@ -144,6 +144,21 @@ def store_file_or_folder(
 ) -> None:
     """Store file or folder (localpath) at storagepath."""
     local_path = UPath(local_path)
+    # A `.lance` directory is an append-only version store. Copying it by
+    # replacing the destination would drop fragments written only there.
+    if local_path.suffix == ".lance" and local_path.is_dir():
+        from ._lance import continues_lance_dataset, store_lance_directory
+
+        # A new table, such as a later `from_dataframe()`, does not continue
+        # the dataset already stored here. Replacing that directory is unchanged.
+        if continues_lance_dataset(local_path, storage_path):
+            store_lance_directory(
+                local_path,
+                storage_path,
+                print_progress=print_progress,
+                **kwargs,
+            )
+            return None
     if not isinstance(storage_path, LocalPathClasses):
         # this uploads files and directories
         if local_path.is_dir():

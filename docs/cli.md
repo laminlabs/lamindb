@@ -25,7 +25,6 @@ This command updates your local configuration to target the specified instance:
 all subsequent CLI commands and Python/R sessions will auto-connect to this instance.
 
 You can pass a slug (`account/name`) or URL (`https://lamin.ai/account/name`).
-Pass `--use-proxy-db` to connect through the database proxy specified in the hub.
 
 ```
 # set a default database for the current directory (recommended)
@@ -34,8 +33,6 @@ lamin connect laminlabs/cellxgene --here
 lamin connect laminlabs/cellxgene
 # use a URL instead of a slug
 lamin connect https://lamin.ai/laminlabs/cellxgene
-# connect through the database proxy specified in the hub
-lamin connect laminlabs/cellxgene --use-proxy-db
 ```
 
 Options:
@@ -50,7 +47,7 @@ Options:
   --help          Show this message and exit.
 ```
 
-→ Python/R alternative: create a database object via {class}`~lamindb.DB` or set the default database of your Python/R session via {func}`~lamindb.connect`
+→ Py/R alternative: create a database object via {class}`~lamindb.DB` or set the default database of your Python/R session via {func}`~lamindb.connect`
 
 ### info
 
@@ -68,7 +65,7 @@ Options:
   --help    Show this message and exit.
 ```
 
-→ Python/R alternative: {func}`~lamindb.setup.settings`
+→ Py/R alternative: {data}`~lamindb_setup.settings`
 
 ### init
 
@@ -118,7 +115,7 @@ Options:
   --help          Show this message and exit.
 ```
 
-→ Python/R alternative: {func}`~lamindb.setup.init`
+→ Py/R alternative: {func}`~lamindb_setup.init`
 
 ### disconnect
 
@@ -145,7 +142,7 @@ Options:
   --help  Show this message and exit.
 ```
 
-→ Python/R alternative: {func}`~lamindb.setup.disconnect`
+→ Py/R alternative: {func}`~lamindb_setup.disconnect`
 
 ## Save, load, create & delete
 
@@ -257,7 +254,7 @@ Options:
   --help                          Show this message and exit.
 ```
 
-→ Python/R alternative: {class}`~lamindb.Artifact` and {class}`~lamindb.Transform`
+→ Py/R alternative: {class}`~lamindb.Artifact` and {class}`~lamindb.Transform`
 
 ### load
 
@@ -310,7 +307,7 @@ Options:
   --help                Show this message and exit.
 ```
 
-→ Python/R alternative: {func}`~lamindb.Artifact.load`, no equivalent for transforms
+→ Py/R alternative: {func}`~lamindb.Artifact.load`, no equivalent for transforms
 
 ### create
 
@@ -336,7 +333,7 @@ Options:
   --help  Show this message and exit.
 ```
 
-→ Python/R alternative: {class}`~lamindb.Branch` and {class}`~lamindb.Project`.
+→ Py/R alternative: {class}`~lamindb.Branch` and {class}`~lamindb.Project`.
 
 ### delete
 
@@ -378,7 +375,7 @@ Options:
   --help       Show this message and exit.
 ```
 
-→ Python/R alternative: {meth}`~lamindb.models.SQLRecord.delete` and {func}`~lamindb.setup.delete`
+→ Py/R alternative: {meth}`~lamindb.models.SQLRecord.delete` and {func}`~lamindb_setup.delete`
 
 ## Describe, update, annotate & list
 
@@ -422,7 +419,7 @@ Options:
   --help                Show this message and exit.
 ```
 
-→ Python/R alternative: {meth}`~lamindb.Artifact.describe`
+→ Py/R alternative: {meth}`~lamindb.Artifact.describe`
 
 ### annotate
 
@@ -483,7 +480,7 @@ Options:
   --help           Show this message and exit.
 ```
 
-→ Python/R alternative: `artifact.features.add_values()` via {meth}`~lamindb.models.FeatureManager.add_values`, `artifact.projects.add()`, `artifact.ulabels.add()`, `artifact.records.add()`, ... via {meth}`~lamindb.models.RelatedManager.add`, and `artifact.version_tag = \"1.0\"; artifact.save()` for version tags.
+→ Py/R alternative: `artifact.features.add_values()` via {meth}`~lamindb.models.FeatureManager.add_values`, `artifact.projects.add()`, `artifact.ulabels.add()`, `artifact.records.add()`, ... via {meth}`~lamindb.models.RelatedManager.add`, and `artifact.version_tag = \"1.0\"; artifact.save()` for version tags.
 
 ### update
 
@@ -570,7 +567,7 @@ Options:
   --help                 Show this message and exit.
 ```
 
-→ Python/R alternative: {meth}`~lamindb.Branch.to_dataframe()`
+→ Py/R alternative: {meth}`~lamindb.Branch.to_dataframe()`
 
 ## Manage changes
 
@@ -621,7 +618,7 @@ Options:
   --help        Show this message and exit.
 ```
 
-→ Python/R alternative: {attr}`~lamindb.setup.core.SetupSettings.branch` and {attr}`~lamindb.setup.core.SetupSettings.space`
+→ Py/R alternative: {attr}`~lamindb_setup.core.SetupSettings.branch` and {attr}`~lamindb_setup.core.SetupSettings.space`
 
 ### merge
 
@@ -648,7 +645,77 @@ Options:
   --help  Show this message and exit.
 ```
 
-→ Python/R alternative: {func}`~lamindb.setup.merge`
+→ Py/R alternative: {func}`~lamindb_setup.merge`
+
+### evolve
+
+Manage schema evolutions for datasets.
+
+Use a plan file to describe the schema you want. Validate it offline, then compare
+it with a development instance before applying it. Replace `account/dev` with
+your LaminDB instance slug.
+
+Examples:
+
+```bash
+# create a plan, edit its declarations, and validate it offline
+lamin evolve init samples --output-dir plans
+lamin evolve validate plans/plan_samples.py
+
+# preview changes or rehearse the plan's data migrations
+lamin evolve plan plans/plan_samples.py -i account/dev
+lamin evolve plan plans/plan_samples.py -i account/dev --preview-migrations
+
+# after committing and pushing the plan, apply it and check for remaining changes
+lamin evolve apply plans/plan_samples.py -i account/dev
+lamin evolve plan plans/plan_samples.py -i account/dev --fail-on-diff
+
+# preview a repair for dangling objects
+lamin evolve repair dangling -i account/dev --dry-run
+
+# write a Markdown report for the plans and instances in lamin_schemas.yml
+lamin evolve ci plan --config lamin_schemas.yml --output schema-report.md
+```
+
+For all options on a command, run it with `--help`, for example
+`lamin evolve apply --help`.
+
+Py/R alternative: {mod}`~lamindb_setup.evolve`
+
+Options:
+
+```text
+lamin evolve [OPTIONS] COMMAND [ARGS]...
+
+Options:
+  --log-queries        Log every SQL statement issued against an instance to
+                       stderr, with its duration, and a total when the command
+                       finishes. Use it to see which query a slow command is
+                       waiting on.
+  --project-root PATH  Directory plan files are imported relative to, so a
+                       plan can import another one by its full dotted path
+                       ('from plans.wetlab.plan_x import y'). Defaults to the
+                       nearest ancestor of each plan holding a
+                       lamin_schemas.yml, pyproject.toml or .git, else the
+                       plan's own directory. Pass this only when the plans are
+                       scattered or vendored outside such a root.
+  --profile PATH       Profile the command with pyinstrument and write the
+                       report here. A '.html' suffix produces the interactive
+                       flame view, anything else a plain-text tree. Needs the
+                       'profile' extra.
+  --help               Show this message and exit.
+
+Commands:
+  init        Scaffold a new plan file with a fresh transform stem uid.
+  validate    Finalize and render one or more plans offline (no instance...
+  plan        Show a read-only diff of what applying the plan(s) would...
+  apply       Create the plan(s)' objects in the instance and write the...
+  destroy     Tear down the plan(s)' objects, refusing if any are...
+  introspect  Generate a plan file from an existing instance.
+  repair      Repair an instance: dangling objects, duplicates, broken...
+  utils       Miscellaneous helpers for authoring plans.
+  ci          Run plan checks in CI from a lamin_schemas.yml configuration.
+```
 
 ## Track agents & shell scripts
 
@@ -710,7 +777,7 @@ Commands:
   cursor     Start or resume tracking a Cursor IDE Agent session in LaminDB.
 ```
 
-→ Python/R alternative: {func}`~lamindb.track` and {func}`~lamindb.finish` for (non-shell) scripts or notebooks
+→ Py/R alternative: {func}`~lamindb.track` and {func}`~lamindb.finish` for (non-shell) scripts or notebooks
 
 ### finish
 
@@ -727,7 +794,7 @@ Options:
   --help  Show this message and exit.
 ```
 
-→ Python/R alternative: {func}`~lamindb.finish` for (non-shell) scripts or notebooks
+→ Py/R alternative: {func}`~lamindb.finish` for (non-shell) scripts or notebooks
 
 ## Administer
 
@@ -737,11 +804,11 @@ Manage development, cache, modules, branch, space, mount, and run settings.
 
 Get or set the following settings:
 
-- `dev-dir` → development directory {attr}`~lamindb.setup.core.SetupSettings.dev_dir`
-- `cache-dir` → cache directory {attr}`~lamindb.setup.core.SetupSettings.cache_dir`
-- `modules` → environment schema modules {attr}`~lamindb.setup.core.SetupSettings.modules`
-- `branch` → current {attr}`~lamindb.setup.core.SetupSettings.branch`
-- `space` → current {attr}`~lamindb.setup.core.SetupSettings.space`
+- `dev-dir` → development directory {attr}`~lamindb_setup.core.SetupSettings.dev_dir`
+- `cache-dir` → cache directory {attr}`~lamindb_setup.core.SetupSettings.cache_dir`
+- `modules` → environment schema modules {attr}`~lamindb_setup.core.SetupSettings.modules`
+- `branch` → current {attr}`~lamindb_setup.core.SetupSettings.branch`
+- `space` → current {attr}`~lamindb_setup.core.SetupSettings.space`
 - `mount` → read-only mounts of storage locations, used by `lamin run` to read inputs in place
 - `run-where` → default place for `lamin run` (overridden by `$LAMIN_RUN_WHERE` and `--where`)
 - `run-access` → default access methods for inputs of `lamin run` (overridden by `$LAMIN_RUN_ACCESS` and `--access`)
@@ -799,11 +866,11 @@ Commands:
   run-where   Get or set where `lamin run` runs by default.
 ```
 
-→ Python/R alternative: {attr}`~lamindb.setup.core.SetupSettings.dev_dir`, {attr}`~lamindb.setup.core.SetupSettings.cache_dir`, {attr}`~lamindb.setup.core.SetupSettings.modules`, {attr}`~lamindb.setup.core.SetupSettings.branch`, and {attr}`~lamindb.setup.core.SetupSettings.space`
+→ Py/R alternative: {attr}`~lamindb_setup.core.SetupSettings.dev_dir`, {attr}`~lamindb_setup.core.SetupSettings.cache_dir`, {attr}`~lamindb_setup.core.SetupSettings.modules`, {attr}`~lamindb_setup.core.SetupSettings.branch`, and {attr}`~lamindb_setup.core.SetupSettings.space`
 
 ### migrate
 
-Manage database schema migrations.
+Manage migrations of the SQL database.
 
 Options:
 
@@ -828,6 +895,7 @@ Use `lamin io sync` to sync objects to the current database:
 ```
 lamin io sync https://lamin.ai/laminlabs/lamindata/record/UrcIKR8v0ywim0pE
 lamin io sync https://lamin.ai/laminlabs/lamindata/record/UrcIKR8v0ywim0pE --depth 1
+lamin io sync https://lamin.ai/laminlabs/lamindata/record/UrcIKR8v0ywim0pE --depth 1 --limit none
 lamin io sync record --uid UrcIKR8v0ywim0pE --from laminlabs/lamindata
 lamin io sync artifact --key example_datasets/mini_immuno/dataset1.h5ad --from laminlabs/lamindata
 ```
@@ -849,7 +917,7 @@ Commands:
   sync      Sync an object to the current database.
 ```
 
-→ Python/R alternative: {func}`~lamindb.core.sync`
+→ Py/R alternative: {func}`~lamindb.core.sync`
 
 Use `lamin io snapshot` to create an SQLite snapshot of the current database:
 
@@ -892,7 +960,7 @@ Commands:
   notion  Sync from Notion.
 ```
 
-→ Python/R alternative: {func}`~lamindb.integrations.notion.sync_objects_from_notion`
+→ Py/R alternative: {func}`~lamindb.integrations.notion.sync_objects_from_notion`
 
 ## Authenticate
 
@@ -902,7 +970,7 @@ Log into the hub.
 
 `lamin login` prompts for your API key unless you set it via environment variable `LAMIN_API_KEY`.
 
-You can create your API key in your hub account settings at `lamin.ai/settings <https://lamin.ai/settings>`__.
+You can create your API key in your hub account settings at [lamin.ai/settings](https://lamin.ai/settings).
 
 After authenticating once, you can re-authenticate and switch between accounts via `lamin login myhandle`.
 
@@ -915,7 +983,7 @@ Options:
   --help  Show this message and exit.
 ```
 
-→ Python/R alternative: {func}`~lamindb.setup.login`
+→ Py/R alternative: {func}`~lamindb_setup.login`
 
 ### logout
 
@@ -970,7 +1038,9 @@ A process holds one AWS identity and one GCS token, so `credentials` serves
 inputs in argument order until one needs other credentials than an earlier one;
 that input falls through to the next allowed method. Mounts and presigned URLs
 carry per-location authorization, so allow one of them when inputs live in
-storage locations with different credentials.
+storage locations with different credentials. For Hub-managed S3 paths, lamin
+reuses one credential set when Hub resolves them to the same managed root;
+sharing a bucket or an artifact storage root alone is not sufficient.
 
 Environment variables are fixed when the target starts. For long runs on s3, pass
 `--credentials-via file`: lamin writes an AWS credentials file, refreshes it from
@@ -979,7 +1049,8 @@ which helps tools that re-read it. AWS SDKs (boto3, aws cli) cache what they
 read, so use `--credentials-via process` for them instead: `AWS_CONFIG_FILE` then
 names a profile whose `credential_process` runs lamin to fetch fresh credentials
 whenever the SDK needs them. Tools with their own S3 client that read neither
-need `env`, or a mount (`lamin settings mount`).
+need `env`, or a mount (`lamin settings mount`). Refreshable delivery requires
+the S3 inputs to share one credential root.
 
 ```
 lamin run --access mount,presigned samtools -- view lamin://acme/data/artifact/key/a.bam
@@ -1032,9 +1103,10 @@ Options:
                                   (path in a mount or local storage), `cache`
                                   (path in the cache, downloading),
                                   `presigned` (https URL), `credentials`
-                                  (storage URL plus credentials). Defaults to
-                                  $LAMIN_RUN_ACCESS, then `lamin settings run-
-                                  access`, then mount,cache.
+                                  (storage URL plus credentials; reuses AWS
+                                  credentials for the same Hub-managed root).
+                                  Defaults to $LAMIN_RUN_ACCESS, then `lamin
+                                  settings run-access`, then mount,cache.
   --presign-expiry INTEGER RANGE  Seconds a presigned URL stays valid. Only
                                   when --access allows presigned.  [default:
                                   3600; x>=1]
@@ -1070,7 +1142,7 @@ Options:
   --help                          Show this message and exit.
 ```
 
-→ Python/R alternative: no equivalent
+→ Py/R alternative: no equivalent
 
 ### hub
 

@@ -1,6 +1,6 @@
 import re
 import textwrap
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 
 import bionty as bt
 import lamindb as ln
@@ -554,7 +554,7 @@ def test_nullable():
         # Django stores aware timestamps. dtype datetime is naive datetime64[ns].
         for value in (
             datetime(2024, 1, 1),
-            datetime(2024, 1, 1, tzinfo=timezone.utc),
+            datetime(2024, 1, 1, tzinfo=UTC),
         ):
             assert DictCurator({when.name: value}, datetime_schema).validate() is None
         # Null normalization must not enable coercion of non-null strings.
@@ -565,6 +565,97 @@ def test_nullable():
             DictCurator({when.name: None}, datetime_schema).validate()
     finally:
         when.delete(permanent=True)
+
+
+def _datetime_series(series_dtype: str) -> pd.Series:
+    if series_dtype == "Europe/Berlin":
+        return pd.Series([pd.Timestamp("2026-11-27 15:40:50", tz="Europe/Berlin")])
+    stamp = pd.Timestamp("2026-11-27 15:40:50", tz="UTC")
+    if ", UTC" in series_dtype:
+        return pd.Series([stamp], dtype=series_dtype)
+    return pd.Series([pd.Timestamp("2026-11-27")], dtype=series_dtype)
+
+
+@pytest.mark.parametrize(
+    ("feature_dtype", "series_dtype", "accepts", "on_index", "coerce"),
+    [
+        ("datetime[UTC]", "datetime64[us, UTC]", True, False, False),
+        ("datetime[UTC]", "datetime64[ns, UTC]", True, False, False),
+        ("datetime[UTC]", "datetime64[ns]", False, False, False),
+        ("datetime[UTC]", "Europe/Berlin", False, False, False),
+        ("datetime64[ns, UTC]", "datetime64[ns, UTC]", True, False, False),
+        ("datetime64[ns, UTC]", "datetime64[us, UTC]", False, False, False),
+        ("datetime64[us, UTC]", "datetime64[us, UTC]", True, False, False),
+        ("datetime64[us, UTC]", "datetime64[ns, UTC]", False, False, False),
+        ("datetime64[ns]", "datetime64[ns]", True, False, False),
+        ("datetime64[ns]", "datetime64[us]", False, False, False),
+        ("datetime64[us]", "datetime64[us]", True, False, False),
+        ("datetime64[us]", "datetime64[ns]", False, False, False),
+        ("datetime", "datetime64[us]", True, False, False),
+        ("datetime", "datetime64[ns]", True, False, False),
+        ("datetime", "datetime64[ns]", True, True, False),
+        ("datetime[UTC]", "datetime64[us, UTC]", True, True, False),
+        ("datetime64[ns, UTC]", "datetime64[ns, UTC]", True, True, False),
+        ("datetime64[us]", "datetime64[us]", True, True, False),
+        ("datetime[UTC]", "datetime64[us, UTC]", True, False, True),
+        ("datetime", "datetime64[us]", True, True, True),
+    ],
+)
+def test_datetime_resolution(feature_dtype, series_dtype, accepts, on_index, coerce):
+    """Columns and indexes accept a unit only when the feature names that unit."""
+    slug = feature_dtype.replace("[", "").replace("]", "").replace(", ", "-")
+    where = "idx" if on_index else "col"
+    mode = "coerce" if coerce else "check"
+    series_slug = series_dtype.replace("[", "").replace("]", "").replace(", ", "-")
+    name = f"when-{slug}-{where}-{mode}-{series_slug}"
+    feature = ln.Feature(name=name, dtype=feature_dtype, coerce=coerce).save()
+    value = ln.Feature(name=f"{name}-value", dtype=str).save() if on_index else None
+    schema = None
+    artifact = None
+    series = _datetime_series(series_dtype)
+    try:
+        if on_index:
+            schema = ln.Schema(
+                features=[value], index=feature, otype="DataFrame"
+            ).save()
+            frame = pd.DataFrame(
+                {value.name: ["a"]}, index=pd.Index(series, name=feature.name)
+            )
+        else:
+            schema = ln.Schema(features=[feature], otype="DataFrame").save()
+            frame = pd.DataFrame({feature.name: series})
+        curator = ln.curators.DataFrameCurator(frame, schema)
+        if accepts:
+            curator.validate()
+            if not coerce:
+                observed = frame.index if on_index else frame[feature.name]
+                assert str(observed.dtype) == str(series.dtype)
+        else:
+            with pytest.raises(ValidationError, match="WRONG_DATATYPE"):
+                curator.validate()
+        if (
+            accepts
+            and not on_index
+            and not coerce
+            and feature_dtype == "datetime[UTC]"
+            and series_dtype == "datetime64[us, UTC]"
+        ):
+            artifact = ln.Artifact.from_dataframe(
+                frame,
+                schema=schema,
+                description="utc datetime keeps its unit",
+            ).save()
+            loaded = artifact.load()
+            assert str(loaded[feature.name].dtype) == "datetime64[us, UTC]"
+            assert loaded[feature.name].iloc[0] == series.iloc[0]
+    finally:
+        if artifact is not None:
+            artifact.delete(permanent=True)
+        if schema is not None:
+            schema.delete(permanent=True)
+        feature.delete(permanent=True)
+        if value is not None:
+            value.delete(permanent=True)
 
 
 def test_curator_partial_null_bool_int():
@@ -664,7 +755,7 @@ def test_pandera_dataframe_schema(
     schema_all_required = ln.Schema(
         name="my-schema all required",
         features=[
-            ln.Feature(name="sample_id", dtype=str).save(),
+            ln.Feature(name="sample_id", dtype=str, regex=r"sample[0-9]+").save(),
             ln.Feature(name="sample_name", dtype=str).save(),
             ln.Feature(name="sample_type", dtype=str).save(),
         ],
@@ -691,6 +782,14 @@ def test_pandera_dataframe_schema(
 
     # minimal_set=True, all three columns are required
     ln.curators.DataFrameCurator(df, schema=schema_all_required).validate()
+    ln.curators.DataFrameCurator(
+        df.assign(sample_id=pd.Categorical(["sample1", None])),
+        schema=schema_all_required,
+    ).validate()
+    with pytest.raises(ValidationError, match="regex"):
+        ln.curators.DataFrameCurator(
+            df.assign(sample_id="sample!"), schema=schema_all_required
+        ).validate()
     # can't miss a required column
     with pytest.raises(ValidationError):
         ln.curators.DataFrameCurator(
@@ -1426,6 +1525,20 @@ def test_hash_index_feature(df):
     ).save()
     assert schema.hash == "Z_dmk1WendD15s2FyBW1HA"
 
+    df_null_index = df_index.copy()
+    df_null_index.index = pd.Index(["sample1", None], name="sample_id")
+    with pytest.raises(ValidationError) as before_regex:
+        ln.curators.DataFrameCurator(df_null_index, schema_index).validate()
+    sample_id.regex = r"sample[0-9]+"
+    sample_id.save()
+    with pytest.raises(ValidationError) as with_regex:
+        ln.curators.DataFrameCurator(df_null_index, schema_index).validate()
+    assert str(with_regex.value) == str(before_regex.value)
+
+    df_categorical_index = df_index.iloc[:1].copy()
+    df_categorical_index.index = pd.CategoricalIndex(df_categorical_index.index)
+    ln.curators.DataFrameCurator(df_categorical_index, schema_index).validate()
+
     artifact = ln.Artifact.from_dataframe(
         df_index, key="curated_df.parquet", schema=schema_index
     ).save()
@@ -1593,3 +1706,18 @@ def test_noop_coercion_keeps_caller_frame_for_inplace_edits():
         ln.ULabel.filter(name__in=["keep frame known", "keep frame canonical"]).delete(
             permanent=True
         )
+
+
+def test_standardize_fills_categorical_default_by_feature_uid():
+    feature = ln.Feature(
+        name="std-cat-default", dtype=ln.ULabel, default_value="fallback"
+    ).save()
+    schema = ln.Schema([feature], itype=ln.Feature.uid).save()
+    df = pd.DataFrame({feature.uid: pd.Categorical(["known", None])})
+    curator = ln.curators.DataFrameCurator(df, schema)
+    try:
+        curator.standardize()
+        assert curator.dataset[feature.uid].tolist() == ["known", "fallback"]
+    finally:
+        schema.delete(permanent=True)
+        feature.delete(permanent=True)

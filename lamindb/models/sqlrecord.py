@@ -6,7 +6,6 @@ import os
 import re
 import sys
 from collections import defaultdict
-from datetime import datetime, timezone
 from itertools import chain
 from typing import (
     TYPE_CHECKING,
@@ -100,6 +99,8 @@ from .query_manager import (
 )
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     import pandas as pd
 
     from ..models.query_set import QuerySet
@@ -271,6 +272,8 @@ class HasType(HasEmoji, models.Model):
 
     A newly created record inherits the emoji of its `type` (`.emoji`)
     when it does not set one itself.
+
+    Child types copy their parent's `single_space` setting when created.
     """
 
     class Meta:
@@ -327,15 +330,34 @@ _HASTYPE_QUERY_METHODS = {
 }
 
 
-def _typed_children(record: HasType) -> list:
-    """Direct records whose type is ``record``, queried on ``record``'s database."""
+def _typed_children(
+    record: HasType, *, limit: int | None = None, warn: bool = True
+) -> list:
+    """Direct records whose type is `record`, queried on `record`'s database.
+
+    `limit` keeps the most recent records (`-id`), the same ordering as
+    `to_dataframe()`. `None` returns every direct record.
+    """
     method_name = _HASTYPE_QUERY_METHODS.get(get_registry_name(record))
     if method_name is None:
         names = ", ".join(_HASTYPE_QUERY_METHODS)
         raise ValueError(
             f"depth applies only to {names}, not {record.__class__.__name__}."
         )
-    return list(getattr(record, method_name)(depth=1))
+    queryset = getattr(record, method_name)(depth=1)
+    if limit is None:
+        return list(queryset)
+    rows = list(queryset.order_by("-id")[: limit + 1])
+    if len(rows) <= limit:
+        return rows
+    if warn:
+        label = getattr(record, "name", None) or getattr(record, "uid", None)
+        logger.warning(
+            f"truncated transfer of {type(record).__name__} {label} "
+            f"to limit={limit} records at this type level. "
+            "Pass limit=None to transfer all."
+        )
+    return rows[:limit]
 
 
 class SQLRecordSettings:
@@ -353,6 +375,7 @@ class SQLRecordSettings:
         This affects creates and updates: new objects without an explicit `space` default to the
         enforced space, and `INSERT` / `UPDATE` throw if their space does not match. Existing
         objects are not rewritten when the setting changes.
+        New types created with this object as their `type` copy this setting by default.
 
         The enforced space can be configured in 2 ways:
 
@@ -441,7 +464,7 @@ def resolve_space_from_single_space_policy(type_record: HasType) -> Space | None
 
     Mirrors the frontend single-space policy used for default write-space selection:
 
-    - `_aux.ss = 1` or `"1"` → the type's own owning space
+    - `_aux.ss = 1` → the type's own owning space
     - `_aux.ss = "<space uid>"` → that exact space
     - missing / unset → `None` (no enforced space; the caller selects a default)
     """
@@ -451,11 +474,28 @@ def resolve_space_from_single_space_policy(type_record: HasType) -> Space | None
     ss = aux.get("ss")
     if ss is None:
         return None
-    if ss == 1 or ss == "1":
+    if ss == 1:
         return getattr(type_record, "space", None)
     if isinstance(ss, str) and ss:
         return Space.get(ss)
     return None
+
+
+def _copy_type_single_space(record: models.Model) -> None:
+    """Copy the parent's `single_space` into a new type unless explicitly set."""
+    if not isinstance(record, HasType) or record.is_type is not True:
+        return
+    if record._aux is not None and "ss" in record._aux:
+        return
+    type_record = getattr(record, "type", None)
+    if not isinstance(type_record, HasType) or type_record.is_type is not True:
+        return
+    if type_record._aux is None:
+        return
+    parent_ss = type_record._aux.get("ss")
+    if not parent_ss:
+        return
+    record._aux = {**(record._aux or {}), "ss": parent_ss}
 
 
 def _inherit_type_emoji(record: models.Model) -> None:
@@ -1296,6 +1336,8 @@ class BaseSQLRecord(models.Model, metaclass=Registry):
     _TRACK_FIELDS: tuple[str, ...] | None = None
 
     def __init__(self, *args, **kwargs):
+        # Keep space kwargs intact when space resolution is skipped.
+        has_explicit_space = True
         skip_validation = kwargs.pop("_skip_validation", False)
         if not args:
 
@@ -1361,6 +1403,7 @@ class BaseSQLRecord(models.Model, metaclass=Registry):
                 # FK descriptors reject UNSET.
                 _prepare_hastype_create_kwargs(self, kwargs)
                 super().__init__(**kwargs)
+                _copy_type_single_space(self)
                 _inherit_type_emoji(self)
             else:
                 from ..core._settings import settings
@@ -1413,6 +1456,9 @@ class BaseSQLRecord(models.Model, metaclass=Registry):
                                 f" {name_field}{version_comment}: '{kwargs[name_field]}'"
                             )
                             init_self_from_db(self, existing_record)
+                            if not has_explicit_space:
+                                kwargs.pop("space", None)
+                                kwargs.pop("space_id", None)
                             update_attributes(self, kwargs)
                             # track original values after replacing with the existing record
                             self._populate_tracked_fields()
@@ -1420,6 +1466,7 @@ class BaseSQLRecord(models.Model, metaclass=Registry):
                 # FK descriptors reject UNSET.
                 _prepare_hastype_create_kwargs(self, kwargs)
                 super().__init__(**kwargs)
+                _copy_type_single_space(self)
                 _inherit_type_emoji(self)
                 if isinstance(self, ValidateFields):
                     # this will trigger validation against django validators
@@ -1502,12 +1549,19 @@ class BaseSQLRecord(models.Model, metaclass=Registry):
                 levels of records whose type chain starts here. Only `Record`,
                 `Feature`, `Schema`, `Project`, `ULabel`, and `Reference` accept
                 `depth > 0`.
+            limit: Maximum number of records to transfer at each type level when
+                `depth > 0`. Defaults to 20, the same default as
+                :meth:`~lamindb.models.BaseSQLRecord.to_dataframe` and
+                :meth:`~lamindb.models.BaseSQLRecord.search`. The most recent records
+                are kept. Pass `None` to transfer every record at each level.
             using: Database slug for a target database that differs from the default database;
                 won't track lineage, do not use for transferring data.
         """
+        from ..core._secret_redaction import _redact_record
         from ._transfer import (
             _depth_descendants,
             _remember_target,
+            finish_transfer_run,
             log_transferred_record,
             normalize_transfer_config,
             prime_annotation_transfer,
@@ -1516,6 +1570,7 @@ class BaseSQLRecord(models.Model, metaclass=Registry):
             transfer_to_default_db,
         )
 
+        _redact_record(self)
         shared_logs = kwargs.pop("_transfer_logs", None)
         summarize = kwargs.pop("_transfer_summarize", None)
 
@@ -1534,6 +1589,9 @@ class BaseSQLRecord(models.Model, metaclass=Registry):
         depth = kwargs.pop("depth", 0)
         if type(depth) is not int or depth < 0:
             raise ValueError("depth must be an int >= 0.")
+        limit = kwargs.pop("limit", SEARCH_QUERY_DEFAULT_LIMIT)
+        if limit is not None and (type(limit) is not int or limit < 0):
+            raise ValueError("limit must be an int >= 0 or None.")
         if depth > 0 and not isinstance(self, HasType):
             names = ", ".join(_HASTYPE_QUERY_METHODS)
             raise ValueError(
@@ -1555,7 +1613,7 @@ class BaseSQLRecord(models.Model, metaclass=Registry):
             and depth > 0
             and isinstance(self, HasType)
         ):
-            typed_children = _typed_children(self)
+            typed_children = _typed_children(self, limit=limit)
         pre_existing_record = None
         # One context for this save and every depth child. Nested saves of
         # annotation targets receive the same dict so a uid is resolved once.
@@ -1582,7 +1640,7 @@ class BaseSQLRecord(models.Model, metaclass=Registry):
         ):
             hosts = [self]
             if depth > 0 and isinstance(self, HasType):
-                hosts.extend(_depth_descendants(self, depth))
+                hosts.extend(_depth_descendants(self, depth, limit=limit))
             prime_annotation_transfer(hosts, transfer_logs)
         if db is not None and db != "default" and using is None:
             if isinstance(self, IsVersioned):
@@ -1813,7 +1871,10 @@ class BaseSQLRecord(models.Model, metaclass=Registry):
                 if len(artifacts) > 0:
                     logger.info("transfer artifacts")
                     for artifact in artifacts:
-                        artifact.save()
+                        artifact.save(
+                            _transfer_logs=transfer_logs,
+                            _transfer_summarize=True,
+                        )
                     self.artifacts.add(*artifacts)
             if transfer_config in {"notes", "annotations"}:
                 transfer_notes(self, db, pk_on_db)
@@ -1853,13 +1914,12 @@ class BaseSQLRecord(models.Model, metaclass=Registry):
                 child.save(
                     transfer=transfer_config,
                     depth=depth - 1,
+                    limit=limit,
                     _transfer_logs=transfer_logs,
                     _transfer_summarize=True,
                 )
-            if owns_logs and transfer_logs["run"] is not None:
-                transfer_logs["run"].finished_at = datetime.now(timezone.utc)  # type: ignore
-                transfer_logs["run"]._status_code = 0  # type: ignore[union-attr]
-                transfer_logs["run"].save()  # type: ignore
+            if owns_logs:
+                finish_transfer_run(transfer_logs["run"])  # type: ignore[arg-type]
 
         if get_registry_name(self) in {
             "Artifact",

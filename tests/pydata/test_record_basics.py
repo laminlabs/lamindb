@@ -7,7 +7,7 @@ import lamindb as ln
 import pandas as pd
 import pytest
 from django.core.exceptions import FieldError
-from django.db import IntegrityError, ProgrammingError, connections
+from django.db import IntegrityError, ProgrammingError, connections, transaction
 from django.db.models import JSONField, Value
 from lamindb.errors import FieldValidationError
 from lamindb.models.record import IMPORTS_UID, SCHEMA_IMPORTS_UID
@@ -111,7 +111,7 @@ def test_record_initialization():
     with pytest.raises(
         FieldValidationError,
         match=re.escape(
-            "Only name, type, is_type, features, description, schema, reference, reference_type, branch, space are valid keyword arguments"
+            "Only name, type, is_type, features, extra_data, description, schema, reference, reference_type, branch, space are valid keyword arguments"
         ),
     ):
         ln.Record(x=1)
@@ -126,7 +126,12 @@ def test_record_page_frame_data_properties():
     score = ln.Feature(name="kind_test_score", dtype=float).save()
     schema = ln.Schema([score], name="kind_test_samplesheet_schema").save()
     frame = ln.Record(name="KindTestSamples", is_type=True, schema=schema).save()
-    data = ln.Record(name="KindTestSample1", type=frame, features={score: 1.0}).save()
+    data = ln.Record(
+        name="KindTestSample1",
+        type=frame,
+        features={score: 1.0},
+        extra_data={"source": "manual"},
+    ).save()
 
     assert page.is_page is True
     assert page.is_frame is False
@@ -144,6 +149,7 @@ def test_record_page_frame_data_properties():
     assert data.is_frame is False
     assert data.is_data is True
     assert data.is_type is False
+    assert data.extra_data == {"source": "manual"}
 
     with pytest.warns(DeprecationWarning, match="Use is_frame instead of is_sheet"):
         assert frame.is_sheet is True
@@ -163,8 +169,8 @@ def test_record_page_frame_data_properties():
     ("field_name", "dtype", "required"),
     [
         ("description", str, True),
-        ("created_at", "datetime", False),
-        ("updated_at", "datetime", False),
+        ("created_at", "datetime[UTC]", False),
+        ("updated_at", "datetime[UTC]", False),
     ],
 )
 def test_record_type_assignment_requires_schema_features(field_name, dtype, required):
@@ -521,7 +527,8 @@ def test_record_from_dataframe_empty_batch():
         feature.delete(permanent=True)
 
 
-def test_record_from_dataframe_partial_null_bool_int():
+@pytest.mark.parametrize("itype", [ln.Feature, ln.Feature.uid])
+def test_record_from_dataframe_partial_null_bool_int(itype):
     """Partial-null bool/int features survive the from_dataframe save round-trip.
 
     The user supplies correctly-typed nullable columns (boolean / Int64). On
@@ -539,55 +546,57 @@ def test_record_from_dataframe_partial_null_bool_int():
         [flag, count, label, empty],
         name="from-df-bool-int-schema",
         minimal_set=False,
+        itype=itype,
     ).save()
     sheet = ln.Record(name="from-df-bool-int-sheet", is_type=True, schema=schema).save()
 
+    def key(feature):
+        return feature.uid if itype is ln.Feature.uid else feature.name
+
+    names = ["from-df-a", "from-df-b", "from-df-c"]
+
     df = pd.DataFrame(
         {
-            "__lamindb_record_name__": ["from-df-a", "from-df-b", "from-df-c"],
-            "from-df-flag": pd.array([True, None, False], dtype="boolean"),
-            "from-df-count": pd.array([1, None, 3], dtype="Int64"),
-            "from-df-label": ["a", "b", "c"],
-            "from-df-empty": pd.array([None, None, None], dtype="object"),
+            "__lamindb_record_name__": names,
+            key(flag): pd.array([True, None, False], dtype="boolean"),
+            key(count): pd.array([1, None, 3], dtype="Int64"),
+            key(label): ["a", "b", "c"],
+            key(empty): pd.array([None, None, None], dtype="object"),
         }
     )
 
     # the supplied dtypes are genuinely correct/nullable
-    assert df["from-df-flag"].dtype.name == "boolean"
-    assert df["from-df-count"].dtype.name == "Int64"
-    assert df["from-df-empty"].isna().all()
+    assert df[key(flag)].dtype.name == "boolean"
+    assert df[key(count)].dtype.name == "Int64"
+    assert df[key(empty)].isna().all()
 
     records = ln.Record.from_dataframe(df, type=sheet)
     assert len(records) == 3
     records.save()
 
     # non-null values round-trip
-    assert ln.Record.get(name="from-df-a").features.get_values()["from-df-flag"] is True
-    assert ln.Record.get(name="from-df-a").features.get_values()["from-df-count"] == 1
+    assert ln.Record.get(name=names[0]).features.get_values()[key(flag)] is True
+    assert ln.Record.get(name=names[0]).features.get_values()[key(count)] == 1
     # the None row drops the fragile keys entirely
-    assert "from-df-flag" not in ln.Record.get(name="from-df-b").features.get_values()
-    assert "from-df-count" not in ln.Record.get(name="from-df-b").features.get_values()
-    assert (
-        ln.Record.get(name="from-df-c").features.get_values()["from-df-flag"] is False
-    )
-    assert ln.Record.get(name="from-df-c").features.get_values()["from-df-count"] == 3
+    assert key(flag) not in ln.Record.get(name=names[1]).features.get_values()
+    assert key(count) not in ln.Record.get(name=names[1]).features.get_values()
+    assert ln.Record.get(name=names[2]).features.get_values()[key(flag)] is False
+    assert ln.Record.get(name=names[2]).features.get_values()[key(count)] == 3
 
     # dtypes survive the export round-trip: the columns come back as the nullable
     # extension dtypes, not degraded object / float64
     exported = sheet.to_dataframe()
-    assert exported["from-df-flag"].dtype.name == "boolean"
-    assert exported["from-df-count"].dtype.name == "Int64"
+    assert exported[key(flag)].dtype.name == "boolean"
+    assert exported[key(count)].dtype.name == "Int64"
 
     # entirely-null column: present in export but nothing stored in RecordJson
     from lamindb.models.record import RecordJson
 
-    assert "from-df-empty" in exported.columns
-    assert exported["from-df-empty"].isna().all()
+    assert key(empty) in exported.columns
+    assert exported[key(empty)].isna().all()
     assert RecordJson.objects.filter(feature=empty).count() == 0
 
-    ln.Record.filter(name__in=["from-df-a", "from-df-b", "from-df-c"]).delete(
-        permanent=True
-    )
+    ln.Record.filter(name__in=names).delete(permanent=True)
     ln.Record.filter(name="from-df-bool-int-sheet").delete(permanent=True)
     schema.delete(permanent=True)
     flag.delete(permanent=True)
@@ -1074,7 +1083,7 @@ def test_record_schema_index_stored_on_name():
 
     # An index marker that is not a schema member is still required, even when
     # minimal_set is false and the other columns are not.
-    bare_key = ln.Feature(name="bare_row_key", dtype=str).save()
+    bare_key = ln.Feature(name="bare_row_key", dtype=str, regex=r"row-\d+").save()
     bare_score = ln.Feature(name="bare_score", dtype=float).save()
     bare_schema = ln.Schema(
         features=[bare_score],
@@ -1094,6 +1103,24 @@ def test_record_schema_index_stored_on_name():
         features={"bare_row_key": "row-1", "bare_score": 1.0},
     ).save()
     assert bare_record.name == "row-1"
+
+    # Index-only frames must validate even though they have no feature columns.
+    for value in ("invalid", None):
+        with pytest.raises(
+            ln.errors.ValidationError,
+            match="regex" if value is not None else "bare_row_key",
+        ):
+            ln.Record.from_dataframe(
+                pd.DataFrame(index=pd.Index([value], name=bare_key.name)),
+                type=bare_sheet,
+            ).save()
+    assert bare_sheet.records.count() == 1
+    saved = ln.Record.from_dataframe(
+        pd.DataFrame(index=pd.Index(["row-2", "row-3"], name=bare_key.name)),
+        type=bare_sheet,
+    ).save()
+    assert [record.name for record in saved] == ["row-2", "row-3"]
+
     ln.Record.filter(type=bare_sheet).delete(permanent=True)
     bare_sheet.delete(permanent=True)
     bare_schema.delete(permanent=True)
@@ -1173,27 +1200,201 @@ def test_record_schema_index_name_conflict_resolution():
     score.delete(permanent=True)
 
 
-def test_set_values_does_not_warn_for_schema_index_feature_on_record(ccaplog):
+@pytest.mark.parametrize("itype", [ln.Feature, ln.Feature.uid])
+def test_set_values_does_not_warn_for_schema_index_feature_on_record(ccaplog, itype):
     sample_id = ln.Feature(name="no_warn_sample_id", dtype=str).save()
     score = ln.Feature(name="no_warn_score", dtype=float).save()
-    schema = ln.Schema(features=[score], index=sample_id, name="no-warn-schema").save()
+    schema = ln.Schema(
+        features=[score],
+        index=sample_id,
+        name="no-warn-schema",
+        itype=itype,
+    ).save()
     sheet = ln.Record(name="no-warn-sheet", is_type=True, schema=schema).save()
+
+    def key(feature):
+        return feature.uid if itype is ln.Feature.uid else feature.name
 
     record = ln.Record(
         type=sheet,
-        features={"no_warn_sample_id": "S-001", "no_warn_score": 1.0},
+        features={key(sample_id): "S-001", key(score): 1.0},
     ).save()
     ccaplog.clear()
-    record.features.set_values({"no_warn_sample_id": "S-001", "no_warn_score": 2.0})
-    assert "no feature 'no_warn_sample_id' found on record" not in ccaplog.text
+    record.features.set_values({key(sample_id): "S-001", key(score): 2.0})
+    assert f"no feature '{sample_id.name}' found on record" not in ccaplog.text
     assert record.name == "S-001"
-    assert record.features["no_warn_score"] == 2.0
+    assert record.features[score.name] == 2.0
+    assert record.features.get_values() == {key(sample_id): "S-001", key(score): 2.0}
+
+    # Feature objects identify the feature; the stored key follows itype.
+    record.features.update_values({score: 3.0})
+    assert record.features.get_values()[key(score)] == 3.0
+
+    exported = sheet.to_dataframe()
+    assert exported.index.name == key(sample_id)
+    assert key(sample_id) not in exported.columns
+    assert exported[key(score)].tolist() == [3.0]
+
+    batch = ln.Record.from_dataframe(
+        pd.DataFrame(
+            {key(score): [4.0]},
+            index=pd.Index(["S-002"], name=key(sample_id)),
+        ),
+        type=sheet,
+    )
+    batch.save()
+    assert ln.Record.get(name="S-002").features.get_values()[key(score)] == 4.0
+
+    if itype is ln.Feature.uid:
+        with pytest.raises(
+            ln.errors.ValidationError, match=f"column '{score.uid}' not in dataframe"
+        ):
+            record.features.add_values({score.name: 5.0})
+        with pytest.raises(
+            ln.errors.ValidationError, match="not in the provided schema"
+        ):
+            ln.Record.from_dataframe(
+                pd.DataFrame(
+                    {
+                        key(score): [6.0],
+                        score.name: ["name-keyed"],
+                        key(sample_id): ["S-003"],
+                    }
+                ),
+                type=sheet,
+            ).save()
 
     ln.Record.filter(type=sheet).delete(permanent=True)
     sheet.delete(permanent=True)
     schema.delete(permanent=True)
     sample_id.delete(permanent=True)
     score.delete(permanent=True)
+
+
+@pytest.mark.parametrize(
+    ("case", "dtype", "link_model_name"),
+    [
+        ("artifact", ln.Artifact, "ArtifactRecord"),
+        ("run", ln.Run.uid, "RunRecord"),
+    ],
+)
+def test_set_values_writes_backward_feature(case, dtype, link_model_name):
+    commits = ln.Record(name=f"backward-set-commits-{case}", is_type=True).save()
+    source = ln.Feature(name=f"backward-set-source-{case}", dtype=commits).save()
+    derived = ln.Feature(
+        name=f"backward-set-derived-{case}", dtype=dtype, values_through=source
+    ).save()
+    score = ln.Feature(name=f"backward-set-score-{case}", dtype=float).save()
+    record = ln.Record(name=f"backward-set-row-{case}", type=commits).save()
+    other = ln.Record(name=f"backward-set-other-{case}", type=commits).save()
+    transform = None
+    labels: list = []
+    try:
+        if case == "artifact":
+            first = ln.Artifact.from_dataframe(
+                pd.DataFrame({"x": [1]}), description=f"backward-blank-{case}"
+            ).save()
+            second = ln.Artifact.from_dataframe(
+                pd.DataFrame({"x": [2]}), key=f"backward-keyed-{case}.parquet"
+            ).save()
+            first_label, second_label = first.uid, second.key
+            link_filter = {"artifact": first, "feature": source, "record": record}
+        else:
+            transform = ln.Transform(key=f"backward-set-transform-{case}").save()
+            first = ln.Run(transform).save()
+            second = ln.Run(transform).save()
+            first_label, second_label = first.uid, second.uid
+            link_filter = {"run": first, "feature": source, "record": record}
+        labels = [first, second]
+
+        record.features.set_values({score: 0.5, derived: first})
+        link_model = getattr(ln.models, link_model_name)
+        assert link_model.filter(**link_filter).exists()
+        assert record.features.get_values()[score.name] == 0.5
+        assert record.features.get_values()[derived.name] == first_label
+        assert record.features[derived.name] == first_label
+        assert first.features.get_values()[source.name] == record.name
+
+        record.features.update_values({score: 0.9, derived: second_label})
+        assert not link_model.filter(**link_filter).exists()
+        assert record.features.get_values()[derived.name] == second_label
+        assert record.features.get_values()[score.name] == 0.9
+
+        rows = ln.Record.filter(type=commits)
+        assert rows.filter(derived.is_null()).get() == other
+        assert rows.filter(derived.is_null(False)).get() == record
+        assert rows.filter(derived == second).get() == record
+        assert rows.filter(derived == second_label).get() == record
+        with pytest.raises(ln.errors.DoesNotExist):
+            rows.filter(derived == "missing-backward-label")
+        with pytest.raises(NotImplementedError):
+            rows.filter(derived == 1)
+        exported = rows.to_dataframe(include="features").set_index(
+            "__lamindb_record_name__"
+        )
+        assert exported.loc[record.name, derived.name] == second_label
+        assert pd.isna(exported.loc[other.name, derived.name])
+    finally:
+        for label in labels:
+            label.delete(permanent=True)
+        if transform is not None:
+            transform.delete(permanent=True)
+        other.delete(permanent=True)
+        record.delete(permanent=True)
+        commits.delete(permanent=True)
+        derived.delete(permanent=True)
+        source.delete(permanent=True)
+        score.delete(permanent=True)
+
+
+def test_set_values_ignores_artifact_label_links(ccaplog):
+    labeled = ln.Record(name="artifact-label-type", is_type=True).save()
+    label_feature = ln.Feature(name="artifact-label-feature", dtype=labeled).save()
+    score = ln.Feature(name="artifact-label-score", dtype=float).save()
+    record = ln.Record(name="artifact-label-row", type=labeled).save()
+    artifact = ln.Artifact(".gitignore", key="artifact-label-link").save()
+    artifact.features.set_values({label_feature: record})
+    try:
+        ccaplog.clear()
+        record.features.set_values({score: 1.5})
+        assert f"no feature '{label_feature.name}' found on record" not in ccaplog.text
+        assert record.features.get_values()[score.name] == 1.5
+    finally:
+        artifact.delete(permanent=True)
+        record.delete(permanent=True)
+        labeled.delete(permanent=True)
+        label_feature.delete(permanent=True)
+        score.delete(permanent=True)
+
+
+def test_record_schema_index_with_name_feature_export():
+    """Keep a regular name feature separate from the schema index on Record.name."""
+    sample_id = ln.Feature(name="name_export_sample_id", dtype=str).save()
+    name_feature = ln.Feature(name="name", dtype=str).save()
+    schema = ln.Schema(
+        features=[name_feature], index=sample_id, name="name-feature-export-schema"
+    ).save()
+    sheet = ln.Record(
+        name="name-feature-export-sheet", is_type=True, schema=schema
+    ).save()
+    expected = pd.DataFrame(
+        {"name": ["antibody-A", "antibody-B"]},
+        index=pd.Index(["sample-1", "sample-2"], name=sample_id.name),
+    )
+    records = ln.Record.from_dataframe(expected, type=sheet)
+    records.save()
+
+    try:
+        pd.testing.assert_frame_equal(sheet.to_dataframe(), expected)
+        pd.testing.assert_frame_equal(
+            ln.Record.filter(type=sheet).to_dataframe(include="features"), expected
+        )
+    finally:
+        ln.Record.filter(type=sheet).delete(permanent=True)
+        sheet.delete(permanent=True)
+        schema.delete(permanent=True)
+        sample_id.delete(permanent=True)
+        name_feature.delete(permanent=True)
 
 
 def test_record_schema_index_stored_on_name_with_link_feature_export_bug():
@@ -1237,7 +1438,7 @@ def test_record_schema_index_stored_on_name_with_link_feature_export_bug():
 def test_record_feature_values_through_store_on_record_columns():
     mapped_created_at = ln.Feature(
         name="source_created_at",
-        dtype="datetime64[ns, UTC]",
+        dtype="datetime[UTC]",
         values_through="created_at",
     ).save()
     mapped_created_by = ln.Feature(
@@ -1384,9 +1585,11 @@ def test_record_feature_values_through_store_run_and_type():
     mapped_run = ln.Feature(
         name="source_run", dtype=ln.Run.uid, values_through="run"
     ).save()
+    schema = ln.Schema([mapped_run], name="field-map-run-schema").save()
+    sheet = ln.Record(name="field-map-run-sheet", is_type=True, schema=schema).save()
     transform = ln.Transform(key="field-map-transform").save()
     run = ln.Run(transform, name="field-map-run").save()
-    run_record = ln.Record(features={"source_run": run}).save()
+    run_record = ln.Record(type=sheet, features={"source_run": run}).save()
     run_record.refresh_from_db()
     assert run_record.run_id == run.id
     assert (
@@ -1395,6 +1598,9 @@ def test_record_feature_values_through_store_run_and_type():
     run_field = ln.models.feature.parse_dtype(mapped_run._dtype_str)[0]["field_str"]
     assert run_record.features.get_values()["source_run"] == getattr(run, run_field)
     assert run_record.features["source_run"] == getattr(run, run_field)
+    exported = sheet.to_dataframe()
+    assert exported.loc[run_record.id, "source_run"] == run.uid
+    assert isinstance(exported["source_run"].dtype, pd.CategoricalDtype)
 
     mapped_type = ln.Feature(
         name="source_type", dtype=ln.Record, values_through="type"
@@ -1418,6 +1624,8 @@ def test_record_feature_values_through_store_run_and_type():
 
     run_record.delete(permanent=True)
     type_record.delete(permanent=True)
+    sheet.delete(permanent=True)
+    schema.delete(permanent=True)
     run.delete(permanent=True)
     transform.delete(permanent=True)
     source_type.delete(permanent=True)
@@ -1450,12 +1658,32 @@ def test_record_feature_values_through_validation():
 
     with pytest.raises(
         ValueError,
-        match="Feature\\(\\.\\.\\., values_through='created_at'\\) requires feature dtype 'datetime' or 'datetime64\\[ns, UTC\\]'",
+        match="Feature\\(\\.\\.\\., values_through='created_at'\\) requires feature dtype 'datetime\\[UTC\\]'",
     ):
         ln.Feature(
             name="source_created_at_wrong_dtype",
             dtype=str,
             values_through="created_at",
+        ).save()
+
+    with pytest.raises(
+        ValueError,
+        match="Feature\\(\\.\\.\\., values_through='created_at'\\) requires feature dtype 'datetime\\[UTC\\]'",
+    ):
+        ln.Feature(
+            name="source_created_at_naive",
+            dtype=datetime,
+            values_through="created_at",
+        ).save()
+
+    with pytest.raises(
+        ValueError,
+        match="Feature\\(\\.\\.\\., values_through='updated_at'\\) requires feature dtype 'datetime\\[UTC\\]'",
+    ):
+        ln.Feature(
+            name="source_updated_at_naive",
+            dtype=datetime,
+            values_through="updated_at",
         ).save()
 
     with pytest.raises(
@@ -1557,6 +1785,7 @@ def test_record_feature_values_through_reads_reverse_links():
 
     alice = ln.Record(name="values-from-alice", type=people_sheet).save()
     bob = ln.Record(name="values-from-bob", type=people_sheet).save()
+    carol = ln.Record(name="values-from-carol", type=people_sheet).save()
     meeting_1 = ln.Record(
         name="values-from-meeting-1",
         type=meetings_sheet,
@@ -1600,6 +1829,27 @@ def test_record_feature_values_through_reads_reverse_links():
         ).count()
         == 0
     )
+    people = ln.Record.filter(type=people_sheet)
+    assert set(
+        people.filter(attended_meetings_feature.is_null()).values_list(
+            "name", flat=True
+        )
+    ) == {"values-from-carol"}
+    assert set(
+        people.filter(attended_meetings_feature.is_null(False)).values_list(
+            "name", flat=True
+        )
+    ) == {"values-from-alice", "values-from-bob"}
+    assert set(
+        people.filter(attended_meetings_feature == meeting_1).values_list(
+            "name", flat=True
+        )
+    ) == {"values-from-alice", "values-from-bob"}
+    assert set(
+        people.filter(attended_meetings_feature == "values-from-meeting-2").values_list(
+            "name", flat=True
+        )
+    ) == {"values-from-alice"}
 
     people_df = people_sheet.to_dataframe(features=["attended_meetings"])
     people_by_name = people_df.set_index("__lamindb_record_name__")
@@ -1672,6 +1922,7 @@ def test_record_feature_values_through_reads_reverse_links():
     meeting_2.delete(permanent=True)
     alice.delete(permanent=True)
     bob.delete(permanent=True)
+    carol.delete(permanent=True)
     unlinked.delete(permanent=True)
     meetings_sheet.delete(permanent=True)
     people_sheet.delete(permanent=True)
@@ -2052,6 +2303,16 @@ def test_record_feature_values_through_validation_no_symmetric_config():
         name="values-self-pointing", dtype=list[ln.Record]
     ).save()
 
+    plain = ln.Feature(name="values-plain", dtype=str).save()
+    with pytest.raises(AssertionError, match="Record, Artifact, or Run"):
+        ln.Feature(
+            name="values-not-a-link", dtype=ln.Artifact, values_through=plain
+        ).save()
+    with pytest.raises(AssertionError, match="list\\[Record\\]"):
+        ln.Feature(
+            name="values-scalar-record", dtype=ln.Record, values_through=source
+        ).save()
+
     with pytest.raises(
         AssertionError,
         match="cannot point to itself",
@@ -2087,6 +2348,7 @@ def test_record_feature_values_through_validation_no_symmetric_config():
     related.delete(permanent=True)
     target.delete(permanent=True)
     source.delete(permanent=True)
+    plain.delete(permanent=True)
 
 
 def test_record_from_dataframe_requires_named_type():
@@ -2295,6 +2557,28 @@ def test_record_creation_space_precedence(
         space.delete(permanent=True)
 
 
+def test_constructor_reuse_preserves_space_with_type_fallback(isolated_space_settings):
+    type_space = ln.Space(name="reuse-type-fallback-space").save()
+    record_type = ln.Record(
+        name="ReuseTypeFallback", is_type=True, space=type_space
+    ).save()
+    original = ln.Record(
+        name="reuse-type-fallback-record", type=record_type, space_id=1
+    ).save()
+    try:
+        reused = ln.Record(
+            name=original.name, type=record_type, description="updated description"
+        ).save()
+        original.refresh_from_db()
+        assert reused.pk == original.pk
+        assert reused.space_id == original.space_id == 1
+        assert original.description == "updated description"
+    finally:
+        original.delete(permanent=True)
+        record_type.delete(permanent=True)
+        type_space.delete(permanent=True)
+
+
 @pytest.mark.skipif(
     os.getenv("LAMINDB_TEST_DB_VENDOR") == "sqlite", reason="Postgres-only"
 )
@@ -2317,7 +2601,6 @@ def test_single_space_enforces_type_space_or_specific_space(isolated_space_setti
     ).save()
     explicit_record.refresh_from_db()
     assert explicit_record.space_id == 1
-    explicit_record.delete(permanent=True)
 
     constrained_type.settings.single_space = True
     constrained_type.save()
@@ -2325,6 +2608,16 @@ def test_single_space_enforces_type_space_or_specific_space(isolated_space_setti
     assert constrained_type.settings.single_space is True
     assert constrained_type._aux is not None
     assert constrained_type._aux.get("ss") == 1
+
+    # Reuse preserves the old space even if a later policy makes it invalid.
+    reused = ln.Record(name=explicit_record.name, type=constrained_type)
+    assert reused.pk == explicit_record.pk
+    assert reused.space_id == explicit_record.space_id
+    with pytest.raises(
+        ProgrammingError, match="record space must match locked type space"
+    ):
+        with transaction.atomic():
+            reused.save()
 
     # Without an explicit space, default to the type's owning space.
     auto_type_space_record = ln.Record(
@@ -2390,6 +2683,7 @@ def test_single_space_enforces_type_space_or_specific_space(isolated_space_setti
     ).save()
     assert unconstrained_record_2.space_id == constrained_type.space_id
 
+    explicit_record.delete(permanent=True)
     unconstrained_record.delete(permanent=True)
     unconstrained_record_2.delete(permanent=True)
     auto_type_space_record.delete(permanent=True)
@@ -2397,6 +2691,31 @@ def test_single_space_enforces_type_space_or_specific_space(isolated_space_setti
     valid_record.delete(permanent=True)
     constrained_type.delete(permanent=True)
     restricted_space.delete(permanent=True)
+
+
+@pytest.mark.parametrize("skip_validation", [False, True])
+def test_single_space_inheritance_preserves_aux(skip_validation):
+    parent = ln.Record(name="SharedAuxParent", is_type=True).save()
+    parent.settings.single_space = True
+    metadata = {"foo": "bar"}
+    children = [
+        ln.Record(
+            name=f"SharedAuxChild-{index}",
+            type=parent,
+            is_type=True,
+            _aux=metadata,
+            _skip_validation=skip_validation,
+        )
+        for index in range(2)
+    ]
+
+    assert metadata == {"foo": "bar"}
+    assert children[0]._aux == children[1]._aux == {"foo": "bar", "ss": 1}
+    children[0].settings.single_space = False
+    assert children[0]._aux == {"foo": "bar"}
+    assert children[1].settings.single_space is True
+    assert parent.settings.single_space is True
+    parent.delete(permanent=True)
 
 
 def test_single_space_getter_setter_paths():
@@ -2421,6 +2740,18 @@ def test_single_space_getter_setter_paths():
     assert constrained_type._aux is not None
     assert constrained_type._aux.get("ss") == 1
     assert constrained_type._aux.get("foo") == "bar"
+
+    child_type = ln.Record(
+        name=f"ChildType-{suffix}", type=constrained_type, is_type=True
+    )
+    assert child_type.settings.single_space is True
+    explicit_child = ln.Record(
+        name=f"ExplicitChild-{suffix}",
+        type=constrained_type,
+        is_type=True,
+        _aux={"ss": restricted_space.uid},
+    )
+    assert explicit_child.settings.single_space == restricted_space
 
     constrained_type.settings.single_space = restricted_space
     single_space_setting = constrained_type.settings.single_space
@@ -2447,23 +2778,22 @@ def test_single_space_getter_setter_paths():
     constrained_type.settings.single_space = False
     assert constrained_type._aux is None
 
-    # The UI stores the type-space policy as the string "1", not the int 1.
     # A new record inherits .emoji unless it already has one.
     constrained_type.space = restricted_space
-    constrained_type._aux = {"ss": "1"}
+    constrained_type.settings.single_space = True
     assert constrained_type.emoji is None
     constrained_type.emoji = None
-    assert constrained_type._aux == {"ss": "1"}
+    assert constrained_type._aux == {"ss": 1}
     no_emoji = ln.Record(name=f"NoEmoji-{suffix}", type=constrained_type)
     assert no_emoji.space_id == restricted_space.id
     assert no_emoji.emoji is None
     constrained_type.emoji = " 🧬 "
     assert constrained_type.emoji == "🧬"
-    assert constrained_type._aux["ss"] == "1"
+    assert constrained_type._aux["ss"] == 1
     constrained_type.save()
     constrained_type.refresh_from_db()
     assert constrained_type.emoji == "🧬"
-    child = ln.Record(name=f"StringOne-{suffix}", type=constrained_type)
+    child = ln.Record(name=f"InheritedEmoji-{suffix}", type=constrained_type)
     assert child.space_id == restricted_space.id
     assert child.emoji == "🧬"
     explicit = ln.Record(
@@ -2475,10 +2805,10 @@ def test_single_space_getter_setter_paths():
     assert explicit._aux["foo"] == 1
     constrained_type.emoji = "🧪"
     assert constrained_type.emoji == "🧪"
-    assert constrained_type._aux["ss"] == "1"
+    assert constrained_type._aux["ss"] == 1
     constrained_type.emoji = None
     assert constrained_type.emoji is None
-    assert constrained_type._aux == {"ss": "1"}
+    assert constrained_type._aux == {"ss": 1}
     child.emoji = None
     assert child.emoji is None
     assert child._aux is None
@@ -3120,32 +3450,39 @@ def test_date_and_datetime_corruption():
     feature_date.delete(permanent=True)
 
 
-def test_timezone_aware_datetime_feature():
-    feature_datetime_tz = ln.Feature(
-        name="feature_datetime_tz", dtype="datetime64[ns, UTC]"
+@pytest.mark.parametrize(
+    ("dtype", "timestamp", "expected_dtype"),
+    [
+        (
+            "datetime64[ns, UTC]",
+            datetime(2024, 1, 1, 12, 0, 0, tzinfo=UTC),
+            "datetime64[ns, UTC]",
+        ),
+        ("datetime64[us]", datetime(2024, 1, 1, 12, 0, 0), "datetime64[us]"),
+    ],
+)
+def test_timezone_aware_datetime_feature(dtype, timestamp, expected_dtype):
+    slug = dtype.replace("[", "").replace("]", "").replace(", ", "-")
+    feature = ln.Feature(name=f"feature_datetime_{slug}", dtype=dtype).save()
+    schema = ln.Schema([feature], name=f"test_schema_datetime_{slug}").save()
+    sheet = ln.Record(
+        name=f"TestSheetDatetime{slug}", is_type=True, schema=schema
     ).save()
-    schema = ln.Schema([feature_datetime_tz], name="test_schema_datetime_tz").save()
-    test_sheet = ln.Record(
-        name="TestSheetDatetimeTZ", is_type=True, schema=schema
-    ).save()
-    timestamp = datetime(2024, 1, 1, 12, 0, 0, tzinfo=UTC)
     record = ln.Record(
-        name="test_record_datetime_tz",
-        type=test_sheet,
-        features={"feature_datetime_tz": timestamp},
+        name=f"test_record_datetime_{slug}",
+        type=sheet,
+        features={feature.name: timestamp},
     ).save()
-    assert record.features.get_values() == {"feature_datetime_tz": timestamp}
+    assert record.features.get_values() == {feature.name: timestamp}
 
-    df = test_sheet.to_dataframe()
-    assert str(df["feature_datetime_tz"].dtype) == "datetime64[ns, UTC]"
-    assert df.to_dict(orient="records")[0]["feature_datetime_tz"] == pd.Timestamp(
-        "2024-01-01 12:00:00+00:00"
-    )
+    df = sheet.to_dataframe()
+    assert str(df[feature.name].dtype) == expected_dtype
+    assert df.to_dict(orient="records")[0][feature.name] == pd.Timestamp(timestamp)
 
     record.delete(permanent=True)
-    test_sheet.delete(permanent=True)
+    sheet.delete(permanent=True)
     schema.delete(permanent=True)
-    feature_datetime_tz.delete(permanent=True)
+    feature.delete(permanent=True)
 
 
 def test_only_list_type_features_and_field_qualifiers():
@@ -3290,7 +3627,9 @@ def test_record_feature_predicate_query(ccaplog):
 
 def test_record_features_accept_feature_object_keys():
     feature_score = ln.Feature(name="record_feature_object_score", dtype=int).save()
-    feature_tag = ln.Feature(name="record_feature_object_tag", dtype=str).save()
+    feature_tag = ln.Feature(
+        name="record_feature_object_tag", dtype=str, regex="[a-z]+"
+    ).save()
     record = ln.Record(name="record_feature_object_test").save()
 
     record.features.set_values({feature_score: 7, "record_feature_object_tag": "a"})
@@ -3354,6 +3693,8 @@ def test_record_features_accept_feature_object_keys():
         "record_feature_object_numbers": [3],
     }
     record.features.update_values({})
+    with pytest.raises(ln.errors.ValidationError, match="regex"):
+        record.features.update_values({feature_tag: "keep!"})
     assert record.features.get_values()["record_feature_object_tag"] == "keep"
     record.features.update_values({feature_score: None, feature_numbers: []})
     assert record.features.get_values() == {

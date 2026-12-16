@@ -75,8 +75,8 @@ For more configuration, see {doc}`/setup`. LaminDB instances work standalone but
 On a high level, LaminDB's architecture has the following properties:
 
 :::{include} ../README.md
-:start-after: Architecture?
-:end-before: Read more:
+:start-after: Architecture? → [docs](https://docs.lamin.ai/architecture)
+:end-before: <details>
 :::
 
 This document provides more background and details for several of the bullets.
@@ -191,7 +191,7 @@ collection.append(batch)  # batch is an artifact
 :::::{tab-item} Lance
 
 ```python
-artifact.lance.add(batch)  # batch is a pyarrow dataset
+artifact.via.lance.add(batch)  # batch is a pyarrow dataset
 ```
 
 :::::
@@ -209,15 +209,17 @@ collection.schema.add(feature)
 
 :::::
 
-:::::{tab-item} LanceDB
+:::::{tab-item} Lance
 
 ```python
-artifact.lance.add_columns({"QC_PASS": "CAST(NULL AS BOOLEAN)"})
+artifact.via.lance.add_columns({"QC_PASS": "CAST(NULL AS BOOLEAN)"})
 ```
 
 :::::
 
 ::::::
+
+See {doc}`manage-schemas` for more on changing schemas and managing those changes across instances.
 
 Finally, because agents inevitably make mistakes, we look at how to retrieve a previous version of a dataset via "time travel".
 
