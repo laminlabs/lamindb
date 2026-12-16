@@ -964,7 +964,7 @@ def test_second_writer_does_not_resume_an_active_upload(
             key=key,
             description="pending",
             revises=first,
-            recover_pending=True,
+            recover_upload=True,
         )
         assert recovered.uid == pending.uid
         recovered.save()

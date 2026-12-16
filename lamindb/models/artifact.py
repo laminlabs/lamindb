@@ -698,7 +698,7 @@ def get_artifact_kwargs_from_data(
     target_branch_id: int | None = None,
     stats: dict[str, Any] | None = None,
     _run_artifact_space_id: int | None = None,
-    recover_pending: bool = False,
+    recover_upload: bool = False,
 ):
     memory_rep, path, suffix, storage, use_existing_storage_key = process_data(
         provisional_uid,
@@ -765,11 +765,11 @@ def get_artifact_kwargs_from_data(
         if existing_artifact._storage_ongoing:
             # replace() is an explicit write of these bytes, including finishing
             # an upload of the same content that did not complete.
-            if not recover_pending and not is_replace:
+            if not recover_upload and not is_replace:
                 raise ValueError(
                     "An upload for this artifact is already in progress. "
                     "Retry save() on the writer that started it, or construct it "
-                    "again with recover_pending=True after that writer has stopped."
+                    "again with recover_upload=True after that writer has stopped."
                 )
             from uuid import uuid4
 
@@ -2145,7 +2145,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         # precomputed size/hash/hash_type/n_files, e.g. via API
         stats: dict[str, Any] | None = kwargs.pop("_stats", None)
         skip_check_exists = kwargs.pop("skip_check_exists", False)
-        recover_pending = kwargs.pop("recover_pending", False)
+        recover_upload = kwargs.pop("recover_upload", False)
 
         if key is not None and _s().AUTO_KEY_PREFIX in key:
             raise ValueError(
@@ -2353,7 +2353,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             skip_key_revises_lookup=revises is not None,
             target_branch_id=branch.id,
             stats=stats,
-            recover_pending=recover_pending,
+            recover_upload=recover_upload,
             _run_artifact_space_id=(
                 space.id
                 if space is not None
