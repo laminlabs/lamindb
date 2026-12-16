@@ -845,7 +845,9 @@ def _reassign_colliding_artifact_uid(record, error: BaseException) -> bool:
         return False
     retries = getattr(record, "_uid_collision_retries", 0)
     if retries >= 5:
-        return False
+        raise ValueError(
+            f"artifact uid {record.uid} already exists and could not be reassigned"
+        )
     record._uid_collision_retries = retries + 1
     old_uid = record.uid
     max_uid = max_version_uid_in_family(record) or old_uid
@@ -1651,7 +1653,7 @@ class BaseSQLRecord(models.Model, metaclass=Registry):
         using = None
         if "using" in kwargs:
             using = kwargs["using"]
-            if using != "default" and using not in connections:
+            if using is not None and using != "default" and using not in connections:
                 self.__class__.connect(using)
             from .save import _prepare_cross_instance_create
 

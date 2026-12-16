@@ -438,6 +438,8 @@ def copy_or_move_to_cache(
 
 def _replace_cache(source: UPath, dest: UPath) -> None:
     """Move a version-specific cache onto the virtual-key path."""
+    if source == dest or not source.exists():
+        return
     if dest.exists():
         if dest.is_dir():
             shutil.rmtree(dest)
@@ -467,17 +469,15 @@ def _install_virtual_key_cache(artifact, using: str | None) -> None:
     )
     if isinstance(storage_path, LocalPathClasses):
         return
-    uid_cache = storage_settings.cloud_to_local_no_update(storage_path)
-    key_cache = storage_settings.cloud_to_local_no_update(
-        storage_path,
-        cache_key=paths._cache_key_from_artifact_storage(artifact, storage_settings),
+    _replace_cache(
+        storage_settings.cloud_to_local_no_update(storage_path),
+        storage_settings.cloud_to_local_no_update(
+            storage_path,
+            cache_key=paths._cache_key_from_artifact_storage(
+                artifact, storage_settings
+            ),
+        ),
     )
-    if uid_cache == key_cache or not uid_cache.exists():
-        return
-    try:
-        _replace_cache(uid_cache, key_cache)
-    except Exception as error:
-        logger.warning(f"A problem with cache on saving: {error}")
 
 
 def _version_suffix_value(uid: str) -> int:
@@ -493,10 +493,7 @@ def _upload_finished(record) -> bool:
 
 def _lock_version_family(artifact, using: str | None) -> None:
     """Block other publishers in this version family until this transaction ends."""
-    manager = artifact.__class__.objects
-    if using is not None:
-        manager = manager.using(using)
-    family = manager.filter(
+    family = artifact.__class__.objects.using(using).filter(
         uid__startswith=artifact.stem_uid, branch_id=artifact.branch_id
     )
     connection = connections[using or artifact._state.db or "default"]
@@ -540,10 +537,7 @@ def _stored_pending_upload(artifact) -> bool:
         return False
     if getattr(artifact, "_local_filepath", None) is not None:
         return False
-    try:
-        return artifact.path.exists()
-    except OSError:
-        return False
+    return artifact.path.exists()
 
 
 def _finish_artifact_storage(artifact, **kwargs) -> None:
@@ -565,14 +559,10 @@ def _finish_artifact_storage(artifact, **kwargs) -> None:
 
     using = kwargs.get("using", None)
     revises = getattr(artifact, "_revises", None)
-    atomic_kwargs = {} if using is None else {"using": using}
-    with transaction.atomic(**atomic_kwargs):
+    with transaction.atomic(using=using):
         _lock_version_family(artifact, using)
-        manager = artifact.__class__.objects
-        if using is not None:
-            manager = manager.using(using)
         members = list(
-            manager.filter(
+            artifact.__class__.objects.using(using).filter(
                 uid__startswith=artifact.stem_uid, branch_id=artifact.branch_id
             )
         )
@@ -592,10 +582,7 @@ def _finish_artifact_storage(artifact, **kwargs) -> None:
                 )
                 target.is_latest = False
                 target._revises = None
-                if using is None:
-                    target.save()
-                else:
-                    target.save(using=using)
+                target.save(using=using)
         _clear_finished_upload(artifact)
         artifact._revises = None
         artifact.is_latest = not newer_is_published

@@ -821,11 +821,17 @@ def test_uid_collision_retries_instead_of_adopting(example_dataframe: pd.DataFra
         left.save()
         df.iloc[0, 0] = 8
         right = ln.Artifact.from_dataframe(
-            df, key=key, description="right", revises=first
+            df, key=key, description="right", revises=left
         )
         # The file keeps the path from construction. Only the uid collides.
         assert right.uid != left.uid
         right.uid = left.uid
+        # revises is the current head, so save keeps this uid and hits the constraint.
+        right._uid_collision_retries = 5
+        with pytest.raises(ValueError, match="could not be reassigned"):
+            right.save()
+        right.pk = None
+        right._uid_collision_retries = 0
         right.save()
         assert right.uid != left.uid
         assert right.stem_uid == left.stem_uid
@@ -940,6 +946,10 @@ def test_second_writer_does_not_resume_an_active_upload(
         )
         with pytest.raises(RuntimeError, match="crash before publish"):
             pending.save()
+        assert pending._aux.get("pl") == 1
+        pending._local_filepath = pending.path
+        assert artifact_module._stored_pending_upload(pending) is False
+        del pending._local_filepath
         with pytest.raises(ValueError, match="already in progress"):
             ln.Artifact.from_dataframe(df, key=key, description="other", revises=first)
         stored = ln.Artifact.objects.get(uid=pending.uid)
@@ -996,6 +1006,12 @@ def test_replace_cache_moves_pending_bytes_onto_the_key(tmp_path):
     source.write_text("pending")
     _replace_cache(source, dest)
     assert not source.exists()
+    assert dest.read_text() == "pending"
+    same = tmp_path / "same.parquet"
+    same.write_text("keep")
+    _replace_cache(same, same)
+    assert same.read_text() == "keep"
+    _replace_cache(tmp_path / "missing.parquet", dest)
     assert dest.read_text() == "pending"
 
 
