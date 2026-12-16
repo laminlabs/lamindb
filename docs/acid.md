@@ -19,11 +19,11 @@ Because LaminDB manages a hybrid architecture—a relational database for metada
 
 To prevent dangling metadata or orphaned files, LaminDB executes a save operation in three steps:
 
-1. **Phase 1:** LaminDB writes the metadata to the database with an internal flag `_storage_ongoing = True`.
+1. **Phase 1:** LaminDB writes the metadata to the database with `so` set, so `_storage_ongoing` is true.
 2. **Phase 2:** The actual file bytes are uploaded to storage.
-3. **Phase 3:** LaminDB updates the database to set `_storage_ongoing = False`.
+3. **Phase 3:** LaminDB removes `so`, so `_storage_ongoing` is false.
 
-If an upload process is externally killed during Phase 2, the artifact remains flagged with `_storage_ongoing = True`. This is visible in the UI, and the system knows the data is incomplete. You can then re-run `lamin save` or `artifact.save()` to attempt uploading the artifact a second time.
+If an upload process is externally killed during Phase 2, `so` stays set and `_storage_ongoing` remains true. This is visible in the UI, and the system knows the data is incomplete. You can then re-run `lamin save` or `artifact.save()` to attempt uploading the artifact a second time.
 
 ### ACID guarantees for collections
 

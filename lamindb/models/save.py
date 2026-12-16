@@ -548,7 +548,7 @@ def _finish_artifact_storage(artifact, **kwargs) -> None:
                 target._revises = None
                 target.save(using=using)
         # Removing `so` publishes this row. While it is set, the previous head stays.
-        artifact._storage_ongoing = False
+        artifact._clear_storage_ongoing()
         artifact._revises = None
         artifact.is_latest = not newer_is_published
         super(Artifact, artifact).save(**kwargs)

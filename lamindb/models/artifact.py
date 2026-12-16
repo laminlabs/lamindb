@@ -2514,19 +2514,11 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
 
         In the JSON `_aux` field, an absent `"so"` key means storage is complete.
         While an upload is in progress, `"so"` holds that writer's 8-character
-        token. Assigning `False` removes it.
+        token.
         """
         if self._aux is None:
             return False
         return "so" in self._aux
-
-    @_storage_ongoing.setter
-    def _storage_ongoing(self, value: bool | None) -> None:
-        if not value:
-            aux = {} if self._aux is None else dict(self._aux)
-            aux.pop("so", None)
-            self._upload_owner = None
-            self._aux = aux or None
 
     def _assign_storage_ongoing(self, *, renew: bool = False) -> None:
         """Write this upload's token into `so`.
@@ -2538,16 +2530,16 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
 
         aux = {} if self._aux is None else dict(self._aux)
         token = aux.get("so")
-        kept = not renew and not self._state.adding and isinstance(token, str)
-        if not kept:
-            token = (
-                base62_8()
-                if renew
-                else getattr(self, "_upload_owner", None) or base62_8()
-            )
+        if renew or not isinstance(token, str):
+            token = base62_8()
         aux["so"] = token
-        self._upload_owner = token
         self._aux = aux
+
+    def _clear_storage_ongoing(self) -> None:
+        """Remove `so`. The upload is no longer in progress."""
+        aux = {} if self._aux is None else dict(self._aux)
+        aux.pop("so", None)
+        self._aux = aux or None
 
     @property
     @deprecated("schemas")
