@@ -865,6 +865,8 @@ def _reject_shared_storage_path(record) -> None:
         return
     if not getattr(record, "_overwrite_versions", False):
         return
+    if getattr(record, "_allow_shared_path_version", False):
+        return
     if record.suffix in _VERSIONED_SHARED_PATH_SUFFIXES:
         return
     family = record.__class__.objects.filter(uid__startswith=record.stem_uid)

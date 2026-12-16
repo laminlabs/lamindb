@@ -763,7 +763,9 @@ def get_artifact_kwargs_from_data(
         # enable re-uploading after returning the artifact object
         # the upload is triggered by whether the privates are returned
         if existing_artifact._storage_ongoing:
-            if not recover_pending:
+            # replace() is an explicit write of these bytes, including finishing
+            # an upload of the same content that did not complete.
+            if not recover_pending and not is_replace:
                 raise ValueError(
                     "An upload for this artifact is already in progress. "
                     "Retry save() on the writer that started it, or construct it "
@@ -2467,6 +2469,9 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             raise ValueError("Pass one of key, run or description as a parameter")
 
         super().__init__(**kwargs)
+        # Internal writers such as the AnnData accessor version a shared store
+        # on purpose. A public `revises` of a folder still raises.
+        self._allow_shared_path_version = _is_internal_call
         if validated_features is not None:
             self._external_features = validated_features
         # `from_lance()` and `from_dataframe()` also pin this. Doing it here

@@ -510,6 +510,16 @@ def _lock_version_family(artifact, using: str | None) -> None:
         family.filter(pk=anchor_pk).update(is_locked=F("is_locked"))
 
 
+def _clear_finished_upload(artifact) -> None:
+    """Drop the in-progress flags once the upload has been published or abandoned."""
+    aux = dict(artifact._aux or {})
+    aux.pop("so", None)
+    aux.pop("pl", None)
+    aux.pop("ow", None)
+    artifact._aux = aux or None
+    artifact._upload_owner = None
+
+
 def _claim_upload_owner(artifact) -> None:
     """Record which writer is uploading this artifact.
 
@@ -549,7 +559,7 @@ def _finish_artifact_storage(artifact, **kwargs) -> None:
 
     pending_latest = bool(artifact._aux and artifact._aux.get("pl") == 1)
     if not pending_latest:
-        artifact._storage_ongoing = False
+        _clear_finished_upload(artifact)
         super(Artifact, artifact).save(**kwargs)
         return
 
@@ -586,10 +596,7 @@ def _finish_artifact_storage(artifact, **kwargs) -> None:
                     target.save()
                 else:
                     target.save(using=using)
-        aux = dict(artifact._aux or {})
-        aux.pop("pl", None)
-        aux.pop("so", None)
-        artifact._aux = aux or None
+        _clear_finished_upload(artifact)
         artifact._revises = None
         artifact.is_latest = not newer_is_published
         super(Artifact, artifact).save(**kwargs)

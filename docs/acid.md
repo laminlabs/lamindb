@@ -119,10 +119,10 @@ artifact.path.unlink()
 assert artifact._aux == {"so": 1}  # storage/upload is ongoing
 ```
 
-Because the system knows the upload is incomplete, we can safely re-run the save operation to recover:
+Because the system knows the upload is incomplete, pass `recover_pending=True` to take over that row and re-run the save:
 
 ```python
-artifact = ln.Artifact("acid.fasta", key="acid.fasta").save()
+artifact = ln.Artifact("acid.fasta", key="acid.fasta", recover_pending=True).save()
 ```
 
 A few checks:
