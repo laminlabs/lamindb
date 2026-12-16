@@ -2325,7 +2325,8 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             single_path_across_versions=overwrite_versions,
             skip_hash_lookup=skip_hash_lookup,
             to_disk_kwargs=to_disk_kwargs,
-            key_is_virtual=_key_is_virtual,
+            # Managed paths get their virtual key after we extract the UID.
+            key_is_virtual=None if is_automanaged_path else _key_is_virtual,
             skip_key_revises_lookup=revises is not None,
             target_branch_id=branch.id,
             stats=stats,
