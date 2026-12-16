@@ -2521,8 +2521,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         In the JSON `_aux` field, an absent `"so"` key means storage is complete.
         While an upload is in progress, `"so"` holds that writer's 8-character
         token, the same way `_aux["ss"]` holds either `1` or a space uid.
-        Older rows store `1` in `"so"`. `"pl": 1` marks a new artifact that
-        becomes latest after the upload finishes.
+        Older rows store `1` in `"so"`.
         """
         if self._aux is None:
             return False

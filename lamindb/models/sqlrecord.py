@@ -885,27 +885,23 @@ def _reject_shared_storage_path(record) -> None:
 
 
 def _defer_artifact_version_publication(record) -> bool:
-    """Keep a new artifact unpublished while its upload is pending.
+    """Leave the current head as latest while this upload still has `so` set.
 
-    `_aux["pl"]` is cleared after the upload, when the artifact is published.
-    A row that is already inserted and still pending stays unpublished here
-    too, so a retry does not demote the current head before publication runs.
+    A new version is inserted with `is_latest=False`. Publication runs when
+    `so` is removed: this row becomes latest unless a newer version in the
+    family has already finished. Newer means a higher 4-character base62
+    suffix on the uid.
     """
     if get_registry_name(record) != "Artifact":
         return False
-    pending = bool(record._aux and record._aux.get("pl") == 1)
-    if record._state.adding:
-        if not getattr(record, "_storage_ongoing", False):
-            return False
-        record.is_latest = False
-        aux = {} if record._aux is None else dict(record._aux)
-        aux["pl"] = 1
-        record._aux = aux
-        return True
-    if not pending:
+    if not getattr(record, "_storage_ongoing", False):
         return False
-    record.is_latest = False
-    return True
+    # A new version stays unpublished until `so` is cleared.
+    if record._state.adding:
+        record.is_latest = False
+        return True
+    # Retry of a version inserted as not-latest. The head stays put.
+    return not record.is_latest
 
 
 def delete_record(record: BaseSQLRecord, is_soft: bool = True):

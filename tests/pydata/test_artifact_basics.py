@@ -521,7 +521,6 @@ def _assert_unpublished_upload(artifact):
     row = ln.Artifact.objects.get(uid=artifact.uid)
     assert not row.is_latest
     assert row._storage_ongoing
-    assert row._aux.get("pl") == 1
     if not (artifact._key_is_virtual and artifact.key is not None):
         return
     cache_key, key_path = _virtual_key_cache(artifact)
@@ -546,7 +545,7 @@ def test_revise_recreate_artifact(
 
     def track_upload(artifact, *args, **kwargs):
         row = ln.Artifact.objects.filter(uid=artifact.uid).first()
-        if row is not None and row._aux and row._aux.get("pl") == 1:
+        if row is not None and row._storage_ongoing and not row.is_latest:
             _assert_unpublished_upload(artifact)
             uploaded.add(artifact.uid)
         return original_upload(artifact, *args, **kwargs)
@@ -946,7 +945,7 @@ def test_second_writer_does_not_resume_an_active_upload(
         )
         with pytest.raises(RuntimeError, match="crash before publish"):
             pending.save()
-        assert pending._aux.get("pl") == 1
+        assert pending._storage_ongoing
         pending._local_filepath = pending.path
         assert artifact_module._stored_pending_upload(pending) is False
         del pending._local_filepath

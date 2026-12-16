@@ -487,9 +487,10 @@ def _version_suffix_value(uid: str) -> int:
 
 
 def _upload_finished(record) -> bool:
+    # `so` is absent once the upload has finished. A token or legacy `1`
+    # means it has not. A version that never uploaded also counts as finished.
     aux = record._aux or {}
-    # `so` is absent once the upload has finished. A token or legacy `1` means it has not.
-    return "so" not in aux and aux.get("pl") != 1
+    return "so" not in aux
 
 
 def _lock_version_family(artifact, using: str | None) -> None:
@@ -509,13 +510,13 @@ def _lock_version_family(artifact, using: str | None) -> None:
 
 
 def _clear_finished_upload(artifact) -> None:
-    """Drop the in-progress upload once it has been published or abandoned.
+    """Drop the in-progress upload once it has been published.
 
-    `so` holds the writer token while the upload runs, so removing it clears both.
+    Removing `so` is what publishes the row. While `so` is set, a new version
+    stays off `is_latest` and the previous head is left in place.
     """
     aux = dict(artifact._aux or {})
     aux.pop("so", None)
-    aux.pop("pl", None)
     artifact._aux = aux or None
     artifact._upload_owner = None
 
@@ -537,8 +538,8 @@ def _claim_upload_owner(artifact) -> None:
 
 
 def _stored_pending_upload(artifact) -> bool:
-    """The file is already stored and publication still has to run."""
-    if not (artifact._aux and artifact._aux.get("pl") == 1):
+    """The file is already stored and `so` has not been cleared yet."""
+    if not getattr(artifact, "_storage_ongoing", False):
         return False
     if getattr(artifact, "_local_filepath", None) is not None:
         return False
@@ -546,21 +547,15 @@ def _stored_pending_upload(artifact) -> bool:
 
 
 def _finish_artifact_storage(artifact, **kwargs) -> None:
-    """Clear the in-progress upload flag and publish a deferred version.
+    """Clear `so` and publish this version.
 
-    A new artifact is inserted with `is_latest=False` while its file is still
-    uploading. `_aux["pl"]` asks for that flag to be set once the upload works.
-    Publication of one version family is serialized. A version that finishes
-    after a newer one stays unpublished, so an older completion cannot become
-    the latest.
+    A new version is inserted with `is_latest=False` while `so` is set, so the
+    previous head stays latest for the whole upload. Once `so` is removed, this
+    row becomes latest unless a newer version in the family has already
+    finished. Newer means a higher 4-character base62 suffix on the uid.
+    A version that is still uploading does not count, because its `so` is set.
     """
     from .artifact import Artifact
-
-    pending_latest = bool(artifact._aux and artifact._aux.get("pl") == 1)
-    if not pending_latest:
-        _clear_finished_upload(artifact)
-        super(Artifact, artifact).save(**kwargs)
-        return
 
     using = kwargs.get("using", None)
     revises = getattr(artifact, "_revises", None)
@@ -572,6 +567,7 @@ def _finish_artifact_storage(artifact, **kwargs) -> None:
             )
         )
         self_rank = _version_suffix_value(artifact.uid)
+        # Higher uid suffix = newer version. Ignore rows whose upload is still going.
         newer_is_published = any(
             member.pk != artifact.pk
             and _upload_finished(member)
