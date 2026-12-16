@@ -832,6 +832,29 @@ def suggest_records_with_similar_names(
     return None
 
 
+def _reassign_colliding_artifact_uid(record, error: BaseException) -> bool:
+    """Give a new version its own uid when another writer took the one it chose.
+
+    Adopting the existing row would upload this writer's bytes onto that row.
+    """
+    if get_registry_name(record) != "Artifact" or not isinstance(error, IntegrityError):
+        return False
+    if not record._state.adding or not getattr(record, "_storage_ongoing", False):
+        return False
+    if parse_violated_field_from_error_message(str(error)) != ["uid"]:
+        return False
+    retries = getattr(record, "_uid_collision_retries", 0)
+    if retries >= 5:
+        return False
+    record._uid_collision_retries = retries + 1
+    old_uid = record.uid
+    max_uid = max_version_uid_in_family(record) or old_uid
+    record.uid = record.stem_uid + increment_base62(max_uid[-4:])
+    record.pk = None
+    logger.warning(f"artifact uid {old_uid} already exists; saving as {record.uid}")
+    return True
+
+
 def _defer_artifact_version_publication(record) -> bool:
     """Insert a new artifact without making it latest while its upload is pending.
 
@@ -1760,6 +1783,8 @@ class BaseSQLRecord(models.Model, metaclass=Registry):
                     _defer_artifact_version_publication(self)
                     super().save(*args, **kwargs)
             except (IntegrityError, ProgrammingError) as e:
+                if _reassign_colliding_artifact_uid(self, e):
+                    return self.save(*args, **kwargs)
                 error_msg = str(e)
                 # error for hash/uid duplication
                 registry = get_registry_name(self)

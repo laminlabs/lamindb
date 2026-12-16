@@ -808,6 +808,37 @@ def test_revise_recreate_artifact(
     )
 
 
+def test_uid_collision_retries_instead_of_adopting(example_dataframe: pd.DataFrame):
+    df = example_dataframe.copy()
+    key = "uid-collision.parquet"
+    first = ln.Artifact.from_dataframe(df, key=key, description="first").save()
+    try:
+        df.iloc[0, 0] = 7
+        left = ln.Artifact.from_dataframe(
+            df, key=key, description="left", revises=first
+        )
+        left.save()
+        df.iloc[0, 0] = 8
+        right = ln.Artifact.from_dataframe(
+            df, key=key, description="right", revises=first
+        )
+        # The file keeps the path from construction. Only the uid collides.
+        assert right.uid != left.uid
+        right.uid = left.uid
+        right.save()
+        assert right.uid != left.uid
+        assert right.stem_uid == left.stem_uid
+        stored_left = ln.Artifact.objects.get(uid=left.uid)
+        assert stored_left.description == "left"
+        assert stored_left.hash == left.hash
+        assert hash_file(left.path)[1] == left.hash
+        assert hash_file(right.path)[1] == right.hash
+        assert left.hash != right.hash
+    finally:
+        for record in ln.Artifact.objects.filter(uid__startswith=first.stem_uid):
+            record.delete(permanent=True)
+
+
 def test_explicit_revises_skips_key_lineage_latest_check(
     example_dataframe: pd.DataFrame,
 ):
