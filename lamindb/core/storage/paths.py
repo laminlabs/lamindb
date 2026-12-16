@@ -107,16 +107,6 @@ def filepath_from_artifact(
     return path, storage_settings
 
 
-def _caches_under_virtual_key(artifact: Artifact) -> bool:
-    """Whether this version's cache path is its virtual key.
-
-    Only a published latest version uses the key. A pending upload keeps the
-    version-specific path so it does not replace the current head's cache.
-    """
-    return bool(artifact.is_latest)
-
-
-# virtual key is taken into consideration only if the version is latest
 def _cache_key_from_artifact_storage(
     artifact: Artifact, storage_settings: StorageSettings | None
 ):
@@ -125,7 +115,8 @@ def _cache_key_from_artifact_storage(
         artifact._key_is_virtual
         and artifact.key is not None
         and storage_settings is not None
-        and _caches_under_virtual_key(artifact)
+        # A pending upload is not latest, so it keeps a version-specific cache path.
+        and artifact.is_latest
     ):
         root = storage_settings.root
         cache_key = (root / artifact.key).path
