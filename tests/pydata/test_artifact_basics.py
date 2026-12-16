@@ -517,7 +517,7 @@ def _virtual_key_cache(artifact):
 
 
 def _assert_unpublished_upload(artifact):
-    """A new version is stored only after its upload, and already uses its key cache path."""
+    """A new version stays unpublished during upload and keeps its own cache path."""
     row = ln.Artifact.objects.get(uid=artifact.uid)
     assert not row.is_latest
     assert row._storage_ongoing
@@ -525,7 +525,8 @@ def _assert_unpublished_upload(artifact):
     if not (artifact._key_is_virtual and artifact.key is not None):
         return
     cache_key, key_path = _virtual_key_cache(artifact)
-    assert cache_key == key_path
+    assert cache_key is None
+    assert cache_key != key_path
     try:
         found = ln.Artifact.get(key=artifact.key)
     except ln.Artifact.DoesNotExist:
@@ -916,6 +917,19 @@ def test_publication_keeps_a_single_newest_version(
         for stem in stems:
             for record in ln.Artifact.objects.filter(uid__startswith=stem):
                 record.delete(permanent=True)
+
+
+def test_replace_cache_moves_pending_bytes_onto_the_key(tmp_path):
+    from lamindb.models.save import _replace_cache
+
+    source = tmp_path / "uid.parquet"
+    dest = tmp_path / "key" / "data.parquet"
+    dest.parent.mkdir()
+    dest.write_text("previous")
+    source.write_text("pending")
+    _replace_cache(source, dest)
+    assert not source.exists()
+    assert dest.read_text() == "pending"
 
 
 def test_explicit_revises_skips_key_lineage_latest_check(

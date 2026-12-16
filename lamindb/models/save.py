@@ -435,6 +435,50 @@ def copy_or_move_to_cache(
         os.utime(cache_path, times=(mts, mts))
 
 
+def _replace_cache(source: UPath, dest: UPath) -> None:
+    """Move a version-specific cache onto the virtual-key path."""
+    if dest.exists():
+        if dest.is_dir():
+            shutil.rmtree(dest)
+        else:
+            dest.unlink()
+    else:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    source.replace(dest)
+    mts = datetime.now().timestamp() + 1.0
+    if dest.is_dir():
+        for file in dest.rglob("*"):
+            if file.is_file():
+                os.utime(file, times=(mts, mts))
+    else:
+        os.utime(dest, times=(mts, mts))
+
+
+def _install_virtual_key_cache(artifact, using: str | None) -> None:
+    """Publish the pending cache at the virtual key after the version is latest."""
+    if not (getattr(artifact, "_key_is_virtual", False) and artifact.key is not None):
+        return
+    from ..core.storage import paths
+
+    storage_key = paths.auto_storage_key_from_artifact(artifact)
+    storage_path, storage_settings = paths.attempt_accessing_path(
+        artifact, storage_key, using=using
+    )
+    if isinstance(storage_path, LocalPathClasses):
+        return
+    uid_cache = storage_settings.cloud_to_local_no_update(storage_path)
+    key_cache = storage_settings.cloud_to_local_no_update(
+        storage_path,
+        cache_key=paths._cache_key_from_artifact_storage(artifact, storage_settings),
+    )
+    if uid_cache == key_cache or not uid_cache.exists():
+        return
+    try:
+        _replace_cache(uid_cache, key_cache)
+    except Exception as error:
+        logger.warning(f"A problem with cache on saving: {error}")
+
+
 def _version_suffix_value(uid: str) -> int:
     from lamindb_setup.core.base62 import decode as base62_to_int
 
@@ -522,6 +566,8 @@ def _finish_artifact_storage(artifact, **kwargs) -> None:
         artifact._revises = None
         artifact.is_latest = not newer_is_published
         super(Artifact, artifact).save(**kwargs)
+    if artifact.is_latest:
+        _install_virtual_key_cache(artifact, using)
 
 
 # This is also used within Artifact.save()

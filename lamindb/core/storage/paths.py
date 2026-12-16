@@ -110,17 +110,13 @@ def filepath_from_artifact(
 def _caches_under_virtual_key(artifact: Artifact) -> bool:
     """Whether this version's cache path is its virtual key.
 
-    Latest versions use the key. A new version is not latest until its upload
-    finishes, but the cache copy runs during that upload and must use the same path.
+    Only a published latest version uses the key. A pending upload keeps the
+    version-specific path so it does not replace the current head's cache.
     """
-    if artifact.is_latest:
-        return True
-    aux = getattr(artifact, "_aux", None)
-    return bool(aux and aux.get("pl") == 1)
+    return bool(artifact.is_latest)
 
 
-# virtual key is taken into consideration
-# only if the version is latest, or is about to be published as latest
+# virtual key is taken into consideration only if the version is latest
 def _cache_key_from_artifact_storage(
     artifact: Artifact, storage_settings: StorageSettings | None
 ):
