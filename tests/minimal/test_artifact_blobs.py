@@ -347,6 +347,31 @@ def test_create_from_path_file_with_explicit_key_is_virtual(
     artifact.delete(permanent=True, storage=True)
 
 
+@pytest.mark.parametrize(
+    "key_is_virtual", [True, False, None], ids=["true", "false", "omitted"]
+)
+def test_from_lazy_key_is_virtual(key_is_virtual):
+    kwargs = {} if key_is_virtual is None else {"key_is_virtual": key_is_virtual}
+    key = "experiments/results.json"
+    lazy = ln.Artifact.from_lazy(
+        suffix=".json", overwrite_versions=False, key=key, **kwargs
+    )
+    lazy.path.write_text("{}")
+
+    if key_is_virtual is False:
+        with pytest.raises(ValueError, match="Do not pass key_is_virtual=False"):
+            lazy.save()
+        lazy.path.unlink()
+        return
+
+    artifact = lazy.save()
+    assert artifact._key_is_virtual is True
+    assert artifact.key == key
+    assert artifact.uid == lazy.path.stem
+    assert artifact.path == lazy.path
+    artifact.delete(permanent=True, storage=True)
+
+
 def test_create_from_path_file_with_both_key_is_virtual_args_raises(tsv_file):
     with pytest.raises(ValueError) as error:
         ln.Artifact(
