@@ -919,6 +919,54 @@ def test_publication_keeps_a_single_newest_version(
                 record.delete(permanent=True)
 
 
+def test_second_writer_does_not_resume_an_active_upload(
+    example_dataframe: pd.DataFrame, monkeypatch
+):
+    import lamindb.models.artifact as artifact_module
+
+    df = example_dataframe.copy()
+    key = "active-upload.parquet"
+    first = ln.Artifact.from_dataframe(df, key=key, description="first").save()
+    real_finish = artifact_module._finish_artifact_storage
+
+    def crash(*args, **kwargs):
+        raise RuntimeError("crash before publish")
+
+    monkeypatch.setattr(artifact_module, "_finish_artifact_storage", crash)
+    try:
+        df.iloc[0, 0] = 4
+        pending = ln.Artifact.from_dataframe(
+            df, key=key, description="pending", revises=first
+        )
+        with pytest.raises(RuntimeError, match="crash before publish"):
+            pending.save()
+        with pytest.raises(ValueError, match="already in progress"):
+            ln.Artifact.from_dataframe(df, key=key, description="other", revises=first)
+        stored = ln.Artifact.objects.get(uid=pending.uid)
+        assert stored._storage_ongoing
+        assert stored._aux.get("ow")
+        first.refresh_from_db()
+        assert first.is_latest
+        assert hash_file(pending.path)[1] == pending.hash
+        monkeypatch.setattr(artifact_module, "_finish_artifact_storage", real_finish)
+        recovered = ln.Artifact.from_dataframe(
+            df,
+            key=key,
+            description="pending",
+            revises=first,
+            recover_pending=True,
+        )
+        assert recovered.uid == pending.uid
+        recovered.save()
+        assert recovered.is_latest
+        first.refresh_from_db()
+        assert not first.is_latest
+    finally:
+        monkeypatch.setattr(artifact_module, "_finish_artifact_storage", real_finish)
+        for record in ln.Artifact.objects.filter(uid__startswith=first.stem_uid):
+            record.delete(permanent=True)
+
+
 def test_replace_cache_moves_pending_bytes_onto_the_key(tmp_path):
     from lamindb.models.save import _replace_cache
 

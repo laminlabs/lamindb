@@ -89,6 +89,7 @@ from .has_parents import view_lineage
 from .query_set import QuerySet, SQLRecordList
 from .run import Run, TracksRun, TracksUpdates, User
 from .save import (
+    _claim_upload_owner,
     _finish_artifact_storage,
     _stored_pending_upload,
     check_and_attempt_clearing,
@@ -697,6 +698,7 @@ def get_artifact_kwargs_from_data(
     target_branch_id: int | None = None,
     stats: dict[str, Any] | None = None,
     _run_artifact_space_id: int | None = None,
+    recover_pending: bool = False,
 ):
     memory_rep, path, suffix, storage, use_existing_storage_key = process_data(
         provisional_uid,
@@ -761,6 +763,19 @@ def get_artifact_kwargs_from_data(
         # enable re-uploading after returning the artifact object
         # the upload is triggered by whether the privates are returned
         if existing_artifact._storage_ongoing:
+            if not recover_pending:
+                raise ValueError(
+                    "An upload for this artifact is already in progress. "
+                    "Retry save() on the writer that started it, or construct it "
+                    "again with recover_pending=True after that writer has stopped."
+                )
+            from uuid import uuid4
+
+            aux = {} if existing_artifact._aux is None else dict(existing_artifact._aux)
+            token = uuid4().hex
+            aux["ow"] = token
+            existing_artifact._aux = aux
+            existing_artifact._upload_owner = token
             privates["key"] = key
             returned_privates = privates  # re-upload necessary
         else:
@@ -2081,6 +2096,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
     ):
         # `_aux` abbreviations:
         # "so": storage_ongoing
+        # "ow": token of the writer that owns an in-progress upload
         # "lv": lance version pinned for this artifact version
         # check whether we are called with db args
         if len(args) == len(self._meta.concrete_fields):
@@ -2127,6 +2143,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         # precomputed size/hash/hash_type/n_files, e.g. via API
         stats: dict[str, Any] | None = kwargs.pop("_stats", None)
         skip_check_exists = kwargs.pop("skip_check_exists", False)
+        recover_pending = kwargs.pop("recover_pending", False)
 
         if key is not None and _s().AUTO_KEY_PREFIX in key:
             raise ValueError(
@@ -2334,6 +2351,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             skip_key_revises_lookup=revises is not None,
             target_branch_id=branch.id,
             stats=stats,
+            recover_pending=recover_pending,
             _run_artifact_space_id=(
                 space.id
                 if space is not None
@@ -2498,7 +2516,8 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
 
         In the JSON `_aux` field, `True` is represented as `{"so": 1}` and `False` as
         an absent `"so"` key. `{"pl": 1}` marks a new artifact that becomes latest
-        after the upload finishes.
+        after the upload finishes. `{"ow": "<token>"}` is the writer that owns
+        that in-progress upload.
         This mirrors `SQLRecordSettings.single_space`, which stores either `1`
         or a space `uid` under `_aux["ss"]`.
         """
@@ -4088,6 +4107,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
                     "Cannot save an artifact to a storage location that is not managed by the current instance."
                 )
             # _storage_ongoing indicates whether the storage saving / upload process is ongoing
+            _claim_upload_owner(self)
             self._storage_ongoing = True  # will be updated to False once complete
 
         super().save(**kwargs)

@@ -151,6 +151,7 @@ def save(
                 if getattr(record, "_local_filepath", None) is not None and getattr(
                     record, "_to_store", False
                 ):
+                    _claim_upload_owner(record)
                     record._storage_ongoing = True
                 super(Artifact, record).save(using=using)
         store_artifacts(artifacts, using=using)
@@ -507,6 +508,20 @@ def _lock_version_family(artifact, using: str | None) -> None:
     anchor_pk = family.order_by("pk").values_list("pk", flat=True).first()
     if anchor_pk is not None:
         family.filter(pk=anchor_pk).update(is_locked=F("is_locked"))
+
+
+def _claim_upload_owner(artifact) -> None:
+    """Record which writer is uploading this artifact.
+
+    A new row gets a fresh token. A retry keeps the token already stored on it.
+    """
+    from uuid import uuid4
+
+    aux = {} if artifact._aux is None else dict(artifact._aux)
+    if artifact._state.adding or not aux.get("ow"):
+        aux["ow"] = getattr(artifact, "_upload_owner", None) or uuid4().hex
+    artifact._upload_owner = aux["ow"]
+    artifact._aux = aux
 
 
 def _stored_pending_upload(artifact) -> bool:
