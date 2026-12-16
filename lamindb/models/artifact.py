@@ -89,8 +89,6 @@ from .has_parents import view_lineage
 from .query_set import QuerySet, SQLRecordList
 from .run import Run, TracksRun, TracksUpdates, User
 from .save import (
-    _finish_artifact_storage,
-    _stored_pending_upload,
     check_and_attempt_clearing,
     check_and_attempt_upload,
 )
@@ -2541,6 +2539,84 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         aux.pop("so", None)
         self._aux = aux or None
 
+    def _lock_version_family(self, using: str | None) -> None:
+        """Block other publishers in this version family until this transaction ends."""
+        from django.db import connections
+        from django.db.models import F
+
+        family = self.__class__.objects.using(using).filter(
+            uid__startswith=self.stem_uid, branch_id=self.branch_id
+        )
+        connection = connections[using or self._state.db or "default"]
+        if connection.vendor == "postgresql":
+            list(family.select_for_update())
+            return
+        # SQLite ignores SELECT FOR UPDATE. A write on one family row takes the
+        # database lock; the caller re-reads heads after this returns.
+        anchor_pk = family.order_by("pk").values_list("pk", flat=True).first()
+        if anchor_pk is not None:
+            family.filter(pk=anchor_pk).update(is_locked=F("is_locked"))
+
+    def _stored_pending_upload(self) -> bool:
+        """The file is already stored and the upload has not finished."""
+        if not self._storage_ongoing:
+            return False
+        if getattr(self, "_local_filepath", None) is not None:
+            return False
+        return self.path.exists()
+
+    def _finish_artifact_storage(self, **kwargs) -> None:
+        """Clear `so` and publish this version.
+
+        A new version is inserted with `is_latest=False` while `so` is set, so the
+        previous head stays latest for the whole upload. Once `so` is removed, this
+        row becomes latest unless a newer version in the family has already
+        finished. Newer means a higher 4-character base62 suffix on the uid.
+        A version that is still uploading does not count, because its `so` is set.
+        """
+        from django.db import transaction
+
+        from .save import _install_virtual_key_cache
+
+        using = kwargs.get("using", None)
+        revises = getattr(self, "_revises", None)
+        with transaction.atomic(using=using):
+            self._lock_version_family(using)
+            members = list(
+                self.__class__.objects.using(using).filter(
+                    uid__startswith=self.stem_uid, branch_id=self.branch_id
+                )
+            )
+            suffix = self.uid[-4:]
+            # Fixed-width base62 is ASCII-sorted, so suffix order is version order.
+            # A row still uploading does not count.
+            newer_is_published = any(
+                member.pk != self.pk
+                and not member._storage_ongoing
+                and member.uid[-4:] > suffix
+                for member in members
+            )
+            if not newer_is_published:
+                for head in members:
+                    if head.pk == self.pk or not head.is_latest:
+                        continue
+                    target = (
+                        revises
+                        if revises is not None and head.pk == revises.pk
+                        else head
+                    )
+                    target.is_latest = False
+                    target._revises = None
+                    target.save(using=using)
+            # Removing `so` publishes this row.
+            # While it is set, the previous head stays.
+            self._clear_storage_ongoing()
+            self._revises = None
+            self.is_latest = not newer_is_published
+            super().save(**kwargs)
+        if self.is_latest:
+            _install_virtual_key_cache(self, using)
+
     @property
     @deprecated("schemas")
     def feature_sets(self):
@@ -4139,10 +4215,10 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             raise exception_clear
         # the saving / upload process has been successful, or a previous
         # attempt stored the file and failed while publishing it
-        if flag_complete or _stored_pending_upload(self):
+        if flag_complete or self._stored_pending_upload():
             # pass kwargs below because it can contain `using` or other things
             # affecting the connection. A new version becomes latest here.
-            _finish_artifact_storage(self, **kwargs)
+            self._finish_artifact_storage(**kwargs)
 
         # this is only for keep_artifacts_local
         if local_path is not None and not state_was_adding:

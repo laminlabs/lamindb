@@ -9,7 +9,6 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 from django.db import IntegrityError, connections, transaction
-from django.db.models import F
 from django.utils.functional import partition
 from lamindb_setup import logger
 from lamindb_setup.core.upath import LocalPathClasses, UPath
@@ -478,85 +477,6 @@ def _install_virtual_key_cache(artifact, using: str | None) -> None:
     )
 
 
-def _version_suffix_value(uid: str) -> int:
-    from lamindb_setup.core.base62 import decode as base62_to_int
-
-    return base62_to_int(uid[-4:])
-
-
-def _lock_version_family(artifact, using: str | None) -> None:
-    """Block other publishers in this version family until this transaction ends."""
-    family = artifact.__class__.objects.using(using).filter(
-        uid__startswith=artifact.stem_uid, branch_id=artifact.branch_id
-    )
-    connection = connections[using or artifact._state.db or "default"]
-    if connection.vendor == "postgresql":
-        list(family.select_for_update())
-        return
-    # SQLite ignores SELECT FOR UPDATE. A write on one family row takes the
-    # database lock; the caller re-reads heads after this returns.
-    anchor_pk = family.order_by("pk").values_list("pk", flat=True).first()
-    if anchor_pk is not None:
-        family.filter(pk=anchor_pk).update(is_locked=F("is_locked"))
-
-
-def _stored_pending_upload(artifact) -> bool:
-    """The file is already stored and the upload has not finished."""
-    if not artifact._storage_ongoing:
-        return False
-    if getattr(artifact, "_local_filepath", None) is not None:
-        return False
-    return artifact.path.exists()
-
-
-def _finish_artifact_storage(artifact, **kwargs) -> None:
-    """Clear `so` and publish this version.
-
-    A new version is inserted with `is_latest=False` while `so` is set, so the
-    previous head stays latest for the whole upload. Once `so` is removed, this
-    row becomes latest unless a newer version in the family has already
-    finished. Newer means a higher 4-character base62 suffix on the uid.
-    A version that is still uploading does not count, because its `so` is set.
-    """
-    from .artifact import Artifact
-
-    using = kwargs.get("using", None)
-    revises = getattr(artifact, "_revises", None)
-    with transaction.atomic(using=using):
-        _lock_version_family(artifact, using)
-        members = list(
-            artifact.__class__.objects.using(using).filter(
-                uid__startswith=artifact.stem_uid, branch_id=artifact.branch_id
-            )
-        )
-        self_rank = _version_suffix_value(artifact.uid)
-        # Higher uid suffix = newer version. A row still uploading does not count.
-        newer_is_published = any(
-            member.pk != artifact.pk
-            and not member._storage_ongoing
-            and _version_suffix_value(member.uid) > self_rank
-            for member in members
-        )
-        if not newer_is_published:
-            for head in members:
-                if head.pk == artifact.pk or not head.is_latest:
-                    continue
-                target = (
-                    revises if revises is not None and head.pk == revises.pk else head
-                )
-                target.is_latest = False
-                target._revises = None
-                target.save(using=using)
-        # Removing `so` publishes this row. While it is set, the previous head stays.
-        artifact._clear_storage_ongoing()
-        artifact._revises = None
-        artifact.is_latest = not newer_is_published
-        super(Artifact, artifact).save(**kwargs)
-    if artifact.is_latest:
-        _install_virtual_key_cache(artifact, using)
-
-
-# This is also used within Artifact.save()
 def check_and_attempt_clearing(
     artifact: Artifact,
     raise_file_not_found_error: bool = True,
@@ -613,7 +533,7 @@ def store_artifacts(artifacts: Iterable[Artifact], using: str | None = None) -> 
         # but this requires refactoring
         if artifact._storage_ongoing:
             # each publish is a separate transaction below
-            _finish_artifact_storage(artifact, using=using)
+            artifact._finish_artifact_storage(using=using)
         # if check_and_attempt_upload was successful
         # then this can have only ._clear_storagekey from .replace
         exception = check_and_attempt_clearing(

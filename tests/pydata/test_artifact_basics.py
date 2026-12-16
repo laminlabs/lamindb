@@ -541,7 +541,7 @@ def test_revise_recreate_artifact(
 
     uploaded: set[str] = set()
     original_upload = save_module.upload_artifact
-    original_finish = artifact_module._finish_artifact_storage
+    original_finish = artifact_module.Artifact._finish_artifact_storage
 
     def track_upload(artifact, *args, **kwargs):
         row = ln.Artifact.objects.filter(uid=artifact.uid).first()
@@ -617,7 +617,7 @@ def test_revise_recreate_artifact(
         raise RuntimeError("crash before publish")
 
     monkeypatch.setattr(
-        artifact_module, "_finish_artifact_storage", crash_before_publish
+        artifact_module.Artifact, "_finish_artifact_storage", crash_before_publish
     )
     with pytest.raises(RuntimeError, match="crash before publish"):
         artifact_v2.save()
@@ -625,7 +625,9 @@ def test_revise_recreate_artifact(
     assert not pending.is_latest
     assert pending._storage_ongoing
     assert artifact.is_latest
-    monkeypatch.setattr(artifact_module, "_finish_artifact_storage", original_finish)
+    monkeypatch.setattr(
+        artifact_module.Artifact, "_finish_artifact_storage", original_finish
+    )
     # The file is stored and the local path is gone. Saving again publishes.
     assert artifact.is_latest
     assert not hasattr(artifact_v2, "_local_filepath")
@@ -854,7 +856,7 @@ def _pending_versions(df, key, monkeypatch, real_finish, marks: tuple[int, int])
     def crash(*args, **kwargs):
         raise RuntimeError("crash before publish")
 
-    monkeypatch.setattr(artifact_module, "_finish_artifact_storage", crash)
+    monkeypatch.setattr(artifact_module.Artifact, "_finish_artifact_storage", crash)
     df.iloc[0, 0] = marks[0]
     older = ln.Artifact.from_dataframe(df, key=key, description="older", revises=first)
     with pytest.raises(RuntimeError, match="crash before publish"):
@@ -863,7 +865,9 @@ def _pending_versions(df, key, monkeypatch, real_finish, marks: tuple[int, int])
     newer = ln.Artifact.from_dataframe(df, key=key, description="newer", revises=first)
     with pytest.raises(RuntimeError, match="crash before publish"):
         newer.save()
-    monkeypatch.setattr(artifact_module, "_finish_artifact_storage", real_finish)
+    monkeypatch.setattr(
+        artifact_module.Artifact, "_finish_artifact_storage", real_finish
+    )
     return first, older, newer
 
 
@@ -872,7 +876,7 @@ def test_publication_keeps_a_single_newest_version(
 ):
     import lamindb.models.artifact as artifact_module
 
-    real_finish = artifact_module._finish_artifact_storage
+    real_finish = artifact_module.Artifact._finish_artifact_storage
     stems = []
     try:
         # A newer upload that has not finished yet does not block the older one.
@@ -918,7 +922,9 @@ def test_publication_keeps_a_single_newest_version(
             == 1
         )
     finally:
-        monkeypatch.setattr(artifact_module, "_finish_artifact_storage", real_finish)
+        monkeypatch.setattr(
+            artifact_module.Artifact, "_finish_artifact_storage", real_finish
+        )
         for stem in stems:
             for record in ln.Artifact.objects.filter(uid__startswith=stem):
                 record.delete(permanent=True)
@@ -932,12 +938,12 @@ def test_second_writer_does_not_resume_an_active_upload(
     df = example_dataframe.copy()
     key = "active-upload.parquet"
     first = ln.Artifact.from_dataframe(df, key=key, description="first").save()
-    real_finish = artifact_module._finish_artifact_storage
+    real_finish = artifact_module.Artifact._finish_artifact_storage
 
     def crash(*args, **kwargs):
         raise RuntimeError("crash before publish")
 
-    monkeypatch.setattr(artifact_module, "_finish_artifact_storage", crash)
+    monkeypatch.setattr(artifact_module.Artifact, "_finish_artifact_storage", crash)
     try:
         df.iloc[0, 0] = 4
         pending = ln.Artifact.from_dataframe(
@@ -947,7 +953,7 @@ def test_second_writer_does_not_resume_an_active_upload(
             pending.save()
         assert pending._storage_ongoing
         pending._local_filepath = pending.path
-        assert artifact_module._stored_pending_upload(pending) is False
+        assert pending._stored_pending_upload() is False
         del pending._local_filepath
         with pytest.raises(ValueError, match="already in progress"):
             ln.Artifact.from_dataframe(df, key=key, description="other", revises=first)
@@ -957,7 +963,9 @@ def test_second_writer_does_not_resume_an_active_upload(
         first.refresh_from_db()
         assert first.is_latest
         assert hash_file(pending.path)[1] == pending.hash
-        monkeypatch.setattr(artifact_module, "_finish_artifact_storage", real_finish)
+        monkeypatch.setattr(
+            artifact_module.Artifact, "_finish_artifact_storage", real_finish
+        )
         recovered = ln.Artifact.from_dataframe(
             df,
             key=key,
@@ -971,7 +979,9 @@ def test_second_writer_does_not_resume_an_active_upload(
         first.refresh_from_db()
         assert not first.is_latest
     finally:
-        monkeypatch.setattr(artifact_module, "_finish_artifact_storage", real_finish)
+        monkeypatch.setattr(
+            artifact_module.Artifact, "_finish_artifact_storage", real_finish
+        )
         for record in ln.Artifact.objects.filter(uid__startswith=first.stem_uid):
             record.delete(permanent=True)
 
