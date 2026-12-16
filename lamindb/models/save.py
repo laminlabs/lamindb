@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 from django.db import IntegrityError, connections, transaction
+from django.db.models import F
 from django.utils.functional import partition
 from lamindb_setup import logger
 from lamindb_setup.core.upath import LocalPathClasses, UPath
@@ -434,11 +435,44 @@ def copy_or_move_to_cache(
         os.utime(cache_path, times=(mts, mts))
 
 
+def _version_suffix_value(uid: str) -> int:
+    from lamindb_setup.core.base62 import decode as base62_to_int
+
+    return base62_to_int(uid[-4:])
+
+
+def _upload_finished(record) -> bool:
+    aux = record._aux or {}
+    return aux.get("so") != 1 and aux.get("pl") != 1
+
+
+def _lock_version_family(artifact, using: str | None) -> None:
+    """Block other publishers in this version family until this transaction ends."""
+    manager = artifact.__class__.objects
+    if using is not None:
+        manager = manager.using(using)
+    family = manager.filter(
+        uid__startswith=artifact.stem_uid, branch_id=artifact.branch_id
+    )
+    connection = connections[using or artifact._state.db or "default"]
+    if connection.vendor == "postgresql":
+        list(family.select_for_update())
+        return
+    # SQLite ignores SELECT FOR UPDATE. A write on one family row takes the
+    # database lock; the caller re-reads heads after this returns.
+    anchor_pk = family.order_by("pk").values_list("pk", flat=True).first()
+    if anchor_pk is not None:
+        family.filter(pk=anchor_pk).update(is_locked=F("is_locked"))
+
+
 def _finish_artifact_storage(artifact, **kwargs) -> None:
     """Clear the in-progress upload flag and publish a deferred version.
 
     A new artifact is inserted with `is_latest=False` while its file is still
     uploading. `_aux["pl"]` asks for that flag to be set once the upload works.
+    Publication of one version family is serialized. A version that finishes
+    after a newer one stays unpublished, so an older completion cannot become
+    the latest.
     """
     from .artifact import Artifact
 
@@ -452,28 +486,41 @@ def _finish_artifact_storage(artifact, **kwargs) -> None:
     revises = getattr(artifact, "_revises", None)
     atomic_kwargs = {} if using is None else {"using": using}
     with transaction.atomic(**atomic_kwargs):
-        heads = artifact.__class__.objects
+        _lock_version_family(artifact, using)
+        manager = artifact.__class__.objects
         if using is not None:
-            heads = heads.using(using)
-        heads = heads.filter(
-            uid__startswith=artifact.stem_uid,
-            branch_id=artifact.branch_id,
-            is_latest=True,
-        ).exclude(pk=artifact.pk)
-        for head in heads:
-            target = revises if revises is not None and head.pk == revises.pk else head
-            target.is_latest = False
-            target._revises = None
-            if using is None:
-                target.save()
-            else:
-                target.save(using=using)
+            manager = manager.using(using)
+        members = list(
+            manager.filter(
+                uid__startswith=artifact.stem_uid, branch_id=artifact.branch_id
+            )
+        )
+        self_rank = _version_suffix_value(artifact.uid)
+        newer_is_published = any(
+            member.pk != artifact.pk
+            and _upload_finished(member)
+            and _version_suffix_value(member.uid) > self_rank
+            for member in members
+        )
+        if not newer_is_published:
+            for head in members:
+                if head.pk == artifact.pk or not head.is_latest:
+                    continue
+                target = (
+                    revises if revises is not None and head.pk == revises.pk else head
+                )
+                target.is_latest = False
+                target._revises = None
+                if using is None:
+                    target.save()
+                else:
+                    target.save(using=using)
         aux = dict(artifact._aux or {})
         aux.pop("pl", None)
         aux.pop("so", None)
         artifact._aux = aux or None
         artifact._revises = None
-        artifact.is_latest = True
+        artifact.is_latest = not newer_is_published
         super(Artifact, artifact).save(**kwargs)
 
 

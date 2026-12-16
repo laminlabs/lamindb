@@ -839,6 +839,85 @@ def test_uid_collision_retries_instead_of_adopting(example_dataframe: pd.DataFra
             record.delete(permanent=True)
 
 
+def _pending_versions(df, key, monkeypatch, real_finish, marks: tuple[int, int]):
+    import lamindb.models.artifact as artifact_module
+
+    df = df.copy()
+    first = ln.Artifact.from_dataframe(df, key=key, description="first").save()
+
+    def crash(*args, **kwargs):
+        raise RuntimeError("crash before publish")
+
+    monkeypatch.setattr(artifact_module, "_finish_artifact_storage", crash)
+    df.iloc[0, 0] = marks[0]
+    older = ln.Artifact.from_dataframe(df, key=key, description="older", revises=first)
+    with pytest.raises(RuntimeError, match="crash before publish"):
+        older.save()
+    df.iloc[0, 0] = marks[1]
+    newer = ln.Artifact.from_dataframe(df, key=key, description="newer", revises=first)
+    with pytest.raises(RuntimeError, match="crash before publish"):
+        newer.save()
+    monkeypatch.setattr(artifact_module, "_finish_artifact_storage", real_finish)
+    return first, older, newer
+
+
+def test_publication_keeps_a_single_newest_version(
+    example_dataframe: pd.DataFrame, monkeypatch
+):
+    import lamindb.models.artifact as artifact_module
+
+    real_finish = artifact_module._finish_artifact_storage
+    stems = []
+    try:
+        # A newer upload that has not finished yet does not block the older one.
+        first, older, newer = _pending_versions(
+            example_dataframe,
+            "publish-while-pending.parquet",
+            monkeypatch,
+            real_finish,
+            (5, 6),
+        )
+        stems.append(first.stem_uid)
+        real_finish(older)
+        assert older.is_latest
+        real_finish(newer)
+        newer.refresh_from_db()
+        older.refresh_from_db()
+        assert newer.is_latest
+        assert not older.is_latest
+
+        # A slower older upload must not take latest back from a newer one.
+        second = example_dataframe.copy()
+        second.iloc[1, 1] = 9
+        first, older, newer = _pending_versions(
+            second,
+            "publish-out-of-order.parquet",
+            monkeypatch,
+            real_finish,
+            (7, 8),
+        )
+        stems.append(first.stem_uid)
+        real_finish(newer)
+        real_finish(older)
+        newer.refresh_from_db()
+        older.refresh_from_db()
+        first.refresh_from_db()
+        assert newer.is_latest
+        assert not older.is_latest
+        assert not first.is_latest
+        assert (
+            ln.Artifact.objects.filter(
+                uid__startswith=first.stem_uid, is_latest=True
+            ).count()
+            == 1
+        )
+    finally:
+        monkeypatch.setattr(artifact_module, "_finish_artifact_storage", real_finish)
+        for stem in stems:
+            for record in ln.Artifact.objects.filter(uid__startswith=stem):
+                record.delete(permanent=True)
+
+
 def test_explicit_revises_skips_key_lineage_latest_check(
     example_dataframe: pd.DataFrame,
 ):
