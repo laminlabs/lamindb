@@ -990,6 +990,11 @@ def test_second_writer_does_not_resume_an_active_upload(
         assert recovered.is_latest
         first.refresh_from_db()
         assert not first.is_latest
+        # Persist the killed-upload token on the row.
+        recovered._assign_storage_ongoing()
+        recovered.path.unlink()
+        super(ln.Artifact, recovered).save()
+        assert recovered._storage_ongoing
     finally:
         monkeypatch.setattr(
             artifact_module.Artifact, "_finish_artifact_storage", real_finish

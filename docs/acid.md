@@ -113,12 +113,11 @@ artifact.save()
 Now, we simulate an upload that was killed mid-flight by recording a writer token in `so` and deleting the stored file:
 
 ```python
-# The stored file is gone, as it is after a killed upload. Saving the record
-# again does not publish it: `so` is cleared only after the write that this
-# object started has finished.
+# The stored file is gone, as it is after a killed upload.
+# Persist the token on the row through the record save.
 artifact._assign_storage_ongoing()
 artifact.path.unlink()
-artifact.save()
+super(ln.Artifact, artifact).save()
 assert artifact._storage_ongoing
 ```
 
