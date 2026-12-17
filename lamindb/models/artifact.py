@@ -2518,6 +2518,78 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             return False
         return "so" in self._aux
 
+    # Stores that keep their own history may share one directory across versions.
+    _VERSIONED_SHARED_PATH_SUFFIXES = frozenset({".lance", ".tiledbsoma"})
+
+    def _reassign_colliding_artifact_uid(self, error: BaseException) -> bool:
+        """Give a new version its own uid when another writer took the one it chose.
+
+        Adopting the existing row would upload this writer's bytes onto that row.
+        """
+        from django.db import IntegrityError
+        from lamindb_setup.core.base62 import increment_base62
+
+        from ._is_versioned import max_version_uid_in_family
+        from .sqlrecord import parse_violated_field_from_error_message
+
+        if not isinstance(error, IntegrityError):
+            return False
+        if not self._state.adding or not self._storage_ongoing:
+            return False
+        if parse_violated_field_from_error_message(str(error)) != ["uid"]:
+            return False
+        retries = getattr(self, "_uid_collision_retries", 0)
+        if retries >= 5:
+            raise ValueError(
+                f"artifact uid {self.uid} already exists and could not be reassigned"
+            )
+        self._uid_collision_retries = retries + 1
+        old_uid = self.uid
+        max_uid = max_version_uid_in_family(self) or old_uid
+        self.uid = self.stem_uid + increment_base62(max_uid[-4:])
+        self.pk = None
+        logger.warning(f"artifact uid {old_uid} already exists; saving as {self.uid}")
+        return True
+
+    def _reject_shared_storage_path(self) -> None:
+        """Refuse a new version that would overwrite the current version's files."""
+        if not self._state.adding or not self._overwrite_versions:
+            return
+        if getattr(self, "_allow_shared_path_version", False):
+            return
+        if self.suffix in self._VERSIONED_SHARED_PATH_SUFFIXES:
+            return
+        family = self.__class__.objects.filter(uid__startswith=self.stem_uid)
+        if not family.exists():
+            return
+        # Same bytes are the existing artifact, not a new version that overwrites it.
+        if self.hash is not None and family.filter(hash=self.hash).exists():
+            return
+        raise ValueError(
+            "Cannot create a new version of an artifact that shares one storage path. "
+            "The write would replace files while an older version is still latest. "
+            "Use a versioned store such as Lance or icechunk, "
+            "or store each version as its own file."
+        )
+
+    def _defer_artifact_version_publication(self) -> bool:
+        """Leave the current head as latest while this upload still has `so` set.
+
+        A new version is inserted with `is_latest=False`. Publication runs when
+        `so` is removed: this row becomes latest unless a newer version in the
+        family has already finished. Newer means a higher 4-character base62
+        suffix on the uid.
+        A version that is still uploading does not count, because its `so` is set.
+        """
+        if not self._storage_ongoing:
+            return False
+        # A new version stays unpublished until `so` is cleared.
+        if self._state.adding:
+            self.is_latest = False
+            return True
+        # Retry of a version inserted as not-latest. The head stays put.
+        return not self.is_latest
+
     def _assign_storage_ongoing(self, *, renew: bool = False) -> None:
         """Write this upload's token into `so`.
 

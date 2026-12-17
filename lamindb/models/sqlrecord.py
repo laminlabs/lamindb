@@ -832,78 +832,6 @@ def suggest_records_with_similar_names(
     return None
 
 
-def _reassign_colliding_artifact_uid(record, error: BaseException) -> bool:
-    """Give a new version its own uid when another writer took the one it chose.
-
-    Adopting the existing row would upload this writer's bytes onto that row.
-    """
-    if get_registry_name(record) != "Artifact" or not isinstance(error, IntegrityError):
-        return False
-    if not record._state.adding or not getattr(record, "_storage_ongoing", False):
-        return False
-    if parse_violated_field_from_error_message(str(error)) != ["uid"]:
-        return False
-    retries = getattr(record, "_uid_collision_retries", 0)
-    if retries >= 5:
-        raise ValueError(
-            f"artifact uid {record.uid} already exists and could not be reassigned"
-        )
-    record._uid_collision_retries = retries + 1
-    old_uid = record.uid
-    max_uid = max_version_uid_in_family(record) or old_uid
-    record.uid = record.stem_uid + increment_base62(max_uid[-4:])
-    record.pk = None
-    logger.warning(f"artifact uid {old_uid} already exists; saving as {record.uid}")
-    return True
-
-
-# Stores that keep their own history may share one directory across artifact versions.
-_VERSIONED_SHARED_PATH_SUFFIXES = frozenset({".lance", ".tiledbsoma"})
-
-
-def _reject_shared_storage_path(record) -> None:
-    """Refuse a new version that would overwrite the current version's files."""
-    if get_registry_name(record) != "Artifact" or not record._state.adding:
-        return
-    if not getattr(record, "_overwrite_versions", False):
-        return
-    if getattr(record, "_allow_shared_path_version", False):
-        return
-    if record.suffix in _VERSIONED_SHARED_PATH_SUFFIXES:
-        return
-    family = record.__class__.objects.filter(uid__startswith=record.stem_uid)
-    if not family.exists():
-        return
-    # Same bytes are the existing artifact, not a new version that overwrites it.
-    if record.hash is not None and family.filter(hash=record.hash).exists():
-        return
-    raise ValueError(
-        "Cannot create a new version of an artifact that shares one storage path. "
-        "The write would replace files while an older version is still latest. "
-        "Use a versioned store such as Lance or icechunk, or store each version as its own file."
-    )
-
-
-def _defer_artifact_version_publication(record) -> bool:
-    """Leave the current head as latest while this upload still has `so` set.
-
-    A new version is inserted with `is_latest=False`. Publication runs when
-    `so` is removed: this row becomes latest unless a newer version in the
-    family has already finished. Newer means a higher 4-character base62
-    suffix on the uid.
-    """
-    if get_registry_name(record) != "Artifact":
-        return False
-    if not getattr(record, "_storage_ongoing", False):
-        return False
-    # A new version stays unpublished until `so` is cleared.
-    if record._state.adding:
-        record.is_latest = False
-        return True
-    # Retry of a version inserted as not-latest. The head stays put.
-    return not record.is_latest
-
-
 def delete_record(record: BaseSQLRecord, is_soft: bool = True):
     def delete():
         if is_soft:
@@ -1735,7 +1663,8 @@ class BaseSQLRecord(models.Model, metaclass=Registry):
             # TODO: refactor to use _TRACK_FIELDS
             check_name_change(self)
             try:
-                _reject_shared_storage_path(self)
+                if get_registry_name(self) == "Artifact":
+                    self._reject_shared_storage_path()
                 # save versioned record in presence of self._revises
                 if isinstance(self, IsVersioned) and self._revises is not None:
                     revises = self._revises
@@ -1796,7 +1725,11 @@ class BaseSQLRecord(models.Model, metaclass=Registry):
                                 )
                         # The file is not stored yet. Stay off the latest-version
                         # pointer until the upload finishes.
-                        deferred = _defer_artifact_version_publication(self)
+                        deferred = (
+                            self._defer_artifact_version_publication()
+                            if get_registry_name(self) == "Artifact"
+                            else False
+                        )
                         if demote_target is not None and not deferred:
                             # if the head we demote is the very object the caller passed as
                             # `revises`, demote that in-memory object so the caller observes
@@ -1812,10 +1745,13 @@ class BaseSQLRecord(models.Model, metaclass=Registry):
                         self._revises = None
                 # save unversioned record
                 else:
-                    _defer_artifact_version_publication(self)
+                    if get_registry_name(self) == "Artifact":
+                        self._defer_artifact_version_publication()
                     super().save(*args, **kwargs)
             except (IntegrityError, ProgrammingError) as e:
-                if _reassign_colliding_artifact_uid(self, e):
+                if get_registry_name(
+                    self
+                ) == "Artifact" and self._reassign_colliding_artifact_uid(e):
                     return self.save(*args, **kwargs)
                 error_msg = str(e)
                 # error for hash/uid duplication
