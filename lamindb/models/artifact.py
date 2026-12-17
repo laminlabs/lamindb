@@ -1412,9 +1412,7 @@ class LazyArtifact:
     def path(self) -> UPath:
         return self._reserved().path
 
-    def save(self, upload: bool | None = None, **kwargs) -> Artifact:
-        # Bytes are already at `.path`, so `upload` does not move them.
-        del upload
+    def save(self, **kwargs) -> Artifact:
         artifact = self._reserved()
         try:
             size, hash_value, hash_type, n_files, _ = get_stat_or_artifact(
