@@ -481,14 +481,9 @@ def store_artifacts(artifacts: Iterable[Artifact], using: str | None = None) -> 
             break
 
         stored_artifacts += [artifact]
-        # update to show successful saving
-        # only update if _storage_ongoing was set to True before
-        # this should be a single transaction for the updates of all the artifacts
-        # but then it would just abort all artifacts, even those successfully stored before
-        # TODO: there should also be some kind of exception handling here
-        # but this requires refactoring
+        # Publish only after this artifact's upload has returned.
         if artifact._storage_ongoing:
-            # each publish is a separate transaction below
+            # each publish is its own transaction, after the upload has returned
             artifact._finish_artifact_storage(using=using)
         # if check_and_attempt_upload was successful
         # then this can have only ._clear_storagekey from .replace
@@ -501,19 +496,10 @@ def store_artifacts(artifacts: Iterable[Artifact], using: str | None = None) -> 
         artifact.__dict__.pop("_check_run", None)
 
     if exception is not None:
-        # clean up metadata for artifacts not uploaded to storage
-        with transaction.atomic():
-            for artifact in artifacts:
-                if artifact not in stored_artifacts:
-                    artifact._delete_skip_storage(using=using)
-                    # clean up storage after failure in check_and_attempt_upload
-                    exception_clear = check_and_attempt_clearing(
-                        artifact, raise_file_not_found_error=False, using=using
-                    )
-                    if exception_clear is not None:
-                        logger.warning(
-                            f"clean up of {artifact._clear_storagekey} after the upload error failed"  # type: ignore
-                        )
+        # Clear storage before dropping the row. A failed cleanup keeps the uid.
+        for artifact in artifacts:
+            if artifact not in stored_artifacts:
+                artifact._abort_upload(using=using)
         error_message = prepare_error_message(artifacts, stored_artifacts, exception)
         # this is bad because we're losing the original traceback
         # needs to be refactored - also, the orginal error should be raised

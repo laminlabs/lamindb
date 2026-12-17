@@ -593,7 +593,21 @@ def test_revise_recreate_artifact(
         _assert_unpublished_upload(uploading)
         raise RuntimeError("upload failed")
 
+    original_clear = save_module.check_and_attempt_clearing
+
+    def fail_clear(*args, **kwargs):
+        return RuntimeError("cleanup failed")
+
     monkeypatch.setattr(save_module, "upload_artifact", fail_upload)
+    monkeypatch.setattr(save_module, "check_and_attempt_clearing", fail_clear)
+    with pytest.raises(RuntimeError, match="upload failed"):
+        artifact_v2.save()
+    # Cleanup failed, so the uid stays reserved.
+    assert ln.Artifact.objects.filter(uid=artifact_v2.uid).exists()
+    assert artifact_v2._storage_ongoing
+    artifact.refresh_from_db()
+    assert artifact.is_latest
+    monkeypatch.setattr(save_module, "check_and_attempt_clearing", original_clear)
     with pytest.raises(RuntimeError, match="upload failed"):
         artifact_v2.save()
     assert not ln.Artifact.objects.filter(uid=artifact_v2.uid).exists()
@@ -629,7 +643,7 @@ def test_revise_recreate_artifact(
     monkeypatch.setattr(
         artifact_module.Artifact, "_finish_artifact_storage", original_finish
     )
-    # The file is stored and the local path is gone. Saving again publishes.
+    # The upload in this process already returned. Saving again publishes.
     assert artifact.is_latest
     assert not hasattr(artifact_v2, "_local_filepath")
     artifact_v2.save()
@@ -953,9 +967,6 @@ def test_second_writer_does_not_resume_an_active_upload(
         with pytest.raises(RuntimeError, match="crash before publish"):
             pending.save()
         assert pending._storage_ongoing
-        pending._local_filepath = pending.path
-        assert pending._stored_pending_upload() is False
-        del pending._local_filepath
         with pytest.raises(ValueError, match="already in progress"):
             ln.Artifact.from_dataframe(df, key=key, description="other", revises=first)
         stored = ln.Artifact.objects.get(uid=pending.uid)

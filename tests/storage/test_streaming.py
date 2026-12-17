@@ -293,8 +293,16 @@ def test_from_lazy():
 
     store = zarr.open(lazy.path, mode="w")
     store["test"] = np.array(["test"])
+    reserved = lazy._artifact
+    assert reserved is not None
+    assert not reserved.is_latest
+    assert reserved._storage_ongoing
+    assert reserved.uid[:16] in lazy.path.as_posix()
 
     artifact = lazy.save()
+    assert artifact.uid == reserved.uid
+    assert artifact.is_latest
+    assert not artifact._storage_ongoing
 
     path_str = artifact.path.as_posix()
     assert ".lamindb" in path_str

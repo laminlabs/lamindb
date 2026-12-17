@@ -113,8 +113,9 @@ artifact.save()
 Now, we simulate an upload that was killed mid-flight by recording a writer token in `so` and deleting the stored file:
 
 ```python
-# The file from the successful save is still stored. Remove it before `save()`,
-# or that save finishes the upload and clears the token in `so`.
+# The stored file is gone, as it is after a killed upload. Saving the record
+# again does not publish it: `so` is cleared only after the write that this
+# object started has finished.
 artifact._assign_storage_ongoing()
 artifact.path.unlink()
 artifact.save()
