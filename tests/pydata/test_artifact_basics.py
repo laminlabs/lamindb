@@ -27,6 +27,7 @@ from lamindb.core.loaders import load_fcs, load_to_memory, load_tsv
 from lamindb.core.storage.paths import (
     AUTO_KEY_PREFIX,
     _cache_key_from_artifact_storage,
+    _replace_cache,
     auto_storage_key_from_artifact_uid,
     check_path_is_child_of_root,
     delete_storage,
@@ -1006,8 +1007,6 @@ def test_internal_shared_path_revision_is_allowed(tmp_path):
 
 
 def test_replace_cache_moves_pending_bytes_onto_the_key(tmp_path):
-    from lamindb.models.save import _replace_cache
-
     source = tmp_path / "uid.parquet"
     dest = tmp_path / "key" / "data.parquet"
     dest.parent.mkdir()

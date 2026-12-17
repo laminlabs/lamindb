@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import shutil
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 import fsspec
@@ -220,3 +222,24 @@ def delete_storage(
     else:
         return "did-not-delete"
     return None
+
+
+def _replace_cache(source: UPath, dest: UPath) -> None:
+    """Move a version-specific cache onto the virtual-key path."""
+    if source == dest or not source.exists():
+        return
+    if dest.exists():
+        if dest.is_dir():
+            shutil.rmtree(dest)
+        else:
+            dest.unlink()
+    else:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    source.replace(dest)
+    mts = datetime.now().timestamp() + 1.0
+    if dest.is_dir():
+        for file in dest.rglob("*"):
+            if file.is_file():
+                os.utime(file, times=(mts, mts))
+    else:
+        os.utime(dest, times=(mts, mts))

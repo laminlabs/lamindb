@@ -2565,6 +2565,28 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             return False
         return self.path.exists()
 
+    def _install_virtual_key_cache(self, using: str | None) -> None:
+        """Publish the pending cache at the virtual key after the version is latest."""
+        if not (getattr(self, "_key_is_virtual", False) and self.key is not None):
+            return
+        from ..core.storage import paths
+
+        storage_key = paths.auto_storage_key_from_artifact(self)
+        storage_path, storage_settings = paths.attempt_accessing_path(
+            self, storage_key, using=using
+        )
+        if isinstance(storage_path, LocalPathClasses):
+            return
+        paths._replace_cache(
+            storage_settings.cloud_to_local_no_update(storage_path),
+            storage_settings.cloud_to_local_no_update(
+                storage_path,
+                cache_key=paths._cache_key_from_artifact_storage(
+                    self, storage_settings
+                ),
+            ),
+        )
+
     def _finish_artifact_storage(self, **kwargs) -> None:
         """Clear `so` and publish this version.
 
@@ -2575,8 +2597,6 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         A version that is still uploading does not count, because its `so` is set.
         """
         from django.db import transaction
-
-        from .save import _install_virtual_key_cache
 
         using = kwargs.get("using", None)
         revises = getattr(self, "_revises", None)
@@ -2615,7 +2635,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             self.is_latest = not newer_is_published
             super().save(**kwargs)
         if self.is_latest:
-            _install_virtual_key_cache(self, using)
+            self._install_virtual_key_cache(using)
 
     @property
     @deprecated("schemas")

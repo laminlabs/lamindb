@@ -433,50 +433,6 @@ def copy_or_move_to_cache(
         os.utime(cache_path, times=(mts, mts))
 
 
-def _replace_cache(source: UPath, dest: UPath) -> None:
-    """Move a version-specific cache onto the virtual-key path."""
-    if source == dest or not source.exists():
-        return
-    if dest.exists():
-        if dest.is_dir():
-            shutil.rmtree(dest)
-        else:
-            dest.unlink()
-    else:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-    source.replace(dest)
-    mts = datetime.now().timestamp() + 1.0
-    if dest.is_dir():
-        for file in dest.rglob("*"):
-            if file.is_file():
-                os.utime(file, times=(mts, mts))
-    else:
-        os.utime(dest, times=(mts, mts))
-
-
-def _install_virtual_key_cache(artifact, using: str | None) -> None:
-    """Publish the pending cache at the virtual key after the version is latest."""
-    if not (getattr(artifact, "_key_is_virtual", False) and artifact.key is not None):
-        return
-    from ..core.storage import paths
-
-    storage_key = paths.auto_storage_key_from_artifact(artifact)
-    storage_path, storage_settings = paths.attempt_accessing_path(
-        artifact, storage_key, using=using
-    )
-    if isinstance(storage_path, LocalPathClasses):
-        return
-    _replace_cache(
-        storage_settings.cloud_to_local_no_update(storage_path),
-        storage_settings.cloud_to_local_no_update(
-            storage_path,
-            cache_key=paths._cache_key_from_artifact_storage(
-                artifact, storage_settings
-            ),
-        ),
-    )
-
-
 def check_and_attempt_clearing(
     artifact: Artifact,
     raise_file_not_found_error: bool = True,
