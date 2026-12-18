@@ -489,8 +489,16 @@ def get_feature_values_through_uids(features: list[Feature]) -> dict[str, str]:
     return values_feature_uids
 
 
-def load_values_through_features(*, using: str | None = None) -> list[Feature]:
-    """Load features that store or read values through a Record field or relation."""
+def load_values_through_features(
+    *, using: str | None = None, record: Record | None = None
+) -> list[Feature]:
+    """Load features that store or read values through a Record field or relation.
+
+    When `record` has a type schema, only members of that schema are returned.
+    A record without a type schema still receives every mapping.
+    """
+    if record is not None:
+        using = record._state.db
     features: list[Feature] = []
     queryset = (
         Feature.objects.using(using)
@@ -502,7 +510,15 @@ def load_values_through_features(*, using: str | None = None) -> list[Feature]:
             features.append(feature)
         elif get_feature_values_through_source_uid(feature) is not None:
             features.append(feature)
-    return features
+    if record is None:
+        return features
+    record_type = record.type
+    schema = None if record_type is None else record_type.schema
+    if schema is None:
+        return features
+    _, schema_features = _schema_features(schema)
+    member_uids = {feature.uid for feature in schema_features}
+    return [feature for feature in features if feature.uid in member_uids]
 
 
 def _coerce_feature_value_for_record_field(
@@ -623,7 +639,7 @@ def inject_index_into_feature_dict(record: Record, dictionary: dict[str, Any]) -
         dictionary[index_feature.name] = index_value_from_record_name(
             record.name, index_feature
         )
-    features = load_values_through_features(using=record._state.db)
+    features = load_values_through_features(record=record)
     if not features:
         return
     mapped_fields = get_feature_record_field_mappings(features)
