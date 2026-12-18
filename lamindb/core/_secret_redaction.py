@@ -649,6 +649,13 @@ _VOID_HTML_TAGS = {
     "area", "base", "br", "col", "embed", "hr", "img", "input",
     "link", "meta", "source", "track", "wbr",
 }  # fmt: skip
+# Formatting tags only. Block tags separate independent text, such as a
+# command and the output that follows it.
+_INLINE_HTML_TAGS = {
+    "a", "abbr", "b", "bdi", "bdo", "cite", "code", "data", "dfn", "em", "i",
+    "kbd", "mark", "q", "s", "samp", "small", "span", "strong", "sub", "sup",
+    "time", "u", "var", "wbr",
+}  # fmt: skip
 
 
 def _redact_html(text: str, *, _secrets: set[str] | None = None) -> str:
@@ -660,33 +667,63 @@ def _redact_html(text: str, *, _secrets: set[str] | None = None) -> str:
     class Text(HTMLParser):
         def __init__(self):
             super().__init__(convert_charrefs=True)
-            self.parts = []
+            self.runs = []  # text pieces split only by inline formatting
             self.code_parts = []
             self.attributes = []
             self.code_depth = 0  # >0 inside a rendered code cell input
             self.code_spans = []  # (start, end) positions of code cell inputs
+            self._new_run = True
+
+        def _add_text(self, data):
+            if self.code_depth:
+                self.code_parts.append(data)
+                return
+            if self._new_run or not self.runs:
+                self.runs.append([data])
+                self._new_run = False
+            else:
+                self.runs[-1].append(data)
 
         def handle_data(self, data):
-            (self.code_parts if self.code_depth else self.parts).append(data)
+            self._add_text(data)
 
         def handle_starttag(self, tag, attrs):
             self.attributes.extend(value for _, value in attrs if value is not None)
+            if tag == "br" and not self.code_depth:
+                # Keep a line break inside the run so a split `password:<br>value`
+                # is still visible to the text matcher.
+                self._add_text("\n")
             if tag in _VOID_HTML_TAGS:
+                if tag not in _INLINE_HTML_TAGS and tag != "br":
+                    self._new_run = True
                 return
             if self.code_depth:
                 self.code_depth += 1
             elif "jp-InputArea-editor" in (dict(attrs).get("class") or "").split():
+                self._new_run = True
                 self.code_depth = 1
                 self.code_spans.append([self.getpos(), None])
+            elif tag not in _INLINE_HTML_TAGS:
+                self._new_run = True
 
         def handle_endtag(self, tag):
             if self.code_depth and tag not in _VOID_HTML_TAGS:
                 self.code_depth -= 1
                 if not self.code_depth:
                     self.code_spans[-1][1] = self.getpos()
+                    self._new_run = True
+                return
+            if tag not in _INLINE_HTML_TAGS and tag not in _VOID_HTML_TAGS:
+                self._new_run = True
 
         def handle_comment(self, data):
-            self.parts.append(data)
+            # Comments stay in the text check, including ones nested in a code cell.
+            self._new_run = True
+            saved = self.code_depth
+            self.code_depth = 0
+            self._add_text(data)
+            self.code_depth = saved
+            self._new_run = True
 
     parsed = Text()
     parsed.feed(text)
@@ -703,11 +740,13 @@ def _redact_html(text: str, *, _secrets: set[str] | None = None) -> str:
         markup.append(text[cursor:begin])
         cursor = end
     markup.append(text[cursor:])
-    # Check both separated and joined nodes (syntax highlighting splits tokens).
+    # Highlighting can split one token across inline tags (`<span>password=</span>`
+    # `<span>value</span>`). Join those pieces. Do not join text from different
+    # blocks: a redacted command followed by the next label or output is not a
+    # new secret, but concatenating them makes the redaction look unfinished.
     for candidate in (
         unescape("".join(markup)),
-        "".join(parsed.parts),
-        "\n".join(parsed.parts),
+        *("".join(run) for run in parsed.runs),
         *parsed.attributes,
     ):
         if redact(candidate) != candidate or any(
@@ -726,6 +765,27 @@ def _redact_html(text: str, *, _secrets: set[str] | None = None) -> str:
         raise _UnsafeRunArtifact(
             "skipping run attachment: rendered HTML contains a secret that cannot be safely removed"
         )
+    return text
+
+
+def _redact_jsonl(text: str) -> str:
+    # Scan parsed values, not the raw file. JSON escapes a newline before
+    # `APIKEY` as `\n`, and the text matcher then reads the key as `nAPIKEY`.
+    import json
+
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            value = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise _UnsafeRunArtifact(
+                "skipping run attachment: content is not valid JSONL"
+            ) from exc
+        if redact(value) != value:
+            raise _UnsafeRunArtifact(
+                "skipping run attachment: existing file contains a detected secret"
+            )
     return text
 
 
@@ -761,6 +821,8 @@ def _validate_run_artifact(path):
         text = _read_run_text(source)
         if source.suffix.lower() in {".html", ".htm"}:
             _redact_html(text)
+        elif source.suffix.lower() == ".jsonl":
+            _redact_jsonl(text)
         elif redact(text) != text:
             raise _UnsafeRunArtifact(
                 "skipping run attachment: existing file contains a detected secret"

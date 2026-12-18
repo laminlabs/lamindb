@@ -121,9 +121,45 @@ def test_redact_html_allows_safe_code_references():
     for unsafe in [
         code('api_key = "hard-coded-value"'),
         code("x = 1") + "<pre>token: printed-value</pre>",
+        '<div class="iopre"><span>apikey=</span><span>not-a-variable</span></div>',
+        "<pre>password:<br>printed-value</pre>",
     ]:
         with pytest.raises(_UnsafeRunArtifact):
             _redact_html(unsafe)
+
+
+def test_redact_html_does_not_join_text_across_blocks():
+    """A redacted shell command and the following output are separate blocks.
+
+    Joining every text node made `apikey: ***REDACTED***` run into the next
+    label, so the report was skipped even though no secret remained.
+    """
+    from lamindb.core._secret_redaction import _redact_html
+
+    html = (
+        '<div class="io">'
+        '<div class="iotag">IN</div>'
+        '<div class="iopre">"apikey": ***REDACTED***</div>'
+        '<div class="iotag">OUT</div>'
+        '<div class="iopre">handle ada\ntoken_present True</div>'
+        "</div>"
+    )
+    assert _redact_html(html) == html
+
+
+def test_validate_jsonl_ignores_escaped_newline_before_redacted_key(tmp_path):
+    """JSON `\\nAPIKEY` is a newline, not a key named nAPIKEY."""
+    from lamindb.core._secret_redaction import (
+        _UnsafeRunArtifact,
+        _validate_run_artifact,
+    )
+
+    path = tmp_path / "trace.jsonl"
+    path.write_text('{"command": "\\nAPIKEY = \\"***REDACTED***\\""}\n')
+    assert _validate_run_artifact(path) == path
+    path.write_text('{"command": "APIKEY = \\"real-secret\\""}\n')
+    with pytest.raises(_UnsafeRunArtifact, match="detected secret"):
+        _validate_run_artifact(path)
 
 
 def test_validate_run_artifact_rejects_unsafe_files(tmp_path):

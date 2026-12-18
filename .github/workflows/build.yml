@@ -165,11 +165,21 @@ jobs:
       - uses: aws-actions/configure-aws-credentials@v4
         if: ${{ matrix.group != 'cli-evolve' }}
         with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-access-key-id: ${{ secrets.OPEN_SOURCE_CI_AWS_DEV_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.OPEN_SOURCE_CI_AWS_DEV_SECRET_ACCESS_KEY }}
           aws-region: us-east-1
       - run: nox -s prepare
         if: ${{ !startsWith(matrix.group, 'unit-') && !startsWith(matrix.group, 'permissions') && matrix.group != 'minimal' && matrix.group != 'cli-evolve' }}
+      - name: login testuser2
+        if: ${{ matrix.group == 'cli' || matrix.group == 'unit-storage' }}
+        env:
+          LAMIN_API_KEY: ${{ secrets.LAMIN_API_KEY_TESTUSER2 }}
+        run: lamin login
+      - name: login testuser1
+        if: ${{ matrix.group == 'unit-pydata-sqlite' || matrix.group == 'unit-pydata-postgres' || matrix.group == 'transfer-sqlite' || matrix.group == 'transfer-postgres' || matrix.group == 'cli' || matrix.group == 'permissions' || matrix.group == 'biology' || matrix.group == 'faq' || matrix.group == 'storage' }}
+        env:
+          LAMIN_API_KEY: ${{ secrets.LAMIN_API_KEY_TESTUSER1 }}
+        run: lamin login
       - run: nox -s "test(group='${{ matrix.group }}')"
         env:
           NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
@@ -201,29 +211,18 @@ jobs:
           submodules: recursive
           fetch-depth: 0
 
-      - name: checkout lndocs
-        uses: actions/checkout@v6
-        with:
-          repository: laminlabs/lndocs
-          ssh-key: ${{ secrets.READ_LNDOCS }}
-          path: lndocs
-          ref: main
-
-      - uses: aws-actions/configure-aws-credentials@v4
-        with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: us-east-1
-
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - run: pip install "laminci@git+https://x-access-token:${{ secrets.LAMIN_BUILD_DOCS }}@github.com/laminlabs/laminci"
+      - run: pip install uv
+      - run: uv pip install --system "laminci[save-docs]@git+https://github.com/laminlabs/laminci" git+https://github.com/laminlabs/lndocs
       - run: nox -s "install_ci(group='docs')"
       - uses: actions/download-artifact@v4
       - run: nox -s clidocs
       - run: nox -s prepare
       - run: nox -s docs
+        env:
+          LAMIN_API_KEY: ${{ secrets.LAMIN_API_KEY_LAMINDB_DEV_BOT }}
       - run: rm -r ./_build/html/.doctrees # do not want to deploy with cloudflare
       - uses: cloudflare/wrangler-action@v3
         id: cloudflare
