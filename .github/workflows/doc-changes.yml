@@ -57,10 +57,16 @@ jobs:
           python-version: "3.11"
       - run: pip install "laminci[doc-changes]@git+https://x-access-token:${{ secrets.LAMIN_BUILD_DOCS }}@github.com/laminlabs/laminci"
         if: steps.pr.outputs.number != ''
-      - run: laminci doc-changes
+      - name: Update changelog
         if: steps.pr.outputs.number != ''
         env:
           repo_token: ${{ secrets.GITHUB_TOKEN }}
           docs_token: ${{ secrets.LAMIN_BUILD_DOCS }}
           changelog_file: lamin-docs/docs/changelog/soon/lamindb.md
-          GITHUB_EVENT_PATH: ${{ steps.pr.outputs.event_path }}
+          EVENT_PATH: ${{ steps.pr.outputs.event_path }}
+        run: |
+          set -euo pipefail
+          # GitHub ignores workflow overrides of GITHUB_* variables, so point
+          # laminci at the synthetic event file from inside the step.
+          export GITHUB_EVENT_PATH="$EVENT_PATH"
+          laminci doc-changes
