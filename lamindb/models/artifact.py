@@ -2866,8 +2866,6 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
     @classmethod
     def _reserve_streaming(cls, suffix: str, **kwargs) -> Artifact:
         """Insert a pending artifact and return it. No file and no hash yet."""
-        from django.db import IntegrityError
-
         overwrite_versions = kwargs.pop("overwrite_versions")
         key = kwargs.pop("key", None)
         description = kwargs.pop("description", None)

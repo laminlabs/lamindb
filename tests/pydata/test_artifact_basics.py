@@ -607,12 +607,27 @@ def test_revise_recreate_artifact(
     assert artifact_v2._storage_ongoing
     artifact.refresh_from_db()
     assert artifact.is_latest
+    # Another writer does not hold this token, so the pending row stays.
+    token = artifact_v2._upload_token
+    other_writer = "otherone"
+    artifact_v2._upload_token = other_writer
+    artifact_v2._release_reservation()
+    assert ln.Artifact.objects.filter(uid=artifact_v2.uid).exists()
+    artifact_v2._upload_token = token
     monkeypatch.setattr(save_module, "check_and_attempt_clearing", original_clear)
     with pytest.raises(RuntimeError, match="upload failed"):
         artifact_v2.save()
     assert not ln.Artifact.objects.filter(uid=artifact_v2.uid).exists()
     artifact.refresh_from_db()
     assert artifact.is_latest
+    bulk_df = df.copy()
+    bulk_df.iloc[0, 0] = 5
+    bulk = ln.Artifact.from_dataframe(
+        bulk_df, key="bulk-upload-fail.parquet", description="bulk"
+    )
+    with pytest.raises(RuntimeError, match="upload failed"):
+        ln.save([bulk])
+    assert not ln.Artifact.objects.filter(uid=bulk.uid).exists()
     monkeypatch.setattr(save_module, "upload_artifact", track_upload)
 
     # call this again
@@ -978,6 +993,12 @@ def test_second_writer_does_not_resume_an_active_upload(
         monkeypatch.setattr(
             artifact_module.Artifact, "_finish_artifact_storage", real_finish
         )
+        # A row loaded from the database does not hold the writer token.
+        with pytest.raises(ValueError, match="already in progress"):
+            stored._finish_artifact_storage()
+        stored.refresh_from_db()
+        assert stored._storage_ongoing
+        assert not stored.is_latest
         recovered = ln.Artifact.from_dataframe(
             df,
             key=key,

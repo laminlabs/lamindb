@@ -19,6 +19,7 @@ from lamindb.core.storage._polars_lazy_df import _open_polars_lazy_df, _polars_o
 from lamindb.core.storage._pyarrow_dataset import _open_pyarrow_dataset
 from lamindb.core.storage._zarr import load_zarr
 from lamindb.core.storage.objects import infer_suffix, write_to_disk
+from lamindb.errors import FieldValidationError, IntegrityError
 from packaging import version
 
 
@@ -286,6 +287,24 @@ def test_from_lazy():
         ln.Artifact.from_lazy(
             suffix=".zarr", overwrite_versions=True, key="mydata.h5ad"
         )
+    bad_kwargs = ln.Artifact.from_lazy(
+        suffix=".zarr",
+        overwrite_versions=True,
+        key="mydata.zarr",
+        bogus=True,
+    )
+    with pytest.raises(FieldValidationError, match="Unknown arguments"):
+        assert bad_kwargs.path
+
+    # Nothing was written, so save aborts and drops the reserved row.
+    missing = ln.Artifact.from_lazy(
+        suffix=".zarr", overwrite_versions=True, key="missing.zarr"
+    )
+    assert missing.path.as_posix()
+    missing_uid = missing._artifact.uid
+    with pytest.raises(FileNotFoundError):
+        missing.save()
+    assert not ln.Artifact.objects.filter(uid=missing_uid).exists()
 
     lazy = ln.Artifact.from_lazy(
         suffix=".zarr", overwrite_versions=True, key="mydata.zarr"
@@ -307,6 +326,29 @@ def test_from_lazy():
     path_str = artifact.path.as_posix()
     assert ".lamindb" in path_str
     assert artifact.uid[:16] in path_str
+
+    # The same key reserves the next version. Saving with no store aborts it.
+    lazy_v2 = ln.Artifact.from_lazy(
+        suffix=".zarr", overwrite_versions=True, key="mydata.zarr"
+    )
+    assert lazy_v2.path.as_posix()
+    reserved_v2 = lazy_v2._artifact
+    assert reserved_v2.stem_uid == artifact.stem_uid
+    assert reserved_v2.uid != artifact.uid
+    assert not reserved_v2.is_latest
+    # Versions share this path, so drop the pending row and leave the store.
+    reserved_v2._release_reservation()
+    assert not ln.Artifact.objects.filter(uid=reserved_v2.uid).exists()
+    artifact.refresh_from_db()
+    assert artifact.is_latest
+
+    ln.Artifact.objects.filter(uid=artifact.uid).update(is_latest=False)
+    no_latest = ln.Artifact.from_lazy(
+        suffix=".zarr", overwrite_versions=True, key="mydata.zarr"
+    )
+    with pytest.raises(IntegrityError, match="none has"):
+        assert no_latest.path
+    ln.Artifact.objects.filter(uid=artifact.uid).update(is_latest=True)
 
     access = artifact.open()
     assert access.storage["test"][...] == "test"
