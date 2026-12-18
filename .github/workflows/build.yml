@@ -168,6 +168,16 @@ jobs:
           aws-region: us-east-1
       - run: nox -s prepare
         if: ${{ !startsWith(matrix.group, 'unit-') && !startsWith(matrix.group, 'permissions') && matrix.group != 'minimal' && matrix.group != 'cli-evolve' }}
+      - name: login testuser2
+        if: ${{ matrix.group == 'cli' || matrix.group == 'unit-storage' }}
+        env:
+          LAMIN_API_KEY: ${{ secrets.LAMIN_API_KEY_TESTUSER2 }}
+        run: lamin login
+      - name: login testuser1
+        if: ${{ matrix.group == 'unit-pydata-sqlite' || matrix.group == 'unit-pydata-postgres' || matrix.group == 'transfer-sqlite' || matrix.group == 'transfer-postgres' || matrix.group == 'cli' || matrix.group == 'permissions' || matrix.group == 'biology' || matrix.group == 'faq' || matrix.group == 'storage' }}
+        env:
+          LAMIN_API_KEY: ${{ secrets.LAMIN_API_KEY_TESTUSER1 }}
+        run: lamin login
       - run: nox -s "test(group='${{ matrix.group }}')"
         env:
           NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
