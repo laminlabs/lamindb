@@ -1,24 +1,67 @@
 name: doc-changes
 
 on:
-  pull_request_target:
+  push:
     branches:
       - main
       - release
-    types:
-      - closed
+
+permissions:
+  contents: read
+  pull-requests: read
 
 jobs:
   doc-changes:
     runs-on: ubuntu-latest
     steps:
+      - name: Resolve merged pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          number=""
+          for attempt in 1 2 3 4 5; do
+            number="$(
+              gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" \
+                | jq -r --arg branch "$BRANCH" --arg sha "$GITHUB_SHA" '
+                    [
+                      .[]
+                      | select(
+                          .merged_at != null
+                          and .base.ref == $branch
+                          and .merge_commit_sha == $sha
+                        )
+                    ]
+                    | .[0].number // empty
+                  '
+            )"
+            if [ -n "$number" ]; then
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "$number" ]; then
+            echo "No merged pull request for ${GITHUB_SHA} on ${BRANCH}; skipping changelog update."
+            exit 0
+          fi
+          event_path="${RUNNER_TEMP}/doc-changes-event.json"
+          printf '{"number": %s}\n' "$number" > "$event_path"
+          echo "number=${number}" >> "$GITHUB_OUTPUT"
+          echo "event_path=${event_path}" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
+        if: steps.pr.outputs.number != ''
       - uses: actions/setup-python@v5
+        if: steps.pr.outputs.number != ''
         with:
           python-version: "3.11"
       - run: pip install "laminci[doc-changes]@git+https://x-access-token:${{ secrets.LAMIN_BUILD_DOCS }}@github.com/laminlabs/laminci"
+        if: steps.pr.outputs.number != ''
       - run: laminci doc-changes
+        if: steps.pr.outputs.number != ''
         env:
           repo_token: ${{ secrets.GITHUB_TOKEN }}
           docs_token: ${{ secrets.LAMIN_BUILD_DOCS }}
           changelog_file: lamin-docs/docs/changelog/soon/lamindb.md
+          GITHUB_EVENT_PATH: ${{ steps.pr.outputs.event_path }}
