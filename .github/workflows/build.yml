@@ -201,29 +201,18 @@ jobs:
           submodules: recursive
           fetch-depth: 0
 
-      - name: checkout lndocs
-        uses: actions/checkout@v6
-        with:
-          repository: laminlabs/lndocs
-          ssh-key: ${{ secrets.READ_LNDOCS }}
-          path: lndocs
-          ref: main
-
-      - uses: aws-actions/configure-aws-credentials@v4
-        with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: us-east-1
-
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - run: pip install "laminci@git+https://x-access-token:${{ secrets.LAMIN_BUILD_DOCS }}@github.com/laminlabs/laminci"
+      - run: pip install uv
+      - run: uv pip install --system "laminci[save-docs]@git+https://github.com/laminlabs/laminci" git+https://github.com/laminlabs/lndocs
       - run: nox -s "install_ci(group='docs')"
       - uses: actions/download-artifact@v4
       - run: nox -s clidocs
       - run: nox -s prepare
       - run: nox -s docs
+        env:
+          LAMIN_API_KEY: ${{ secrets.LAMIN_API_KEY_LAMINDB_DEV_BOT }}
       - run: rm -r ./_build/html/.doctrees # do not want to deploy with cloudflare
       - uses: cloudflare/wrangler-action@v3
         id: cloudflare
