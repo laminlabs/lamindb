@@ -495,6 +495,7 @@ class Schema(SQLRecord, HasType, CanCurate, TracksRun, TracksUpdates):
         coerce: `bool | None = None` When `True`, coerces every column and the index during validation,
             including features that leave `coerce` unset. See :attr:`~lamindb.Schema.coerce`.
         n_members: `int | None = None` A manual way of specifying the number of features in the schema. Is inferred from `features` if passed.
+        skip_hash_lookup: `bool = False` Skip the hash lookup so that a new schema is created even if a schema with the same hash already exists.
         branch: `Branch | None = None` A branch. If `None`, uses the current branch.
         space: `Space | None = None` A space. If omitted, follows the selection order below.
 
@@ -853,7 +854,7 @@ class Schema(SQLRecord, HasType, CanCurate, TracksRun, TracksUpdates):
         ordered_set: bool = False,
         coerce: bool | None = None,
         n_members: int | None = None,
-        lookup: bool = True,
+        skip_hash_lookup: bool = False,
         branch: Branch | None = None,
         space: Space | None = None,
     ): ...
@@ -904,7 +905,7 @@ class Schema(SQLRecord, HasType, CanCurate, TracksRun, TracksUpdates):
         using: str | None = kwargs.pop("using", None)
         # Validation already holds the feature objects. Skip the hash lookup that
         # would reload an equivalent saved schema and its members.
-        lookup: bool = kwargs.pop("lookup", True)
+        skip_hash_lookup: bool = kwargs.pop("skip_hash_lookup", False)
         if "n" in kwargs:
             warnings.warn(
                 "`n` argument was renamed to `n_members` and will be removed in a future release.",
@@ -957,7 +958,7 @@ class Schema(SQLRecord, HasType, CanCurate, TracksRun, TracksUpdates):
             raise InvalidArgument(
                 "Please pass features or slots or itype or set is_type=True"
             )
-        if lookup and not is_type:
+        if not skip_hash_lookup and not is_type:
             matching_schemas = Schema.objects.using(using).filter(
                 ~Q(branch_id=-1),
                 hash=validated_kwargs["hash"],

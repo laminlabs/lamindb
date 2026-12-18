@@ -826,22 +826,32 @@ def test_feature_predicate_is_null():
     perturbation_type.delete(permanent=True)
 
 
-def test_features_add_with_schema():
+@pytest.mark.parametrize("itype", [ln.Feature, ln.Feature.uid])
+def test_features_add_with_schema(itype):
     df = mini_immuno.get_dataset1(otype="DataFrame")
     artifact = ln.Artifact.from_dataframe(df, description="test dataset").save()
 
     species = ln.Feature(name="species", dtype="str").save()
     split = ln.Feature(name="split", dtype="str").save()
-    schema = ln.Schema([species, split]).save()
+    schema = ln.Schema([species, split], itype=itype).save()
+
+    def key(feature):
+        return feature.uid if itype is ln.Feature.uid else feature.name
 
     with pytest.raises(ln.errors.ValidationError) as e:
         artifact.features.add_values({"doesnot": "exist"}, schema=schema)
-    assert "column 'split' not in dataframe" in str(e.value)
+    assert f"column '{key(split)}' not in dataframe" in str(e.value)
 
-    artifact.features.add_values({"species": "bird", "split": "train"}, schema=schema)
+    artifact.features.add_values(
+        {key(species): "bird", key(split): "train"}, schema=schema
+    )
+    artifact.schema = schema
     artifact.save()
 
-    assert artifact.features.get_values() == {"species": "bird", "split": "train"}
+    assert artifact.features.get_values() == {
+        key(species): "bird",
+        key(split): "train",
+    }
 
     artifact.delete(permanent=True)
     schema.delete(permanent=True)

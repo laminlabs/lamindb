@@ -2337,10 +2337,11 @@ class _NotionSyncer:
             "str": ("str", str),
             "string": ("str", str),
             "url": ("url", "url"),
-            "datetime": ("datetime[UTC]", datetime),
-            "datetime[utc]": ("datetime[UTC]", datetime),
-            "datetime64[ns, utc]": ("datetime[UTC]", datetime),
-            "date": ("datetime[UTC]", datetime),
+            # Python datetime serializes to "datetime", not "datetime[UTC]".
+            "datetime": ("datetime[UTC]", "datetime[UTC]"),
+            "datetime[utc]": ("datetime[UTC]", "datetime[UTC]"),
+            "datetime64[ns, utc]": ("datetime[UTC]", "datetime[UTC]"),
+            "date": ("datetime[UTC]", "datetime[UTC]"),
         }
         return mapping.get(normalized)
 
@@ -2874,7 +2875,9 @@ class _NotionSyncer:
         if notion_type == "date":
             return date
         if notion_type in {"created_time", "last_edited_time"}:
-            return datetime
+            # serialize_dtype(datetime) is "datetime". values_through on
+            # Record.created_at / Record.updated_at requires "datetime[UTC]".
+            return "datetime[UTC]"
         if notion_type in {"created_by", "last_edited_by"}:
             return ln.User
         if notion_type == "people":

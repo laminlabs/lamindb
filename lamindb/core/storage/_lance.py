@@ -359,16 +359,18 @@ def write_lance_table(data: Any, filepath: Path | str, **kwargs: Any) -> None:
 class LanceAccessor:
     """Read and revise a `.lance` artifact.
 
-    Reached through :attr:`~lamindb.Artifact.lance`. :meth:`open` returns the
-    LanceDB table at the version pinned on that artifact. :meth:`add` and
-    :meth:`add_columns` write to the table and save a new artifact version.
-    The artifact you called them on stays pinned to the Lance version from
-    before the write.
+    Reached through :attr:`~lamindb.core.storage.ViaAccessor.lance`. :meth:`open`
+    returns the LanceDB table at the version pinned on that artifact.
+    :meth:`add` and :meth:`add_columns` write to the table and save a new
+    artifact version. The artifact you called them on stays pinned to the Lance
+    version from before the write.
+
+    Guide: :doc:`arrays`.
     """
 
     def __init__(self, artifact: Artifact) -> None:
         if artifact.suffix != ".lance":
-            raise ValueError("artifact.lance expects a .lance artifact.")
+            raise ValueError("artifact.via.lance expects a .lance artifact.")
         self._artifact = artifact
 
     def __repr__(self) -> str:
@@ -412,7 +414,7 @@ class LanceAccessor:
         Calls `LanceTable.add(data, mode="append")` on this artifact's
         directory, then registers a new artifact version of that same directory.
         The previous version stays pinned to the Lance version from before the
-        append. `lance.open()` checks out that version.
+        append. `artifact.via.lance.open()` checks out that version.
 
         The directory is shared across these artifact versions, as with a
         `.tiledbsoma` store. `from_dataframe()` still writes a new directory.
@@ -428,9 +430,9 @@ class LanceAccessor:
 
             Append rows and keep the previous Lance version readable::
 
-                revised = artifact.lance.add(new_rows)
-                artifact.lance.open().count_rows()
-                revised.lance.open().count_rows()
+                revised = artifact.via.lance.add(new_rows)
+                artifact.via.lance.open().count_rows()
+                revised.via.lance.open().count_rows()
         """
 
         def append_rows(table: LanceTable) -> None:
@@ -467,7 +469,7 @@ class LanceAccessor:
 
             Add a column computed from existing rows::
 
-                revised = artifact.lance.add_columns({"score": "n_genes * 2"})
+                revised = artifact.via.lance.add_columns({"score": "n_genes * 2"})
         """
 
         def append_columns(table: LanceTable) -> None:
