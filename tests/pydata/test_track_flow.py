@@ -7,6 +7,7 @@ from typing import Literal
 import lamindb as ln
 import pandas as pd
 import pytest
+from botocore.exceptions import NoCredentialsError
 from lamindb.errors import InvalidArgument
 
 
@@ -341,8 +342,13 @@ def test_flow_exception_uploads_run_report():
             transform.delete(permanent=True)
 
 
-@pytest.fixture
-def denied_run_log_uploads(monkeypatch: pytest.MonkeyPatch):
+@pytest.fixture(
+    params=[PermissionError("Access Denied"), NoCredentialsError()],
+    ids=["permission-error", "no-credentials"],
+)
+def denied_run_log_uploads(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+):
     import lamindb_setup as ln_setup
     from lamindb.core.storage import paths
 
@@ -352,7 +358,7 @@ def denied_run_log_uploads(monkeypatch: pytest.MonkeyPatch):
     def deny_run_log_upload(local_path, storage_path, *args, **kwargs):
         if Path(local_path).name.startswith("run_logs_"):
             denied.append(Path(local_path).name)
-            raise PermissionError("Access Denied")
+            raise request.param
         return store_file_or_folder(local_path, storage_path, *args, **kwargs)
 
     monkeypatch.setattr(paths, "store_file_or_folder", deny_run_log_upload)

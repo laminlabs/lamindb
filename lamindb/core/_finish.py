@@ -109,10 +109,12 @@ def save_run_logs(run: Run, save_run: bool = False) -> None:
             artifact = _save_run_artifact(
                 logs_path, description=f"log streams of run {run.uid}", space=run.space
             )
-        except OSError as exc:
-            # Run logs are captured automatically, so a storage failure must not
-            # fail the run they describe; the run is saved without a report.
-            logger.warning(f"could not save run logs for run {run.uid}: {exc}")
+        except Exception as exc:
+            # Run logs are captured automatically, so failing to save them must not
+            # fail the run they describe; the run is saved without new logs.
+            logger.warning(
+                f"could not save run logs for run {run.uid}: {type(exc).__name__}: {exc}"
+            )
             artifact = None
         if artifact is not None:
             run.report = artifact
