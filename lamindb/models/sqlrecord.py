@@ -1663,8 +1663,6 @@ class BaseSQLRecord(models.Model, metaclass=Registry):
             # TODO: refactor to use _TRACK_FIELDS
             check_name_change(self)
             try:
-                if get_registry_name(self) == "Artifact":
-                    self._reject_shared_storage_path()
                 # save versioned record in presence of self._revises
                 if isinstance(self, IsVersioned) and self._revises is not None:
                     revises = self._revises

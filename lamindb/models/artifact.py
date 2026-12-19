@@ -2478,9 +2478,6 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         )
 
         super().__init__(**kwargs)
-        # Internal writers such as the AnnData accessor version a shared store
-        # on purpose. A public `revises` of a folder still raises.
-        self._allow_shared_path_version = _is_internal_call
         if validated_features is not None:
             self._external_features = validated_features
         # `from_lance()` and `from_dataframe()` also pin this. Doing it here
@@ -2536,9 +2533,6 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             return False
         return "so" in self._aux
 
-    # Stores that keep their own history may share one directory across versions.
-    _VERSIONED_SHARED_PATH_SUFFIXES = frozenset({".lance", ".tiledbsoma"})
-
     def _reassign_colliding_artifact_uid(self, error: BaseException) -> bool:
         """Give a new version its own uid when another writer took the one it chose.
 
@@ -2568,27 +2562,6 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         self.pk = None
         logger.warning(f"artifact uid {old_uid} already exists; saving as {self.uid}")
         return True
-
-    def _reject_shared_storage_path(self) -> None:
-        """Refuse a new version that would overwrite the current version's files."""
-        if not self._state.adding or not self._overwrite_versions:
-            return
-        if getattr(self, "_allow_shared_path_version", False):
-            return
-        if self.suffix in self._VERSIONED_SHARED_PATH_SUFFIXES:
-            return
-        family = self.__class__.objects.filter(uid__startswith=self.stem_uid)
-        if not family.exists():
-            return
-        # Same bytes are the existing artifact, not a new version that overwrites it.
-        if self.hash is not None and family.filter(hash=self.hash).exists():
-            return
-        raise ValueError(
-            "Cannot create a new version of an artifact that shares one storage path. "
-            "The write would replace files while an older version is still latest. "
-            "Use a versioned store such as Lance or icechunk, "
-            "or store each version as its own file."
-        )
 
     def _defer_artifact_version_publication(self) -> bool:
         """Leave the current head as latest while this upload still has `so` set.
@@ -2919,8 +2892,6 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             _overwrite_versions=overwrite_versions,
             revises=revises,
         )
-        # from_lazy versions a store on purpose, the same as an internal writer.
-        artifact._allow_shared_path_version = True
         artifact._reserve()
         return artifact
 

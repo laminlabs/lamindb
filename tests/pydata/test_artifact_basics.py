@@ -1024,17 +1024,16 @@ def test_second_writer_does_not_resume_an_active_upload(
             record.delete(permanent=True)
 
 
-def test_internal_shared_path_revision_is_allowed(tmp_path):
+def test_shared_path_revision_overwrites_the_store(tmp_path):
     folder = tmp_path / "store"
     folder.mkdir()
     (folder / "a.txt").write_text("v1")
     first = ln.Artifact(folder, key="store", description="v1").save()
     try:
         (folder / "a.txt").write_text("v2")
-        with pytest.raises(ValueError, match="shares one storage path"):
-            ln.Artifact(folder, description="v2", revises=first).save()
-        revised = ln.Artifact(folder, revises=first, _is_internal_call=True).save()
+        revised = ln.Artifact(folder, description="v2", revises=first).save()
         assert revised.stem_uid == first.stem_uid
+        assert revised.path == first.path
         assert revised.is_latest
         first.refresh_from_db()
         assert not first.is_latest

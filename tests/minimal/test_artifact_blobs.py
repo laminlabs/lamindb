@@ -722,20 +722,18 @@ def test_create_from_path_folder(get_test_filepaths, key):
     assert artifact3.hash != hash_test_dir
     assert artifact3._state.adding
     assert artifact3.description is None
+    assert artifact3.path.exists()
+    artifact3.save()
+
+    # Versions share one directory, so the new version overwrites that store.
     assert artifact3._single_path_across_versions
-    with pytest.raises(ValueError, match="shares one storage path"):
-        artifact3.save()
-    artifact1.refresh_from_db()
-    assert artifact1.is_latest
+    assert artifact1._single_path_across_versions
+    assert artifact3.path == artifact1.path
     test_filepath_added.unlink()
 
     # delete the artifact
-    seen = set()
-    for record in (artifact1, artifact2):
-        if record.pk is None or record.pk in seen:
-            continue
-        seen.add(record.pk)
-        record.delete(permanent=True, storage=False)
+    artifact2.delete(permanent=True, storage=False)
+    artifact3.delete(permanent=True, storage=False)
 
 
 def test_create_from_path_overwrite_versions_false(get_test_filepaths):
