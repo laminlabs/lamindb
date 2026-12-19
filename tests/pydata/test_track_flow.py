@@ -7,6 +7,7 @@ from typing import Literal
 import lamindb as ln
 import pandas as pd
 import pytest
+from botocore.exceptions import NoCredentialsError
 from lamindb.errors import InvalidArgument
 
 
@@ -339,6 +340,123 @@ def test_flow_exception_uploads_run_report():
             report.delete(permanent=True)
         if transform is not None:
             transform.delete(permanent=True)
+
+
+@pytest.fixture(
+    params=[PermissionError("Access Denied"), NoCredentialsError()],
+    ids=["permission-error", "no-credentials"],
+)
+def denied_run_log_uploads(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+):
+    import lamindb_setup as ln_setup
+    from lamindb.core.storage import paths
+
+    store_file_or_folder = paths.store_file_or_folder
+    denied: list[str] = []
+
+    def deny_run_log_upload(local_path, storage_path, *args, **kwargs):
+        if Path(local_path).name.startswith("run_logs_"):
+            denied.append(Path(local_path).name)
+            raise request.param
+        return store_file_or_folder(local_path, storage_path, *args, **kwargs)
+
+    monkeypatch.setattr(paths, "store_file_or_folder", deny_run_log_upload)
+    yield denied
+    ln.context._run = None
+    for name in denied:
+        # a failed upload leaves the log file in the cache
+        (ln_setup.settings.cache_dir / name).unlink(missing_ok=True)
+        run_uid = name.removeprefix("run_logs_").removesuffix(".txt")
+        run = ln.Run.filter(uid=run_uid).one_or_none()
+        if run is not None:
+            run.delete(permanent=True)
+            run.transform.delete(permanent=True)
+
+
+def test_flow_returns_result_when_run_log_upload_fails(
+    denied_run_log_uploads: list[str],
+):
+    run_uid: str | None = None
+
+    @ln.flow(global_run="clear")
+    def succeeding_flow() -> int:
+        nonlocal run_uid
+        assert ln.context.run is not None
+        run_uid = ln.context.run.uid
+        print("flow output")
+        return 42
+
+    assert succeeding_flow() == 42
+
+    assert denied_run_log_uploads == [f"run_logs_{run_uid}.txt"]
+    run = ln.Run.get(uid=run_uid)
+    assert run.status == "completed"
+    assert run.report is None
+
+
+def test_failing_flow_saves_errored_run_when_run_log_upload_fails(
+    denied_run_log_uploads: list[str],
+):
+    run_uid: str | None = None
+
+    @ln.flow(global_run="clear")
+    def failing_flow() -> None:
+        nonlocal run_uid
+        assert ln.context.run is not None
+        run_uid = ln.context.run.uid
+        raise ValueError("flow failed")
+
+    with pytest.raises(ValueError, match="flow failed"):
+        failing_flow()
+
+    assert denied_run_log_uploads == [f"run_logs_{run_uid}.txt"]
+    run = ln.Run.get(uid=run_uid)
+    assert run.status == "errored"
+    assert run.finished_at is not None
+    assert run.report is None
+
+
+def test_flow_in_transaction_keeps_caller_writes_when_run_log_row_fails():
+    import lamindb_setup as ln_setup
+    from django.db import transaction
+    from django.db.models.signals import pre_save
+
+    def violate_run_log_uid(sender, instance, **kwargs):
+        if (instance.description or "").startswith("log streams of run "):
+            instance.uid = None
+
+    pre_save.connect(violate_run_log_uid, sender=ln.Artifact)
+    run_uid: str | None = None
+    try:
+        with transaction.atomic():
+            ln.Record(name="run-log-savepoint-sentinel").save()
+
+            @ln.flow(global_run="clear")
+            def succeeding_flow() -> int:
+                nonlocal run_uid
+                assert ln.context.run is not None
+                run_uid = ln.context.run.uid
+                return 42
+
+            assert succeeding_flow() == 42
+
+        assert ln.Record.filter(name="run-log-savepoint-sentinel").exists()
+        run = ln.Run.get(uid=run_uid)
+        assert run.status == "completed"
+        assert run.report is None
+    finally:
+        pre_save.disconnect(violate_run_log_uid, sender=ln.Artifact)
+        ln.context._run = None
+        ln.Record.filter(name="run-log-savepoint-sentinel").delete(permanent=True)
+        if run_uid is not None:
+            (ln_setup.settings.cache_dir / f"run_logs_{run_uid}.txt").unlink(
+                missing_ok=True
+            )
+            run = ln.Run.filter(uid=run_uid).one_or_none()
+            if run is not None:
+                run.delete(permanent=True)
+                run.transform.delete(permanent=True)
 
 
 def test_flow_annotation_mismatch_skips_param():
