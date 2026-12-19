@@ -1543,6 +1543,12 @@ def _scan_dataframe_file(data: UPath) -> PolarsLazyFrame | None:
         return None
 
 
+def _require_key_run_or_description(key, description, run) -> None:
+    """An artifact needs a key, a run, or a description."""
+    if key is None and description is None and run is None:
+        raise ValueError("Pass one of key, run or description as a parameter")
+
+
 class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
     """Files and folders.
 
@@ -2467,12 +2473,9 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         kwargs["_refresh_revises_if_stale"] = refresh_revises_if_stale
         # this check needs to come down here because key might be populated from an
         # existing file path during get_artifact_kwargs_from_data()
-        if (
-            kwargs["key"] is None
-            and kwargs["description"] is None
-            and kwargs["run"] is None
-        ):
-            raise ValueError("Pass one of key, run or description as a parameter")
+        _require_key_run_or_description(
+            kwargs["key"], kwargs["description"], kwargs["run"]
+        )
 
         super().__init__(**kwargs)
         # Internal writers such as the AnnData accessor version a shared store
@@ -2881,8 +2884,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             raise FieldValidationError(
                 f"Unknown arguments for a lazy artifact: {names}"
             )
-        if key is None and description is None and run is None:
-            raise ValueError("Pass one of key, run or description as a parameter")
+        _require_key_run_or_description(key, description, run)
         revises = None
         if key is not None:
             family = cls.objects.filter(key=key, storage=storage).exclude(branch_id=-1)
