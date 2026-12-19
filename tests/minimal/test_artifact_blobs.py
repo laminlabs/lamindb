@@ -625,7 +625,7 @@ def test_stats_dedups_by_hash(tmp_path):
     "size, legacy_hash_type",
     [(3, "md5"), (60 * 1024**2, "sha1-fl")],
 )
-def test_finds_and_updates_legacy_hash(tmp_path, size, legacy_hash_type):
+def test_finds_legacy_hash(tmp_path, size, legacy_hash_type):
     from lamindb_setup.core.hashing import hash_file, hash_file_first_last_50MB
 
     # earlier versions saved "md5" up to 50 MiB and "sha1-fl" above
@@ -639,14 +639,15 @@ def test_finds_and_updates_legacy_hash(tmp_path, size, legacy_hash_type):
     stats = {"size": size, "hash": legacy_hash, "hash_type": legacy_hash_type}
     artifact_1 = ln.Artifact(filepath, key="uploads/file.bin", _stats=stats).save()
 
+    _, hash, hash_type = hash_file(filepath)
+    assert hash_type == "blake3"
+    assert hash != legacy_hash
     artifact_2 = ln.Artifact(filepath, key="uploads/file.bin")
     assert not artifact_2._state.adding
     assert artifact_2.id == artifact_1.id
-    _, hash, hash_type = hash_file(filepath)
-    assert hash_type == "blake3"
-    assert (artifact_2.hash, artifact_2._hash_type) == (hash, hash_type)
+    # the stored hash is left as it is, an md5 can also come from an S3 ETag
     artifact_1 = ln.Artifact.get(id=artifact_1.id)
-    assert (artifact_1.hash, artifact_1._hash_type) == (hash, hash_type)
+    assert (artifact_1.hash, artifact_1._hash_type) == (legacy_hash, legacy_hash_type)
 
     artifact_1.delete(permanent=True)
 

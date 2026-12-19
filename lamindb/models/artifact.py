@@ -645,28 +645,12 @@ def get_stat_or_artifact(
         artifact_with_same_hash = (
             queryset_same_hash.filter(hash=hash).first() or queryset_same_hash.first()
         )
-        if artifact_with_same_hash.hash != hash:
-            _update_legacy_hash(artifact_with_same_hash, hash, hash_type, instance)
         logger.important(
             f"returning artifact with same hash: {artifact_with_same_hash}; to track this artifact as an input, use: ln.Artifact.get()"
         )
         return artifact_with_same_hash
     else:
         return size, hash, hash_type, n_files, previous_artifact_version
-
-
-def _update_legacy_hash(
-    artifact: Artifact, hash: str, hash_type: str, instance: str | None
-) -> None:
-    """Replace the hash of an earlier hash_file() with the full-content hash."""
-    try:
-        Artifact.objects.using(instance).filter(id=artifact.id).update(
-            hash=hash, _hash_type=hash_type
-        )
-    except Exception as e:
-        logger.warning(f"could not update the hash of {artifact}: {e}")
-        return
-    artifact.hash, artifact._hash_type = hash, hash_type
 
 
 def check_path_in_existing_storage(
