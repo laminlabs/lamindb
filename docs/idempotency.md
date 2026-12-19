@@ -105,7 +105,7 @@ artifact = ln.Artifact(filepath, key="my_fcs_file.fcs").save()
 ```
 
 ```python
-assert artifact.hash == "rCPvmZB19xs4zHZ7p_-Wrg"
+assert artifact.hash == "i-_m0uA7x3TNuNkBrMrqHw"
 assert artifact.run == ln.context.run
 assert not artifact.recreating_runs.exists()
 ```
