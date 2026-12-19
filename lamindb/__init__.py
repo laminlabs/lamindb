@@ -124,12 +124,6 @@ Developer API
 For setting up LaminDB instances, configuring your environment, and managing data migrations, see :mod:`lamindb_setup`.
 For evertyhing else, see the submodules below.
 
-.. toctree::
-   :maxdepth: 1
-   :hidden:
-
-   lamindb_setup
-
 .. autosummary::
    :toctree: .
 
@@ -140,6 +134,12 @@ For evertyhing else, see the submodules below.
    base
    core
    models
+
+.. toctree::
+   :maxdepth: 1
+   :hidden:
+
+   lamindb_setup
 
 """
 

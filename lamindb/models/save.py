@@ -146,11 +146,10 @@ def save(
         _ensure_using_connection(Artifact, using)
         with transaction.atomic():
             for record in artifacts:
-                # will switch to True after the successful upload / saving
                 if getattr(record, "_local_filepath", None) is not None and getattr(
                     record, "_to_store", False
                 ):
-                    record._storage_ongoing = True
+                    record._assign_storage_ongoing()
                 super(Artifact, record).save(using=using)
         store_artifacts(artifacts, using=using)
 
@@ -434,7 +433,6 @@ def copy_or_move_to_cache(
         os.utime(cache_path, times=(mts, mts))
 
 
-# This is also used within Artifact.save()
 def check_and_attempt_clearing(
     artifact: Artifact,
     raise_file_not_found_error: bool = True,
@@ -470,8 +468,6 @@ def store_artifacts(artifacts: Iterable[Artifact], using: str | None = None) -> 
 
     If any upload fails, subsequent artifacts are cleaned up from the DB.
     """
-    from .artifact import Artifact
-
     exception: Exception | None = None
     # because uploads might fail, we need to maintain a new list of the succeeded uploads
     stored_artifacts = []
@@ -485,16 +481,10 @@ def store_artifacts(artifacts: Iterable[Artifact], using: str | None = None) -> 
             break
 
         stored_artifacts += [artifact]
-        # update to show successful saving
-        # only update if _storage_ongoing was set to True before
-        # this should be a single transaction for the updates of all the artifacts
-        # but then it would just abort all artifacts, even those successfully stored before
-        # TODO: there should also be some kind of exception handling here
-        # but this requires refactoring
+        # Publish only after this artifact's upload has returned.
         if artifact._storage_ongoing:
-            artifact._storage_ongoing = False
-            # each .save() is a separate transaction below
-            super(Artifact, artifact).save(using=using)
+            # each publish is its own transaction, after the upload has returned
+            artifact._finish_artifact_storage(using=using)
         # if check_and_attempt_upload was successful
         # then this can have only ._clear_storagekey from .replace
         exception = check_and_attempt_clearing(
@@ -506,19 +496,10 @@ def store_artifacts(artifacts: Iterable[Artifact], using: str | None = None) -> 
         artifact.__dict__.pop("_check_run", None)
 
     if exception is not None:
-        # clean up metadata for artifacts not uploaded to storage
-        with transaction.atomic():
-            for artifact in artifacts:
-                if artifact not in stored_artifacts:
-                    artifact._delete_skip_storage(using=using)
-                    # clean up storage after failure in check_and_attempt_upload
-                    exception_clear = check_and_attempt_clearing(
-                        artifact, raise_file_not_found_error=False, using=using
-                    )
-                    if exception_clear is not None:
-                        logger.warning(
-                            f"clean up of {artifact._clear_storagekey} after the upload error failed"  # type: ignore
-                        )
+        # Clear storage before dropping the row. A failed cleanup keeps the uid.
+        for artifact in artifacts:
+            if artifact not in stored_artifacts:
+                artifact._abort_upload(using=using)
         error_message = prepare_error_message(artifacts, stored_artifacts, exception)
         # this is bad because we're losing the original traceback
         # needs to be refactored - also, the orginal error should be raised
