@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import builtins
 import re
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from time import sleep
 from typing import TYPE_CHECKING
 
 import lamindb_setup as ln_setup
+from django.db import transaction
 from lamindb_setup import logger
 from lamindb_setup.core._logger import LEVEL_TO_COLORS, LEVEL_TO_ICONS, RESET_COLOR
 from lamindb_setup.core.hashing import hash_file
@@ -105,10 +107,20 @@ def save_run_logs(run: Run, save_run: bool = False) -> None:
     if logs_path.exists():
         if run.report is not None:
             logger.important("overwriting run.report")
+        # Inside a caller's transaction, a savepoint keeps a caught database error
+        # from leaving that transaction unusable.
+        savepoint = (
+            transaction.atomic()
+            if transaction.get_connection().in_atomic_block
+            else nullcontext()
+        )
         try:
-            artifact = _save_run_artifact(
-                logs_path, description=f"log streams of run {run.uid}", space=run.space
-            )
+            with savepoint:
+                artifact = _save_run_artifact(
+                    logs_path,
+                    description=f"log streams of run {run.uid}",
+                    space=run.space,
+                )
         except Exception as exc:
             # Failing to save automatically captured run logs must not fail the run
             # they describe; the run is saved without new logs.

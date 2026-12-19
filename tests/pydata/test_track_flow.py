@@ -417,6 +417,48 @@ def test_failing_flow_saves_errored_run_when_run_log_upload_fails(
     assert run.report is None
 
 
+def test_flow_in_transaction_keeps_caller_writes_when_run_log_row_fails():
+    import lamindb_setup as ln_setup
+    from django.db import transaction
+    from django.db.models.signals import pre_save
+
+    def violate_run_log_uid(sender, instance, **kwargs):
+        if (instance.description or "").startswith("log streams of run "):
+            instance.uid = None
+
+    pre_save.connect(violate_run_log_uid, sender=ln.Artifact)
+    run_uid: str | None = None
+    try:
+        with transaction.atomic():
+            ln.Record(name="run-log-savepoint-sentinel").save()
+
+            @ln.flow(global_run="clear")
+            def succeeding_flow() -> int:
+                nonlocal run_uid
+                assert ln.context.run is not None
+                run_uid = ln.context.run.uid
+                return 42
+
+            assert succeeding_flow() == 42
+
+        assert ln.Record.filter(name="run-log-savepoint-sentinel").exists()
+        run = ln.Run.get(uid=run_uid)
+        assert run.status == "completed"
+        assert run.report is None
+    finally:
+        pre_save.disconnect(violate_run_log_uid, sender=ln.Artifact)
+        ln.context._run = None
+        ln.Record.filter(name="run-log-savepoint-sentinel").delete(permanent=True)
+        if run_uid is not None:
+            (ln_setup.settings.cache_dir / f"run_logs_{run_uid}.txt").unlink(
+                missing_ok=True
+            )
+            run = ln.Run.filter(uid=run_uid).one_or_none()
+            if run is not None:
+                run.delete(permanent=True)
+                run.transform.delete(permanent=True)
+
+
 def test_flow_annotation_mismatch_skips_param():
     run = None
     try:
