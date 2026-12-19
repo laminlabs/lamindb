@@ -110,8 +110,8 @@ def save_run_logs(run: Run, save_run: bool = False) -> None:
                 logs_path, description=f"log streams of run {run.uid}", space=run.space
             )
         except Exception as exc:
-            # Run logs are captured automatically, so failing to save them must not
-            # fail the run they describe; the run is saved without new logs.
+            # Failing to save automatically captured run logs must not fail the run
+            # they describe; the run is saved without new logs.
             logger.warning(
                 f"could not save run logs for run {run.uid}: {type(exc).__name__}: {exc}"
             )
