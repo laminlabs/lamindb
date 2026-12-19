@@ -105,9 +105,15 @@ def save_run_logs(run: Run, save_run: bool = False) -> None:
     if logs_path.exists():
         if run.report is not None:
             logger.important("overwriting run.report")
-        artifact = _save_run_artifact(
-            logs_path, description=f"log streams of run {run.uid}", space=run.space
-        )
+        try:
+            artifact = _save_run_artifact(
+                logs_path, description=f"log streams of run {run.uid}", space=run.space
+            )
+        except OSError as exc:
+            # Run logs are captured automatically, so a storage failure must not
+            # fail the run they describe; the run is saved without a report.
+            logger.warning(f"could not save run logs for run {run.uid}: {exc}")
+            artifact = None
         if artifact is not None:
             run.report = artifact
         if save_run:  # defaults to false because is slow

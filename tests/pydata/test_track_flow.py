@@ -341,6 +341,76 @@ def test_flow_exception_uploads_run_report():
             transform.delete(permanent=True)
 
 
+@pytest.fixture
+def denied_run_log_uploads(monkeypatch: pytest.MonkeyPatch):
+    import lamindb_setup as ln_setup
+    from lamindb.core.storage import paths
+
+    store_file_or_folder = paths.store_file_or_folder
+    denied: list[str] = []
+
+    def deny_run_log_upload(local_path, storage_path, *args, **kwargs):
+        if Path(local_path).name.startswith("run_logs_"):
+            denied.append(Path(local_path).name)
+            raise PermissionError("Access Denied")
+        return store_file_or_folder(local_path, storage_path, *args, **kwargs)
+
+    monkeypatch.setattr(paths, "store_file_or_folder", deny_run_log_upload)
+    yield denied
+    ln.context._run = None
+    for name in denied:
+        # a failed upload leaves the log file in the cache
+        (ln_setup.settings.cache_dir / name).unlink(missing_ok=True)
+        run_uid = name.removeprefix("run_logs_").removesuffix(".txt")
+        run = ln.Run.filter(uid=run_uid).one_or_none()
+        if run is not None:
+            run.delete(permanent=True)
+            run.transform.delete(permanent=True)
+
+
+def test_flow_returns_result_when_run_log_upload_fails(
+    denied_run_log_uploads: list[str],
+):
+    run_uid: str | None = None
+
+    @ln.flow(global_run="clear")
+    def succeeding_flow() -> int:
+        nonlocal run_uid
+        assert ln.context.run is not None
+        run_uid = ln.context.run.uid
+        print("flow output")
+        return 42
+
+    assert succeeding_flow() == 42
+
+    assert denied_run_log_uploads == [f"run_logs_{run_uid}.txt"]
+    run = ln.Run.get(uid=run_uid)
+    assert run.status == "completed"
+    assert run.report is None
+
+
+def test_failing_flow_saves_errored_run_when_run_log_upload_fails(
+    denied_run_log_uploads: list[str],
+):
+    run_uid: str | None = None
+
+    @ln.flow(global_run="clear")
+    def failing_flow() -> None:
+        nonlocal run_uid
+        assert ln.context.run is not None
+        run_uid = ln.context.run.uid
+        raise ValueError("flow failed")
+
+    with pytest.raises(ValueError, match="flow failed"):
+        failing_flow()
+
+    assert denied_run_log_uploads == [f"run_logs_{run_uid}.txt"]
+    run = ln.Run.get(uid=run_uid)
+    assert run.status == "errored"
+    assert run.finished_at is not None
+    assert run.report is None
+
+
 def test_flow_annotation_mismatch_skips_param():
     run = None
     try:
