@@ -7,6 +7,7 @@ from typing import Literal
 import lamindb as ln
 import pandas as pd
 import pytest
+from botocore.exceptions import NoCredentialsError
 from lamindb.errors import InvalidArgument
 
 
@@ -339,6 +340,97 @@ def test_flow_exception_uploads_run_report():
             report.delete(permanent=True)
         if transform is not None:
             transform.delete(permanent=True)
+
+
+def _delete_run_with_unsaved_logs(run_uid: str) -> None:
+    import lamindb_setup as ln_setup
+
+    ln.context._run = None
+    # a failed run-log save leaves the log file in the cache
+    (ln_setup.settings.cache_dir / f"run_logs_{run_uid}.txt").unlink(missing_ok=True)
+    _delete_flow_run(ln.Run.filter(uid=run_uid).one_or_none())
+
+
+@pytest.fixture
+def denied_run_log_uploads(monkeypatch: pytest.MonkeyPatch):
+    from lamindb.core.storage import paths
+
+    store_file_or_folder = paths.store_file_or_folder
+    run_uids: list[str] = []
+
+    def deny_run_log_upload(local_path, storage_path, *args, **kwargs):
+        name = Path(local_path).name
+        if name.startswith("run_logs_"):
+            run_uids.append(name.removeprefix("run_logs_").removesuffix(".txt"))
+            # storage backends raise errors outside OSError
+            raise NoCredentialsError()
+        return store_file_or_folder(local_path, storage_path, *args, **kwargs)
+
+    monkeypatch.setattr(paths, "store_file_or_folder", deny_run_log_upload)
+    yield run_uids
+    for run_uid in run_uids:
+        _delete_run_with_unsaved_logs(run_uid)
+
+
+def test_flow_returns_result_when_run_log_upload_fails(
+    denied_run_log_uploads: list[str],
+):
+    @ln.flow(global_run="clear")
+    def succeeding_flow() -> int:
+        return 42
+
+    assert succeeding_flow() == 42
+    (run_uid,) = denied_run_log_uploads
+    run = ln.Run.get(uid=run_uid)
+    assert run.status == "completed"
+    assert run.report is None
+
+
+def test_failing_flow_saves_errored_run_when_run_log_upload_fails(
+    denied_run_log_uploads: list[str],
+):
+    @ln.flow(global_run="clear")
+    def failing_flow() -> None:
+        raise ValueError("flow failed")
+
+    with pytest.raises(ValueError, match="flow failed"):
+        failing_flow()
+    (run_uid,) = denied_run_log_uploads
+    run = ln.Run.get(uid=run_uid)
+    assert run.status == "errored"
+    assert run.finished_at is not None
+    assert run.report is None
+
+
+def test_flow_in_transaction_commits_when_run_log_row_fails():
+    from django.db import transaction
+    from django.db.models.signals import pre_save
+
+    run_uids: list[str] = []
+
+    def violate_run_log_uid(sender, instance, **kwargs):
+        description = instance.description or ""
+        if description.startswith("log streams of run "):
+            run_uids.append(description.removeprefix("log streams of run "))
+            instance.uid = None
+
+    @ln.flow(global_run="clear")
+    def succeeding_flow() -> int:
+        return 42
+
+    pre_save.connect(violate_run_log_uid, sender=ln.Artifact)
+    try:
+        with transaction.atomic():
+            assert succeeding_flow() == 42
+        # the run row was written inside the caller's transaction
+        (run_uid,) = run_uids
+        run = ln.Run.get(uid=run_uid)
+        assert run.status == "completed"
+        assert run.report is None
+    finally:
+        pre_save.disconnect(violate_run_log_uid, sender=ln.Artifact)
+        for run_uid in run_uids:
+            _delete_run_with_unsaved_logs(run_uid)
 
 
 def test_flow_annotation_mismatch_skips_param():
