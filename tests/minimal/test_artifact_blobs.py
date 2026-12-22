@@ -621,6 +621,37 @@ def test_stats_dedups_by_hash(tmp_path):
     artifact_1.delete(permanent=True)
 
 
+@pytest.mark.parametrize(
+    "size, legacy_hash_type",
+    [(3, "md5"), (60 * 1024**2, "sha1-fl")],
+)
+def test_finds_legacy_hash(tmp_path, size, legacy_hash_type):
+    from lamindb_setup.core.hashing import hash_file, hash_file_first_last_50MB
+
+    # earlier versions saved "md5" up to 50 MiB and "sha1-fl" above
+    filepath = tmp_path / "file.bin"
+    with open(filepath, "wb") as f:
+        f.truncate(size)
+        f.seek(size // 2)
+        f.write(b"a")
+    _, legacy_hash, hash_type = hash_file_first_last_50MB(filepath)
+    assert hash_type == legacy_hash_type
+    stats = {"size": size, "hash": legacy_hash, "hash_type": legacy_hash_type}
+    artifact_1 = ln.Artifact(filepath, key="uploads/file.bin", _stats=stats).save()
+
+    _, hash, hash_type = hash_file(filepath)
+    assert hash_type == "blake3"
+    assert hash != legacy_hash
+    artifact_2 = ln.Artifact(filepath, key="uploads/file.bin")
+    assert not artifact_2._state.adding
+    assert artifact_2.id == artifact_1.id
+    # the stored hash is left as it is, an md5 can also come from an S3 ETag
+    artifact_1 = ln.Artifact.get(id=artifact_1.id)
+    assert (artifact_1.hash, artifact_1._hash_type) == (legacy_hash, legacy_hash_type)
+
+    artifact_1.delete(permanent=True)
+
+
 def test_stats_without_hash_creates_new_artifact(tmp_path):
     filepath = tmp_path / "nohash.txt"
     filepath.write_text("nohash")

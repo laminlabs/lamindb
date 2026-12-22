@@ -931,7 +931,7 @@ def test_run_external_script():
     # ensure that the source code is not saved as an output artifact
     assert transform.latest_run.output_artifacts.count() == 0
     assert transform.runs.count() == 1
-    assert transform.hash == "VC1oTPcaVSrzNrXUT9p4qw"
+    assert transform.hash == "qIEc51HBM-oRjhUVzmcbEg"
 
 
 @pytest.mark.parametrize("type", ["notebook", "script"])
