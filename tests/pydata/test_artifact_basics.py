@@ -23,6 +23,7 @@ from _dataset_fixtures import (  # noqa
     get_small_mdata,
     get_small_sdata,
 )
+from django.db import transaction
 from lamindb.core.loaders import load_fcs, load_to_memory, load_tsv
 from lamindb.core.storage.paths import (
     AUTO_KEY_PREFIX,
@@ -2319,3 +2320,38 @@ def test_recreating_run_for_path_in_registered_storage():
         run_2.delete(permanent=True)
         run_1.delete(permanent=True)
         transform.delete(permanent=True)
+
+
+def test_duplicate_hash_save_inside_atomic():
+    suffix = uuid4().hex[:8]
+    path = Path(f"duplicate-hash-atomic-{suffix}.txt")
+    path.write_text(f"same content {suffix}\n")
+    key = f"duplicate-hash-atomic-{suffix}.txt"
+    first = ln.Artifact(path, key=key)
+    second = ln.Artifact(path, key=key)
+    assert second.uid != first.uid
+    try:
+        with transaction.atomic():
+            first.save()
+            second.save()
+            assert second.id == first.id
+            assert second.uid == first.uid
+            assert ln.Artifact.filter(key=key).count() == 1
+    finally:
+        if first.pk is not None and not first._state.adding:
+            first.delete(permanent=True, storage=True)
+        path.unlink()
+
+
+def test_bulk_save_unique_conflict_inside_atomic():
+    name = f"bulk-conflict-atomic-{uuid4().hex[:8]}"
+    stored = ln.ULabel(name=name).save()
+    stored.delete()
+    duplicate = ln.ULabel(name=f"{name}-new")
+    duplicate.uid = stored.uid
+    try:
+        with transaction.atomic():
+            ln.save([duplicate])
+            assert ln.ULabel.objects.get(uid=stored.uid).branch_id == 1
+    finally:
+        stored.delete(permanent=True)
