@@ -88,7 +88,10 @@ from .feature import Feature, JsonValue
 from .has_parents import view_lineage
 from .query_set import QuerySet, SQLRecordList
 from .run import Run, TracksRun, TracksUpdates, User
-from .save import check_and_attempt_clearing, check_and_attempt_upload
+from .save import (
+    check_and_attempt_clearing,
+    check_and_attempt_upload,
+)
 from .schema import (
     Schema,
     external_slot_schema,
@@ -692,6 +695,7 @@ def get_artifact_kwargs_from_data(
     target_branch_id: int | None = None,
     stats: dict[str, Any] | None = None,
     _run_artifact_space_id: int | None = None,
+    recover_upload: bool = False,
 ):
     memory_rep, path, suffix, storage, use_existing_storage_key = process_data(
         provisional_uid,
@@ -756,6 +760,15 @@ def get_artifact_kwargs_from_data(
         # enable re-uploading after returning the artifact object
         # the upload is triggered by whether the privates are returned
         if existing_artifact._storage_ongoing:
+            # replace() is an explicit write of these bytes, including finishing
+            # an upload of the same content that did not complete.
+            if not recover_upload and not is_replace:
+                raise ValueError(
+                    "An upload for this artifact is already in progress. "
+                    "Retry save() on the writer that started it, or construct it "
+                    "again with recover_upload=True after that writer has stopped."
+                )
+            existing_artifact._assign_storage_ongoing(renew=True)
             privates["key"] = key
             returned_privates = privates  # re-upload necessary
         else:
@@ -1360,7 +1373,7 @@ class LazyArtifact:
     This is needed when it is desirable to stream to a `lamindb` auto-generated internal path
     and register the path as an artifact (see :class:`~lamindb.Artifact`).
 
-    This object creates a real artifact on `.save()` with the provided arguments.
+    Reading `.path` reserves the artifact. `.save()` publishes that same row.
 
     Args:
         suffix: The suffix for the auto-generated internal path
@@ -1379,6 +1392,8 @@ class LazyArtifact:
     def __init__(self, suffix: str, overwrite_versions: bool, **kwargs):
         self.kwargs = kwargs
         self.kwargs["overwrite_versions"] = overwrite_versions
+        self.suffix = suffix
+        self._artifact: Artifact | None = None
 
         if (key := kwargs.get("key")) is not None and (
             key_raw_suffix := CanonicalSuffix.extract_from_path(PurePosixPath(key))[1]
@@ -1387,21 +1402,33 @@ class LazyArtifact:
                 f"The suffix argument {suffix} and the suffix of key {key_raw_suffix} should be the same."
             )
 
-        uid = create_uid(n_full_id=20)
-        storage_key = _s().auto_storage_key_from_artifact_uid(
-            uid, suffix, single_path_across_versions=overwrite_versions
-        )
-        storepath = setup_settings.storage.root / storage_key
-
-        self._path = storepath
+    def _reserved(self) -> Artifact:
+        # The uid and storage path come from the pending row, before any write.
+        if self._artifact is None:
+            self._artifact = Artifact._reserve_streaming(self.suffix, **self.kwargs)
+        return self._artifact
 
     @property
     def path(self) -> UPath:
-        return self._path
+        return self._reserved().path
 
-    def save(self, upload: bool | None = None, **kwargs) -> Artifact:
-        artifact = Artifact(self.path, _is_internal_call=True, **self.kwargs)
-        return artifact.save(upload=upload, **kwargs)
+    def save(self, **kwargs) -> Artifact:
+        artifact = self._reserved()
+        try:
+            size, hash_value, hash_type, n_files, _ = get_stat_or_artifact(
+                artifact.path,
+                artifact.storage,
+                check_hash=False,
+            )
+        except Exception:
+            artifact._abort_upload()
+            raise
+        artifact.size = size
+        artifact.hash = hash_value
+        artifact._hash_type = hash_type
+        artifact.n_files = n_files
+        artifact._finish_artifact_storage(**kwargs)
+        return artifact
 
     def __repr__(self) -> str:  # pragma: no cover
         show_kwargs = {k: v for k, v in self.kwargs.items() if v is not None}
@@ -1514,6 +1541,12 @@ def _scan_dataframe_file(data: UPath) -> PolarsLazyFrame | None:
     except Exception as e:
         logger.warning(f"could not lazily scan {data} with Polars: {e}")
         return None
+
+
+def _require_key_run_or_description(key, description, run) -> None:
+    """An artifact needs a key, a run, or a description."""
+    if key is None and description is None and run is None:
+        raise ValueError("Pass one of key, run or description as a parameter")
 
 
 class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
@@ -2075,7 +2108,8 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         **kwargs,
     ):
         # `_aux` abbreviations:
-        # "so": storage_ongoing
+        # "so": storage ongoing. Absent when finished; while uploading, the
+        # writer's 8-character token.
         # "lv": lance version pinned for this artifact version
         # check whether we are called with db args
         if len(args) == len(self._meta.concrete_fields):
@@ -2122,6 +2156,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         # precomputed size/hash/hash_type/n_files, e.g. via API
         stats: dict[str, Any] | None = kwargs.pop("_stats", None)
         skip_check_exists = kwargs.pop("skip_check_exists", False)
+        recover_upload = kwargs.pop("recover_upload", False)
 
         if key is not None and _s().AUTO_KEY_PREFIX in key:
             raise ValueError(
@@ -2330,6 +2365,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             skip_key_revises_lookup=revises is not None,
             target_branch_id=branch.id,
             stats=stats,
+            recover_upload=recover_upload,
             _run_artifact_space_id=(
                 space.id
                 if space is not None
@@ -2437,12 +2473,9 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         kwargs["_refresh_revises_if_stale"] = refresh_revises_if_stale
         # this check needs to come down here because key might be populated from an
         # existing file path during get_artifact_kwargs_from_data()
-        if (
-            kwargs["key"] is None
-            and kwargs["description"] is None
-            and kwargs["run"] is None
-        ):
-            raise ValueError("Pass one of key, run or description as a parameter")
+        _require_key_run_or_description(
+            kwargs["key"], kwargs["description"], kwargs["run"]
+        )
 
         super().__init__(**kwargs)
         if validated_features is not None:
@@ -2490,30 +2523,215 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         - `True`: write started but not completed
         - `False`: storage completed or not yet started
 
-        In the JSON `_aux`field, `True` is represented as `{"so": 1}` and `False` as
-        an absent `"so"` key.
-        This mirrors `SQLRecordSettings.single_space`, which stores either `1`
-        or a space `uid` under `_aux["ss"]`.
+        A new artifact stays `is_latest=False` while this is `True`.
+
+        In the JSON `_aux` field, an absent `"so"` key means storage is complete.
+        While an upload is in progress, `"so"` holds that writer's 8-character
+        token.
         """
         if self._aux is None:
             return False
-        if self._aux.get("so") == 1:
-            return True
-        else:
-            return False
+        return "so" in self._aux
 
-    @_storage_ongoing.setter
-    def _storage_ongoing(self, value: bool | None) -> None:
-        if value is None or value is False:
-            if self._aux is not None and "so" in self._aux:
-                del self._aux["so"]
-                if not self._aux:
-                    self._aux = None
-        else:
-            if self._aux is None:
-                self._aux = {}
-            assert value is True
-            self._aux["so"] = 1
+    def _reassign_colliding_artifact_uid(self, error: BaseException) -> bool:
+        """Give a new version its own uid when another writer took the one it chose.
+
+        Adopting the existing row would upload this writer's bytes onto that row.
+        """
+        from django.db import IntegrityError
+        from lamindb_setup.core.base62 import increment_base62
+
+        from ._is_versioned import max_version_uid_in_family
+        from .sqlrecord import parse_violated_field_from_error_message
+
+        if not isinstance(error, IntegrityError):
+            return False
+        if not self._state.adding or not self._storage_ongoing:
+            return False
+        if parse_violated_field_from_error_message(str(error)) != ["uid"]:
+            return False
+        retries = getattr(self, "_uid_collision_retries", 0)
+        if retries >= 5:
+            raise ValueError(
+                f"artifact uid {self.uid} already exists and could not be reassigned"
+            )
+        self._uid_collision_retries = retries + 1
+        old_uid = self.uid
+        max_uid = max_version_uid_in_family(self) or old_uid
+        self.uid = self.stem_uid + increment_base62(max_uid[-4:])
+        self.pk = None
+        logger.warning(f"artifact uid {old_uid} already exists; saving as {self.uid}")
+        return True
+
+    def _defer_artifact_version_publication(self) -> bool:
+        """Leave the current head as latest while this upload still has `so` set.
+
+        A new version is inserted with `is_latest=False`. Publication runs when
+        `so` is removed: this row becomes latest unless a newer version in the
+        family has already finished. Newer means a higher 4-character base62
+        suffix on the uid.
+        A version that is still uploading does not count, because its `so` is set.
+        """
+        if not self._storage_ongoing:
+            return False
+        # A new version stays unpublished until `so` is cleared.
+        if self._state.adding:
+            self.is_latest = False
+            return True
+        # Retry of a version inserted as not-latest. The head stays put.
+        return not self.is_latest
+
+    def _assign_storage_ongoing(self, *, renew: bool = False) -> None:
+        """Write this upload's token into `so`.
+
+        A new row gets a fresh token. A retry keeps the token already stored.
+        `renew` replaces it when another writer takes over a stopped upload.
+        `_upload_token` stays on this object, so a row loaded from the database
+        is not the owner.
+        """
+        from ..base.uids import base62_8
+
+        aux = {} if self._aux is None else dict(self._aux)
+        token = aux.get("so")
+        if renew or not isinstance(token, str):
+            token = base62_8()
+        aux["so"] = token
+        self._aux = aux
+        self._upload_token = token
+
+    def _reserve(self, **kwargs) -> None:
+        """Insert this pending row. The transaction ends before the write."""
+        self._assign_storage_ongoing()
+        super().save(**kwargs)
+
+    def _release_reservation(self, *, using: str | None = None) -> None:
+        """Delete this pending row. Only the writer that holds its token may do so."""
+        token = None if self._aux is None else self._aux.get("so")
+        if token != getattr(self, "_upload_token", None):
+            return
+        # Model.delete() has no `using`. The row's database is the one to use.
+        if using is not None:
+            self._state.db = using
+        self._delete_skip_storage()
+
+    def _abort_upload(self, *, using: str | None = None) -> None:
+        """Delete stored bytes, then the pending row. Keep the row if cleanup fails."""
+        from ..core.storage import paths
+        from .save import check_and_attempt_clearing
+
+        self._clear_storagekey = paths.auto_storage_key_from_artifact(self)
+        exception = check_and_attempt_clearing(
+            self, raise_file_not_found_error=False, using=using
+        )
+        if exception is not None:
+            logger.warning(f"clean up of {self._clear_storagekey} failed: {exception}")
+            return
+        self._release_reservation(using=using)
+
+    def _clear_storage_ongoing(self) -> None:
+        """Remove `so`. The upload is no longer in progress."""
+        aux = {} if self._aux is None else dict(self._aux)
+        aux.pop("so", None)
+        self._aux = aux or None
+
+    def _lock_version_family(self, using: str | None) -> None:
+        """Block other publishers in this version family until this transaction ends."""
+        from django.db import connections
+        from django.db.models import F
+
+        family = self.__class__.objects.using(using).filter(
+            uid__startswith=self.stem_uid, branch_id=self.branch_id
+        )
+        connection = connections[using or self._state.db or "default"]
+        if connection.vendor == "postgresql":
+            list(family.select_for_update())
+            return
+        # SQLite ignores SELECT FOR UPDATE. A write on one family row takes the
+        # database lock; the caller re-reads heads after this returns.
+        anchor_pk = family.order_by("pk").values_list("pk", flat=True).first()
+        if anchor_pk is not None:
+            family.filter(pk=anchor_pk).update(is_locked=F("is_locked"))
+
+    def _install_virtual_key_cache(self, using: str | None) -> None:
+        """Publish the pending cache at the virtual key after the version is latest."""
+        if not (getattr(self, "_key_is_virtual", False) and self.key is not None):
+            return
+        from ..core.storage import paths
+
+        storage_key = paths.auto_storage_key_from_artifact(self)
+        storage_path, storage_settings = paths.attempt_accessing_path(
+            self, storage_key, using=using
+        )
+        if isinstance(storage_path, LocalPathClasses):
+            return
+        paths._replace_cache(
+            storage_settings.cloud_to_local_no_update(storage_path),
+            storage_settings.cloud_to_local_no_update(
+                storage_path,
+                cache_key=paths._cache_key_from_artifact_storage(
+                    self, storage_settings
+                ),
+            ),
+        )
+
+    def _finish_artifact_storage(self, **kwargs) -> None:
+        """Clear `so` and publish this version.
+
+        A new version is inserted with `is_latest=False` while `so` is set, so the
+        previous head stays latest for the whole upload. Once `so` is removed, this
+        row becomes latest unless a newer version in the family has already
+        finished. Newer means a higher 4-character base62 suffix on the uid.
+        A version that is still uploading does not count, because its `so` is set.
+        """
+        from django.db import transaction
+
+        token = None if self._aux is None else self._aux.get("so")
+        # A finished row has no `so`. Adopting one during save leaves the token
+        # that was prepared for the insert, and that row is not an upload to own.
+        if token is not None and token != getattr(self, "_upload_token", None):
+            raise ValueError(
+                "An upload for this artifact is already in progress. "
+                "Retry save() on the writer that started it, or construct it "
+                "again with recover_upload=True after that writer has stopped."
+            )
+        using = kwargs.get("using", None)
+        revises = getattr(self, "_revises", None)
+        with transaction.atomic(using=using):
+            self._lock_version_family(using)
+            members = list(
+                self.__class__.objects.using(using).filter(
+                    uid__startswith=self.stem_uid, branch_id=self.branch_id
+                )
+            )
+            suffix = self.uid[-4:]
+            # Fixed-width base62 is ASCII-sorted, so suffix order is version order.
+            # A row still uploading does not count.
+            newer_is_published = any(
+                member.pk != self.pk
+                and not member._storage_ongoing
+                and member.uid[-4:] > suffix
+                for member in members
+            )
+            if not newer_is_published:
+                for head in members:
+                    if head.pk == self.pk or not head.is_latest:
+                        continue
+                    target = (
+                        revises
+                        if revises is not None and head.pk == revises.pk
+                        else head
+                    )
+                    target.is_latest = False
+                    target._revises = None
+                    target.save(using=using)
+            # Removing `so` publishes this row.
+            # While it is set, the previous head stays.
+            self._clear_storage_ongoing()
+            self._revises = None
+            self.is_latest = not newer_is_published
+            super().save(**kwargs)
+        if self.is_latest:
+            self._install_virtual_key_cache(using)
 
     @property
     @deprecated("schemas")
@@ -2622,6 +2840,62 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         return type(cls).filter(cls, *queries, **expressions)
 
     @classmethod
+    def _reserve_streaming(cls, suffix: str, **kwargs) -> Artifact:
+        """Insert a pending artifact and return it. No file and no hash yet."""
+        overwrite_versions = kwargs.pop("overwrite_versions")
+        key = kwargs.pop("key", None)
+        description = kwargs.pop("description", None)
+        run = get_run(kwargs.pop("run", None))
+        kind = kwargs.pop("kind", None)
+        extra_data = kwargs.pop("extra_data", None)
+        version_tag = kwargs.pop("version_tag", kwargs.pop("version", None))
+        storage = kwargs.pop("storage", None)
+        if storage is None:
+            storage = setup_settings.instance.storage.record
+        if kwargs:
+            names = ", ".join(kwargs)
+            raise FieldValidationError(
+                f"Unknown arguments for a lazy artifact: {names}"
+            )
+        _require_key_run_or_description(key, description, run)
+        revises = None
+        if key is not None:
+            family = cls.objects.filter(key=key, storage=storage).exclude(branch_id=-1)
+            revises = (
+                family.filter(is_latest=True).order_by("-created_at", "-id").first()
+            )
+            if revises is None and family.exists():
+                raise IntegrityError(
+                    "Cannot create a new artifact version: "
+                    "matching non-trashed artifacts "
+                    f"exist for key '{key}' in storage '{storage.root}', but none has "
+                    "`is_latest=True`."
+                )
+            if revises is not None:
+                logger.important(
+                    f"creating new artifact version for key '{key}' "
+                    f"in storage '{storage.root}'"
+                )
+        artifact = cls.__new__(cls)
+        SQLRecord.__init__(
+            artifact,
+            uid=create_uid(revises=revises, version_tag=version_tag),
+            key=key,
+            description=description,
+            suffix=suffix,
+            storage=storage,
+            run=run,
+            kind=kind,
+            extra_data=extra_data,
+            version_tag=version_tag,
+            _key_is_virtual=True,
+            _overwrite_versions=overwrite_versions,
+            revises=revises,
+        )
+        artifact._reserve()
+        return artifact
+
+    @classmethod
     def from_lazy(
         cls,
         suffix: str,
@@ -2637,8 +2911,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         and register the path as an artifact. It allows writing directly into the default cloud
         (or local) storage of the current instance and then saving as an :class:`~lamindb.Artifact`.
 
-        The lazy artifact object (see :class:`~lamindb.models.LazyArtifact`) creates a real artifact
-        on `.save()` with the provided arguments.
+        Reading `.path` reserves the artifact. `.save()` publishes that same row.
 
         Args:
             suffix: The suffix for the auto-generated internal path
@@ -3879,6 +4152,8 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             # skip on is_latest change
             # no need to check if saved because it is checked above
             and not self._field_changed("is_latest", check_is_saved=False)
+            # a pending upload is not an edit of an old version
+            and not self._storage_ongoing
             and not self.is_latest
             and self.branch_id != -1  # skip on soft deletion
         ):
@@ -4073,49 +4348,47 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             )
 
         flag_complete = has_local_filepath and getattr(self, "_to_store", False)
+        # The same object can publish after the upload returned and finish failed.
+        # A new object does not have this flag, so a file on the path is not enough.
+        resume_publish = (
+            getattr(self, "_write_finished", False) and self._storage_ongoing
+        )
         if flag_complete:
             if is_not_artifact_storage_managed_by_current_instance:
                 raise ValueError(
                     "Cannot save an artifact to a storage location that is not managed by the current instance."
                 )
-            # _storage_ongoing indicates whether the storage saving / upload process is ongoing
-            self._storage_ongoing = True  # will be updated to False once complete
-
-        super().save(**kwargs)
+            # The row, uid, and storage path are fixed before the upload.
+            self._reserve(**kwargs)
+        elif not resume_publish:
+            super().save(**kwargs)
 
         using = kwargs.get("using", None)
-        exception_upload = check_and_attempt_upload(
-            self,
-            using,
-            access_token=access_token,
-            print_progress=print_progress,
-            **store_kwargs,
-        )
-        if exception_upload is not None:
-            # we do not want to raise file not found on cleanup if upload of a file failed
-            # often it is ACID in the filesystem itself
-            # for example, s3 won't have the failed file, so just skip the delete in this case
-            raise_file_not_found_error = False
-            self._delete_skip_storage()
-        else:
-            # this is the case when it is cleaned on .replace
-            raise_file_not_found_error = True
-        # this is triggered by an exception in check_and_attempt_upload or by replace.
+        if flag_complete:
+            exception_upload = check_and_attempt_upload(
+                self,
+                using,
+                access_token=access_token,
+                print_progress=print_progress,
+                **store_kwargs,
+            )
+            if exception_upload is not None:
+                # Storage is cleared before the row, so a failed cleanup keeps the uid.
+                self._abort_upload(using=using)
+                raise exception_upload
+            self._write_finished = True
+        # this is triggered by replace(), and by a retry after the upload returned
         exception_clear = check_and_attempt_clearing(
             self,
-            raise_file_not_found_error=raise_file_not_found_error,
+            raise_file_not_found_error=True,
             using=using,
         )
-        if exception_upload is not None:
-            raise exception_upload
         if exception_clear is not None:
             raise exception_clear
-        # the saving / upload process has been successful
-        if flag_complete:
-            self._storage_ongoing = False
-            # pass kwargs below because it can contain `using` or other things
-            # affecting the connection
-            super().save(**kwargs)
+        if flag_complete or resume_publish:
+            # pass kwargs below because it can contain `using`.
+            # A new version becomes latest here.
+            self._finish_artifact_storage(**kwargs)
 
         # this is only for keep_artifacts_local
         if local_path is not None and not state_was_adding:

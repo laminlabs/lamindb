@@ -725,7 +725,7 @@ def test_create_from_path_folder(get_test_filepaths, key):
     assert artifact3.path.exists()
     artifact3.save()
 
-    # the state of artifact1 is lost, because artifact3 is stored at the same path
+    # Versions share one directory, so the new version overwrites that store.
     assert artifact3._single_path_across_versions
     assert artifact1._single_path_across_versions
     assert artifact3.path == artifact1.path
