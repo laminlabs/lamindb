@@ -227,8 +227,17 @@ def is_dict_value(value: Any) -> bool:
 def is_list_of_type(value: Any, expected_type: Any) -> bool:
     """Helper function to check if a value is either of expected_type or a list of that type, or a mix of both in a nested structure."""
     if isinstance(value, Iterable) and not isinstance(value, (str, bytes)):
+        import numpy as np
+        import pandas as pd
+
         # handle nested lists recursively
-        return all(isinstance(item, expected_type) for item in value)
+        return all(
+            isinstance(
+                item.item() if isinstance(item, np.generic) else item, expected_type
+            )
+            or (pd.api.types.is_scalar(item) and bool(pd.isna(item)))
+            for item in value
+        )
     return False
 
 
@@ -264,6 +273,13 @@ def check_pandera_str(series) -> bool:
     # AnnData often stores str obs as categorical
     if isinstance(series.dtype, pd.CategoricalDtype):
         return all(isinstance(x, str) for x in series.dtype.categories)
+
+    arrow_dtype = getattr(series.dtype, "pyarrow_dtype", None)
+    if arrow_dtype is not None:
+        import pyarrow as pa
+
+        if pa.types.is_string(arrow_dtype) or pa.types.is_large_string(arrow_dtype):
+            return True
 
     # pandas 2 and 3 agree here: string dtypes accept; object is checked
     # elementwise (all-str accept, mixed reject)
@@ -311,7 +327,20 @@ def check_dtype(expected_type: Any, nullable: bool) -> Callable:
 
         # if we're here, it might be a mixed column with object dtype
         # need to check each value individually
-        if series.dtype == "object" and expected_type.startswith("list"):
+        arrow_dtype = getattr(series.dtype, "pyarrow_dtype", None)
+        arrow_list = False
+        if arrow_dtype is not None and expected_type.startswith("list"):
+            import pyarrow as pa
+
+            arrow_list = (
+                pa.types.is_list(arrow_dtype)
+                or pa.types.is_large_list(arrow_dtype)
+                or pa.types.is_fixed_size_list(arrow_dtype)
+            )
+        if expected_type.startswith("list") and (
+            series.dtype == "object" or arrow_list
+        ):
+            series = series.astype(object).dropna()
             expected_type_member = expected_type.replace("list[", "").removesuffix("]")
             if expected_type_member == "int":
                 return series.apply(lambda x: is_list_of_type(x, int)).all()
