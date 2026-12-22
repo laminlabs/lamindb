@@ -19,11 +19,11 @@ Because LaminDB manages a hybrid architecture—a relational database for metada
 
 To prevent dangling metadata or orphaned files, LaminDB executes a save operation in three steps:
 
-1. **Phase 1:** LaminDB writes the metadata to the database with an internal flag `_storage_ongoing = True`.
+1. **Phase 1:** LaminDB writes the metadata to the database with `so` set, so `_storage_ongoing` is true.
 2. **Phase 2:** The actual file bytes are uploaded to storage.
-3. **Phase 3:** LaminDB updates the database to set `_storage_ongoing = False`.
+3. **Phase 3:** LaminDB removes `so`, so `_storage_ongoing` is false.
 
-If an upload process is externally killed during Phase 2, the artifact remains flagged with `_storage_ongoing = True`. This is visible in the UI, and the system knows the data is incomplete. You can then re-run `lamin save` or `artifact.save()` to attempt uploading the artifact a second time.
+If an upload process is externally killed during Phase 2, `so` stays set and `_storage_ongoing` remains true. This is visible in the UI, and the system knows the data is incomplete. You can then re-run `lamin save` or `artifact.save()` to attempt uploading the artifact a second time.
 
 ### ACID guarantees for collections
 
@@ -110,19 +110,21 @@ The save operation works:
 artifact.save()
 ```
 
-Now, we simulate an upload that was killed mid-flight by manually setting the ongoing flag and deleting the file:
+Now, we simulate an upload that was killed mid-flight by recording a writer token in `so` and deleting the stored file:
 
 ```python
-artifact._storage_ongoing = True
-artifact.save()
+# The stored file is gone, as it is after a killed upload.
+# Persist the token on the row through the record save.
+artifact._assign_storage_ongoing()
 artifact.path.unlink()
-assert artifact._aux == {"so": 1}  # storage/upload is ongoing
+super(ln.Artifact, artifact).save()
+assert artifact._storage_ongoing
 ```
 
-Because the system knows the upload is incomplete, we can safely re-run the save operation to recover:
+Because the system knows the upload is incomplete, pass `recover_upload=True` to take over that row and re-run the save:
 
 ```python
-artifact = ln.Artifact("acid.fasta", key="acid.fasta").save()
+artifact = ln.Artifact("acid.fasta", key="acid.fasta", recover_upload=True).save()
 ```
 
 A few checks:

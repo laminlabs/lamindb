@@ -778,8 +778,7 @@ def _append_values_through_describe_rows(
     inject_index_into_feature_dict(record, derived)
     already = {row[0] for row in external_data} | set(internal_feature_labels)
     features_by_name = {
-        feature.name: feature
-        for feature in load_values_through_features(using=record._state.db)
+        feature.name: feature for feature in load_values_through_features(record=record)
     }
     for name, value in derived.items():
         if name in already or name not in features_by_name:
@@ -1676,7 +1675,8 @@ class FeatureManager:
 
         Includes internal and external feature values.
         For records with a type schema, required nullable features are returned
-        even when their values are null.
+        even when their values are null. Field-mapped and reverse `values_through`
+        features are included only when they belong to that schema.
         Null values are returned as `[]` for lists, `{}` for dictionaries,
         and `None` for other types.
 

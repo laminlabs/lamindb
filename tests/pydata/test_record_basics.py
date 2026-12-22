@@ -1585,6 +1585,9 @@ def test_record_feature_values_through_store_run_and_type():
     mapped_run = ln.Feature(
         name="source_run", dtype=ln.Run.uid, values_through="run"
     ).save()
+    mapped_created_at = ln.Feature(
+        name="source_created_at", dtype="datetime[UTC]", values_through="created_at"
+    ).save()
     schema = ln.Schema([mapped_run], name="field-map-run-schema").save()
     sheet = ln.Record(name="field-map-run-sheet", is_type=True, schema=schema).save()
     transform = ln.Transform(key="field-map-transform").save()
@@ -1596,7 +1599,9 @@ def test_record_feature_values_through_store_run_and_type():
         ln.models.RecordRun.filter(record=run_record, feature=mapped_run).count() == 0
     )
     run_field = ln.models.feature.parse_dtype(mapped_run._dtype_str)[0]["field_str"]
-    assert run_record.features.get_values()["source_run"] == getattr(run, run_field)
+    run_values = run_record.features.get_values()
+    assert run_values["source_run"] == getattr(run, run_field)
+    assert "source_created_at" not in run_values
     assert run_record.features["source_run"] == getattr(run, run_field)
     exported = sheet.to_dataframe()
     assert exported.loc[run_record.id, "source_run"] == run.uid
@@ -1631,6 +1636,7 @@ def test_record_feature_values_through_store_run_and_type():
     source_type.delete(permanent=True)
     target_type.delete(permanent=True)
     mapped_run.delete(permanent=True)
+    mapped_created_at.delete(permanent=True)
     mapped_type.delete(permanent=True)
 
 

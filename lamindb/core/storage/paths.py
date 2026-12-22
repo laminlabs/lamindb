@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import shutil
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 import fsspec
@@ -107,8 +109,6 @@ def filepath_from_artifact(
     return path, storage_settings
 
 
-# virtual key is taken into consideration
-# only if the version is latest
 def _cache_key_from_artifact_storage(
     artifact: Artifact, storage_settings: StorageSettings | None
 ):
@@ -117,6 +117,7 @@ def _cache_key_from_artifact_storage(
         artifact._key_is_virtual
         and artifact.key is not None
         and storage_settings is not None
+        # A pending upload is not latest, so it keeps a version-specific cache path.
         and artifact.is_latest
     ):
         root = storage_settings.root
@@ -221,3 +222,24 @@ def delete_storage(
     else:
         return "did-not-delete"
     return None
+
+
+def _replace_cache(source: UPath, dest: UPath) -> None:
+    """Move a version-specific cache onto the virtual-key path."""
+    if source == dest or not source.exists():
+        return
+    if dest.exists():
+        if dest.is_dir():
+            shutil.rmtree(dest)
+        else:
+            dest.unlink()
+    else:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    source.replace(dest)
+    mts = datetime.now().timestamp() + 1.0
+    if dest.is_dir():
+        for file in dest.rglob("*"):
+            if file.is_file():
+                os.utime(file, times=(mts, mts))
+    else:
+        os.utime(dest, times=(mts, mts))

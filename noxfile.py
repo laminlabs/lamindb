@@ -8,8 +8,6 @@ from laminci import convert_executable_md_files, upload_docs_artifact
 from laminci.laminr_converter import convert_markdown_python_to_tabbed
 from laminci.nox import (
     build_docs,
-    login_testuser1,
-    login_testuser2,
     run,
     run_pre_commit,
 )
@@ -360,10 +358,6 @@ def prepare(session):
     ],
 )
 def test(session, group):
-    # we likely don't need auth in many other groups, but have to carefully expand this
-    if group not in {"curator", "no-instance", "minimal", "cli-evolve"}:
-        login_testuser2(session)
-        login_testuser1(session)
     # this is mostly needed for the docs so that we don't render Django's entire public API
     run(session, "lamin settings set private-django-api true")
     coverage_args = "--cov=lamindb --cov-config=pyproject.toml --cov-append --cov-report=term-missing"
@@ -385,7 +379,6 @@ def test(session, group):
             env=env,
         )
     elif group == "unit-storage":
-        login_testuser2(session)  # shouldn't be necessary but is for now
         run(session, f"pytest {coverage_args} ./tests/storage {duration_args}")
     elif group == "no-instance":
         run(session, "lamin disconnect")

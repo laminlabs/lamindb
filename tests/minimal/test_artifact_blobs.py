@@ -347,6 +347,46 @@ def test_create_from_path_file_with_explicit_key_is_virtual(
     artifact.delete(permanent=True, storage=True)
 
 
+@pytest.fixture
+def managed_artifact_path():
+    path = lamindb_setup.settings.storage.root / ".lamindb/abcdefghijklmnop0000.json"
+    path.write_text("{}")
+    yield path
+    path.unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({"key_is_virtual": True}, id="explicit"),
+        pytest.param({}, id="omitted"),
+    ],
+)
+def test_register_managed_path_with_virtual_key(managed_artifact_path, kwargs):
+    artifact = ln.Artifact(
+        managed_artifact_path,
+        key="experiments/results.json",
+        _is_internal_call=True,
+        **kwargs,
+    ).save()
+
+    assert artifact._key_is_virtual is True
+    assert artifact.key == "experiments/results.json"
+    assert artifact.uid == managed_artifact_path.stem
+    assert artifact.path == managed_artifact_path
+    artifact.delete(permanent=True, storage=True)
+
+
+def test_register_managed_path_rejects_non_virtual_key(managed_artifact_path):
+    with pytest.raises(ValueError, match="Do not pass key_is_virtual=False"):
+        ln.Artifact(
+            managed_artifact_path,
+            key="experiments/results.json",
+            _is_internal_call=True,
+            key_is_virtual=False,
+        )
+
+
 def test_create_from_path_file_with_both_key_is_virtual_args_raises(tsv_file):
     with pytest.raises(ValueError) as error:
         ln.Artifact(
@@ -685,7 +725,7 @@ def test_create_from_path_folder(get_test_filepaths, key):
     assert artifact3.path.exists()
     artifact3.save()
 
-    # the state of artifact1 is lost, because artifact3 is stored at the same path
+    # Versions share one directory, so the new version overwrites that store.
     assert artifact3._single_path_across_versions
     assert artifact1._single_path_across_versions
     assert artifact3.path == artifact1.path

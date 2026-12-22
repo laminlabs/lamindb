@@ -1,24 +1,117 @@
 name: doc-changes
 
 on:
-  pull_request_target:
+  push:
     branches:
       - main
-      - release
-    types:
-      - closed
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: PR number or commit hash
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
 
 jobs:
   doc-changes:
     runs-on: ubuntu-latest
     steps:
+      - name: Resolve merged pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: main
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_REF: ${{ inputs.ref }}
+          PUSH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          lookup_merged_pr() {
+            local sha="$1"
+            local strict="$2"
+            local number=""
+            local full_sha
+            full_sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${sha}" --jq .sha)"
+            for attempt in 1 2 3 4 5; do
+              number="$(
+                gh api "repos/${GITHUB_REPOSITORY}/commits/${full_sha}/pulls" \
+                  | jq -r --arg branch "$BRANCH" --arg sha "$full_sha" --arg strict "$strict" '
+                      [
+                        .[]
+                        | select(
+                            .merged_at != null
+                            and .base.ref == $branch
+                            and ($strict != "true" or .merge_commit_sha == $sha)
+                          )
+                      ]
+                      | .[0].number // empty
+                    '
+              )"
+              if [ -n "$number" ]; then
+                break
+              fi
+              sleep 2
+            done
+            printf '%s' "$number"
+          }
+
+          number=""
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            ref="$(printf '%s' "$INPUT_REF" | tr -d '[:space:]')"
+            ref="${ref#\#}"
+            if [ -z "$ref" ]; then
+              echo "Provide a PR number or commit hash."
+              exit 1
+            fi
+            if [[ "$ref" =~ ^[0-9]+$ ]]; then
+              number="$ref"
+              merged="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${number}" --jq .merged)"
+              base="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${number}" --jq .base.ref)"
+              if [ "$merged" != "true" ] || [ "$base" != "$BRANCH" ]; then
+                echo "PR #${number} is not a merged pull request into ${BRANCH}."
+                exit 1
+              fi
+            else
+              number="$(lookup_merged_pr "$ref" false)"
+              if [ -z "$number" ]; then
+                echo "No merged pull request into ${BRANCH} for commit ${ref}."
+                exit 1
+              fi
+            fi
+          else
+            number="$(lookup_merged_pr "$PUSH_SHA" true)"
+            if [ -z "$number" ]; then
+              echo "No merged pull request for ${PUSH_SHA} on ${BRANCH}; skipping changelog update."
+              exit 0
+            fi
+          fi
+
+          event_path="${RUNNER_TEMP}/doc-changes-event.json"
+          printf '{"number": %s}\n' "$number" > "$event_path"
+          echo "number=${number}" >> "$GITHUB_OUTPUT"
+          echo "event_path=${event_path}" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
+        if: steps.pr.outputs.number != ''
       - uses: actions/setup-python@v5
+        if: steps.pr.outputs.number != ''
         with:
           python-version: "3.11"
       - run: pip install "laminci[doc-changes]@git+https://x-access-token:${{ secrets.LAMIN_BUILD_DOCS }}@github.com/laminlabs/laminci"
-      - run: laminci doc-changes
+        if: steps.pr.outputs.number != ''
+      - name: Update changelog
+        if: steps.pr.outputs.number != ''
         env:
           repo_token: ${{ secrets.GITHUB_TOKEN }}
           docs_token: ${{ secrets.LAMIN_BUILD_DOCS }}
           changelog_file: lamin-docs/docs/changelog/soon/lamindb.md
+          EVENT_PATH: ${{ steps.pr.outputs.event_path }}
+        run: |
+          set -euo pipefail
+          # GitHub ignores workflow overrides of GITHUB_* variables, so point
+          # laminci at the synthetic event file from inside the step.
+          export GITHUB_EVENT_PATH="$EVENT_PATH"
+          laminci doc-changes
