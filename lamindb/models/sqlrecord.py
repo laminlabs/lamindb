@@ -2788,7 +2788,9 @@ def add_db_connection(db: str, using: str):
         default=db, conn_max_age=600, conn_health_checks=True
     )
     db_config["TIME_ZONE"] = "UTC"
-    db_config["OPTIONS"] = {}
+    is_postgres = db_config["ENGINE"] == "django.db.backends.postgresql"
+    # Send query values separately from the SQL text, as for the default connection.
+    db_config["OPTIONS"] = {"server_side_binding": True} if is_postgres else {}
     db_config["AUTOCOMMIT"] = True
     connections.settings[using] = db_config
     # Ensure router registration when dynamic DB aliases are added.
