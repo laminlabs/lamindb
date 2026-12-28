@@ -376,7 +376,7 @@ def test_add_from_copies_every_feature_link_in_order(get_test_artifacts):
         sqlrecord.delete(permanent=True)
 
 
-def test_add_from_collection_keeps_order(get_test_artifacts):
+def test_add_from_collection(get_test_artifacts):
     artifact1, artifact2 = get_test_artifacts
     source = ln.Collection(artifact1, key="add-from-source").save()
     target = ln.Collection(artifact2, key="add-from-target").save()
@@ -385,13 +385,16 @@ def test_add_from_collection_keeps_order(get_test_artifacts):
     stored = [records[2], records[0], records[1]]
     for record in stored:
         source.links_record.create(record=record, feature=steps)
+    project = ln.Project(name="add-from-project").save()
+    source.projects.add(project)
 
     LabelManager(target).add_from(source)
     assert [
         link.record for link in target.links_record.filter(feature=steps).order_by("id")
     ] == stored
+    assert target.projects.get() == project
 
     source.delete(permanent=True)
     target.delete(permanent=True)
-    for sqlrecord in [steps, *records]:
+    for sqlrecord in [steps, project, *records]:
         sqlrecord.delete(permanent=True)

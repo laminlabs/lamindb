@@ -271,7 +271,7 @@ class LabelManager:
                         **{f"{data_name_lower}_id": data.id}
                     )
                     for link in links:
-                        if link.feature is not None:
+                        if hasattr(link, "feature_id") and link.feature is not None:
                             features.add(link.feature)
                             key = link.feature.uid
                         else:
