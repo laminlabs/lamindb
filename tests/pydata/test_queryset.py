@@ -256,6 +256,10 @@ def test_to_dataframe_linked_lists_follow_link_order(registry):
         df = registry.filter(id__in=list(supplied)).to_dataframe(include="features")
 
         assert df[steps_feature.name].to_dict() == supplied
+        assert {
+            obj.id: [step.name for step in obj.features[steps_feature.name]]
+            for obj in objects
+        } == supplied
         assert df[samples_feature.name].tolist() == [["linked_list_same_name"] * 2] * 6
     finally:
         for obj in objects:

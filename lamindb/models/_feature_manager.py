@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from django.contrib.postgres.aggregates import ArrayAgg
 from django.db import connections, transaction
-from django.db.models import Aggregate, JSONField, Subquery
+from django.db.models import Aggregate, JSONField, Min, Subquery
 from django.db.models.expressions import OrderBy, RawSQL
 from django.db.utils import IntegrityError
 from lamindb_setup import logger
@@ -1836,9 +1836,13 @@ class FeatureManager:
                     f"{links_value_name}__{host_name.lower()}_id": host_id,
                 }
 
-                feature_values_qs = (
-                    registry.objects.using(host_db).filter(**filters).distinct()
-                )
+                linked_values = registry.objects.using(host_db).filter(**filters)
+                if feature_record.dtype_as_str.startswith("list["):
+                    feature_values_qs = linked_values.alias(
+                        first_link_id=Min(f"{links_value_name}__id")
+                    ).order_by("first_link_id")
+                else:
+                    feature_values_qs = linked_values.distinct()
 
             if len(feature_values_qs) == 1:
                 value_records[registry_name] = feature_values_qs[0]
