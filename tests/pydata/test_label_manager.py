@@ -346,9 +346,7 @@ def test_add_from_copies_every_feature_link_in_order(get_test_artifacts):
     steps = ln.Feature(name="steps", dtype=list[ln.Record]).save()
     repeats = ln.Feature(name="repeats", dtype=list[ln.Record]).save()
     source.records.add(capture)
-    source.features.set_values(
-        {steps: [wash, read, capture], repeats: [capture, wash]}
-    )
+    source.features.set_values({steps: [wash, read, capture], repeats: [capture, wash]})
 
     def links(artifact):
         return list(
