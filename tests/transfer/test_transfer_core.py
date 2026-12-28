@@ -1247,41 +1247,25 @@ def test_depth_rejected_for_non_hastype_and_none():
     assert failed.entrypoint == "sync"
 
 
-def test_artifact_transfer_keeps_linked_list_order():
+def test_artifact_transfer_annotations_and_notes():
     ln.connect("testdb1")
     records = [ln.Record(name=f"transfer_ci_step_{i}").save() for i in range(3)]
     feature = ln.Feature(name="transfer_ci_steps", dtype=list[ln.Record]).save()
     source = ln.Artifact.from_dataframe(
         pd.DataFrame({"a": [1]}), key="transfer-ci-steps.parquet"
     ).save()
-    stored = [records[2].name, records[0].name, records[1].name]
-    source.features.set_values({feature: [records[2], records[0], records[1]]})
-
-    ln.connect("testdb2")
-    db1 = ln.DB(f"{ln.setup.settings.user.handle}/testdb1")
-    for record in records:
-        db1.Record.get(uid=record.uid).save()
-    transferred = db1.Artifact.get(uid=source.uid).save(transfer="annotations")
-    assert (
-        list(
-            transferred.links_record.order_by("id").values_list(
-                "record__name", flat=True
-            )
-        )
-        == stored
-    )
-
-
-def test_artifact_transfer_with_readme_and_comment():
-    ln.connect("testdb1")
-    source = ln.Artifact.from_dataframe(
-        pd.DataFrame({"a": [2]}), key="transfer-ci-readme.parquet"
-    ).save()
+    stored = [records[2], records[0], records[1]]
+    source.features.set_values({feature: stored})
     for kind in ["readme", "comment"]:
         ln.models.ArtifactBlock(artifact=source, content=kind, kind=kind).save()
 
     ln.connect("testdb2")
     db1 = ln.DB(f"{ln.setup.settings.user.handle}/testdb1")
+    # on the target, the ids of the labels follow a different order than the links
+    for record in records:
+        db1.Record.get(uid=record.uid).save()
     transferred = db1.Artifact.get(uid=source.uid).save(transfer="annotations")
-    assert list(transferred.ablocks.values_list("content", flat=True)) == ["readme"]
+    links = transferred.links_record.order_by("id")
+    assert [link.record.uid for link in links] == [record.uid for record in stored]
+    assert transferred.ablocks.get().content == "readme"
     assert db1.Artifact.get(uid=source.uid).ablocks.count() == 2
