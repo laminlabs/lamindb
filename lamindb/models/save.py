@@ -8,7 +8,7 @@ from collections import defaultdict
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from django.db import IntegrityError, connections, transaction
+from django.db import IntegrityError, connections, router, transaction
 from django.utils.functional import partition
 from lamindb_setup import logger
 from lamindb_setup.core.upath import LocalPathClasses, UPath
@@ -203,7 +203,8 @@ def bulk_create(
                     f"processing batch {batch_num}/{total_batches} for {model_name}: {len(batch)} records"
                 )
             try:
-                manager.bulk_create(batch, ignore_conflicts=ignore_conflicts)
+                with transaction.atomic(using=using or router.db_for_write(registry)):
+                    manager.bulk_create(batch, ignore_conflicts=ignore_conflicts)
             # handle unique constraint violations due to non-default branches
             except IntegrityError as e:
                 error_msg = str(e)

@@ -6,6 +6,7 @@ import os
 import re
 import sys
 from collections import defaultdict
+from contextlib import nullcontext
 from itertools import chain
 from typing import (
     TYPE_CHECKING,
@@ -18,7 +19,14 @@ from typing import (
 
 import dj_database_url
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import IntegrityError, ProgrammingError, connections, models, transaction
+from django.db import (
+    IntegrityError,
+    ProgrammingError,
+    connections,
+    models,
+    router,
+    transaction,
+)
 from django.db.models import (
     CASCADE,
     DEFERRED,
@@ -1745,7 +1753,16 @@ class BaseSQLRecord(models.Model, metaclass=Registry):
                 else:
                     if get_registry_name(self) == "Artifact":
                         self._defer_artifact_version_publication()
-                    super().save(*args, **kwargs)
+                    alias = kwargs.get("using") or router.db_for_write(
+                        self.__class__, instance=self
+                    )
+                    savepoint = (
+                        transaction.atomic(using=alias)
+                        if transaction.get_connection(alias).in_atomic_block
+                        else nullcontext()
+                    )
+                    with savepoint:
+                        super().save(*args, **kwargs)
             except (IntegrityError, ProgrammingError) as e:
                 if get_registry_name(
                     self
