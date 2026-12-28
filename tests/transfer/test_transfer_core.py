@@ -1255,7 +1255,13 @@ def test_artifact_transfer_annotations_and_notes():
         pd.DataFrame({"a": [1]}), key="transfer-ci-steps.parquet"
     ).save()
     stored = [records[2], records[0], records[1]]
-    source.features.set_values({feature: stored})
+    linked = ln.Artifact.from_dataframe(
+        pd.DataFrame({"a": [2]}), key="transfer-ci-linked.parquet"
+    ).save()
+    file = ln.Feature(name="transfer_ci_file", dtype=ln.Artifact).save()
+    source.features.set_values({feature: stored, file: linked})
+    # `source` is itself a linked value, but not one of its own
+    ln.models.ArtifactArtifact(artifact=linked, value=source, feature=file).save()
     for kind in ["readme", "comment"]:
         ln.models.ArtifactBlock(artifact=source, content=kind, kind=kind).save()
 
@@ -1267,5 +1273,7 @@ def test_artifact_transfer_annotations_and_notes():
     transferred = db1.Artifact.get(uid=source.uid).save(transfer="annotations")
     links = transferred.links_record.order_by("id")
     assert [link.record.uid for link in links] == [record.uid for record in stored]
+    file_link = transferred.links_artifact.get()
+    assert (file_link.feature.uid, file_link.value.uid) == (file.uid, linked.uid)
     assert transferred.ablocks.get().content == "readme"
     assert db1.Artifact.get(uid=source.uid).ablocks.count() == 2

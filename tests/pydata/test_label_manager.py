@@ -6,6 +6,8 @@ import pytest
 from _dataset_fixtures import (  # noqa
     get_mini_csv,
 )
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from lamindb.errors import ValidationError
 from lamindb.models import LabelManager
 from lamindb.models.artifact import add_labels
@@ -338,41 +340,44 @@ def test_add_from(get_test_artifacts):
         cell_line.delete(permanent=True)
 
 
-def test_add_from_copies_every_feature_link_in_order(get_test_artifacts):
+def test_add_from_copies_links_in_order(get_test_artifacts):
     target, source = get_test_artifacts
-    read, capture, wash = [
-        ln.Record(name=name).save() for name in ["Read", "Capture", "Wash"]
+    records = [ln.Record(name=f"add-from-{i}").save() for i in range(3)]
+    features = [
+        ln.Feature(name=f"add-from-{i}", dtype=list[ln.Record]).save() for i in range(2)
     ]
-    steps = ln.Feature(name="steps", dtype=list[ln.Record]).save()
-    repeats = ln.Feature(name="repeats", dtype=list[ln.Record]).save()
-    source.records.add(capture)
-    source.features.set_values({steps: [wash, read, capture], repeats: [capture, wash]})
+    links = st.lists(
+        st.tuples(st.sampled_from([None, *features]), st.sampled_from(records)),
+        unique=True,
+    )
 
-    def links(artifact):
-        return list(
-            artifact.links_record.order_by("id").values_list(
-                "feature__name", "record__name"
-            )
-        )
+    def records_by_feature(artifact):
+        grouped = {feature: [] for feature in [None, *features]}
+        for link in artifact.links_record.order_by("id"):
+            grouped[link.feature].append(link.record)
+        return grouped
 
-    expected = [
-        (None, "Capture"),
-        ("steps", "Wash"),
-        ("steps", "Read"),
-        ("steps", "Capture"),
-        ("repeats", "Capture"),
-        ("repeats", "Wash"),
-    ]
-    assert links(source) == expected
-    LabelManager(target).add_from(source)
-    assert links(target) == expected
-    # copying again adds nothing
-    LabelManager(target).add_from(source)
-    assert links(target) == expected
+    @settings(max_examples=30, deadline=None, derandomize=True, database=None)
+    @given(source_links=links, target_links=links)
+    def check(source_links, target_links):
+        for artifact, stored in [(source, source_links), (target, target_links)]:
+            artifact.links_record.all().delete()
+            for feature, record in stored:
+                artifact.links_record.create(feature=feature, record=record)
+        copied = records_by_feature(source)
+        expected = {
+            feature: kept + [r for r in copied[feature] if r not in kept]
+            for feature, kept in records_by_feature(target).items()
+        }
+        for _ in range(2):
+            LabelManager(target).add_from(source)
+            assert records_by_feature(target) == expected
+
+    check()
 
     source.links_record.all().delete()
     target.links_record.all().delete()
-    for sqlrecord in [steps, repeats, read, capture, wash]:
+    for sqlrecord in [*features, *records]:
         sqlrecord.delete(permanent=True)
 
 
