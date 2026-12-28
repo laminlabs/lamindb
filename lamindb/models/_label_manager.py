@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from lamindb.models import Artifact, Collection, SQLRecord
     from lamindb.models.query_set import QuerySet
 
-EXCLUDE_LABELS = {"schemas"}
+EXCLUDE_LABELS = {"schemas", "ablocks"}
 
 
 def _get_labels(

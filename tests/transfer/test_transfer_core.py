@@ -1270,3 +1270,18 @@ def test_artifact_transfer_keeps_linked_list_order():
         )
         == stored
     )
+
+
+def test_artifact_transfer_with_readme_and_comment():
+    ln.connect("testdb1")
+    source = ln.Artifact.from_dataframe(
+        pd.DataFrame({"a": [2]}), key="transfer-ci-readme.parquet"
+    ).save()
+    for kind in ["readme", "comment"]:
+        ln.models.ArtifactBlock(artifact=source, content=kind, kind=kind).save()
+
+    ln.connect("testdb2")
+    db1 = ln.DB(f"{ln.setup.settings.user.handle}/testdb1")
+    transferred = db1.Artifact.get(uid=source.uid).save(transfer="annotations")
+    assert list(transferred.ablocks.values_list("content", flat=True)) == ["readme"]
+    assert db1.Artifact.get(uid=source.uid).ablocks.count() == 2
