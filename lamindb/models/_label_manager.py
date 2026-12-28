@@ -246,10 +246,12 @@ class LabelManager:
             transfer_logs = {"mapped": [], "transferred": [], "run": None}
         using = data._state.db if data._state.db not in (None, "default") else None
 
-        host_labels = _get_labels(self._host)
+        host_relations = dict_related_model_to_related_name(
+            self._host.__class__
+        ).values()
         for related_name, labels in _get_labels(data, instance=data._state.db).items():
             labels = labels.distinct()
-            if not labels.exists():
+            if related_name not in host_relations or not labels.exists():
                 continue
             # look for features
             data_name_lower = get_registry_name(data).lower()
@@ -306,36 +308,37 @@ class LabelManager:
                         transfer_fk=False,
                     )
                 save(new_features)  # type: ignore
-            if related_name in host_labels:
-                manager = getattr(self._host, related_name)
-                if not hasattr(manager.through, "feature_id"):
-                    manager.add(*[label for _, _, label in source_links])
+            manager = getattr(self._host, related_name)
+            if not hasattr(manager.through, "feature_id"):
+                manager.add(*[label for _, _, label in source_links])
+                continue
+            target_id_field = f"{manager.target_field_name}_id"
+            existing = set(
+                manager.through.objects.filter(
+                    **{manager.source_field_name: self._host}
+                ).values_list(target_id_field, "feature_id")
+            )
+            feature_ids = {
+                uid: Feature.get(uid).id if uid is not None else None
+                for uid in {uid for _, uid, _ in source_links}
+            }
+            links = []
+            # a collection stores one link per ulabel, so links with a feature go first
+            for _, uid, label in sorted(
+                source_links, key=lambda link: (link[1] is None, link[0])
+            ):
+                if (label.id, feature_ids[uid]) in existing:
                     continue
-                target_id_field = f"{manager.target_field_name}_id"
-                existing = set(
-                    manager.through.objects.filter(
-                        **{manager.source_field_name: self._host}
-                    ).values_list(target_id_field, "feature_id")
-                )
-                feature_ids = {
-                    uid: Feature.get(uid).id if uid is not None else None
-                    for uid in {uid for _, uid, _ in source_links}
-                }
-                links = []
-                # a collection stores one link per ulabel, so links with a feature go first
-                for _, uid, label in sorted(
-                    source_links, key=lambda link: (link[1] is None, link[0])
-                ):
-                    if (label.id, feature_ids[uid]) in existing:
-                        continue
-                    existing.add((label.id, feature_ids[uid]))
-                    links.append(
-                        manager.through(
-                            **{
-                                manager.source_field_name: self._host,
-                                manager.target_field_name: label,
-                                "feature_id": feature_ids[uid],
-                            }
-                        )
+                existing.add((label.id, feature_ids[uid]))
+                links.append(
+                    manager.through(
+                        **{
+                            manager.source_field_name: self._host,
+                            manager.target_field_name: label,
+                            "feature_id": feature_ids[uid],
+                        }
                     )
-                save(links, ignore_conflicts=True)
+                )
+            save(links, ignore_conflicts=True)
+            # drop the cached labels of a prefetched host, as `.add()` does
+            manager._remove_prefetched_objects()

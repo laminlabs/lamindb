@@ -6,6 +6,7 @@ import pytest
 from _dataset_fixtures import (  # noqa
     get_mini_csv,
 )
+from django.db.models import prefetch_related_objects
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from lamindb.errors import ValidationError
@@ -393,7 +394,9 @@ def test_add_from_collection(get_test_artifacts):
     project = ln.Project(name="add-from-project").save()
     source.projects.add(project)
 
+    prefetch_related_objects([target], "records")
     LabelManager(target).add_from(source)
+    assert set(target.records.all()) == set(records)
     assert [
         link.record for link in target.links_record.filter(feature=steps).order_by("id")
     ] == stored
