@@ -393,6 +393,9 @@ def test_add_from_collection(get_test_artifacts):
         source.links_record.create(record=record, feature=steps)
     project = ln.Project(name="add-from-project").save()
     source.projects.add(project)
+    transform = ln.Transform(key="add-from-transform").save()
+    run = ln.Run(transform).save()
+    source.recreating_runs.add(run)
 
     prefetch_related_objects([target], "records")
     LabelManager(target).add_from(source)
@@ -401,8 +404,9 @@ def test_add_from_collection(get_test_artifacts):
         link.record for link in target.links_record.filter(feature=steps).order_by("id")
     ] == stored
     assert target.projects.get() == project
+    assert not target.recreating_runs.exists()
 
     source.delete(permanent=True)
     target.delete(permanent=True)
-    for sqlrecord in [steps, project, *records]:
+    for sqlrecord in [steps, project, run, transform, *records]:
         sqlrecord.delete(permanent=True)

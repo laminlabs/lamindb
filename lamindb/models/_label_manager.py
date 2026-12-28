@@ -16,7 +16,7 @@ from lamindb.models._transfer import (
     transfer_to_default_db,
 )
 from lamindb.models.save import save
-from lamindb.models.sqlrecord import get_name_field
+from lamindb.models.sqlrecord import IsLink, get_name_field
 
 from ._describe import (
     NAME_WIDTH,
@@ -171,6 +171,21 @@ def save_validated_records(
     return _save_validated_records(records)
 
 
+def _read_links(labels) -> list[tuple[int, int | None]]:
+    """Read label and feature ids in stored order, links with a feature first."""
+    links = (
+        labels.through.objects.using(labels.instance._state.db)
+        .filter(**{labels.source_field_name: labels.instance})
+        .order_by("id")
+    )
+    label_key = f"{labels.target_field_name}_id"
+    if not hasattr(labels.through, "feature_id"):
+        return [(id, None) for id in links.values_list(label_key, flat=True)]
+    return sorted(
+        links.values_list(label_key, "feature_id"), key=lambda link: link[1] is None
+    )
+
+
 class LabelManager:
     """Label manager.
 
@@ -251,38 +266,28 @@ class LabelManager:
         ).values()
         for related_name, labels in _get_labels(data, instance=data._state.db).items():
             labels = labels.distinct()
-            if related_name not in host_relations or not labels.exists():
+            source = getattr(data, related_name)
+            if (
+                related_name not in host_relations
+                or not issubclass(source.through, IsLink)
+                or not labels.exists()
+            ):
                 continue
-            # look for features
-            data_name_lower = get_registry_name(data).lower()
-            links_accessor = (
-                "links_value"
-                if related_name == "artifacts"
-                else f"links_{data_name_lower}"
+            source_links = _read_links(source)
+            features = list(
+                Feature.objects.using(data._state.db).filter(
+                    id__in={id for _, id in source_links if id is not None}
+                )
             )
-            source_links: list[tuple[int, str | None, SQLRecord]] = []
-            features = set()
+            feature_uids = {feature.id: feature.uid for feature in features}
+            label_ids = {}
             new_labels = save_validated_records(labels)
             if len(new_labels) > 0:
                 transfer_fk_to_default_db_bulk(
                     new_labels, None, transfer_logs=transfer_logs
                 )
             for label in labels:
-                keys: list = []
-                # if the link table doesn't follow this convention, we'll ignore it
-                if not hasattr(label, links_accessor):
-                    keys.append((0, None))
-                else:
-                    links = getattr(label, links_accessor).filter(
-                        **{f"{data_name_lower}_id": data.id}
-                    )
-                    for link in links:
-                        if hasattr(link, "feature_id") and link.feature is not None:
-                            features.add(link.feature)
-                            key = link.feature.uid
-                        else:
-                            key = None
-                        keys.append((link.id, key))
+                source_id = label.id
                 label_returned = transfer_to_default_db(
                     label,
                     using,
@@ -293,9 +298,9 @@ class LabelManager:
                 # TODO: refactor return value of transfer to default db
                 if label_returned is not None:
                     label = label_returned
-                source_links += [(link_id, key, label) for link_id, key in keys]
+                label_ids[source_id] = label.id
             # treat features
-            new_features = save_validated_records(list(features))
+            new_features = save_validated_records(features)
             if len(new_features) > 0:
                 transfer_fk_to_default_db_bulk(
                     new_features, using, transfer_logs=transfer_logs
@@ -308,37 +313,31 @@ class LabelManager:
                         transfer_fk=False,
                     )
                 save(new_features)  # type: ignore
+            feature_ids = {id: Feature.get(uid).id for id, uid in feature_uids.items()}
+            links = [
+                (label_ids[label_id], feature_ids.get(feature_id))
+                for label_id, feature_id in source_links
+                if label_id in label_ids
+            ]
             manager = getattr(self._host, related_name)
             if not hasattr(manager.through, "feature_id"):
-                manager.add(*[label for _, _, label in source_links])
+                manager.add(*[label_id for label_id, _ in links])
                 continue
-            target_id_field = f"{manager.target_field_name}_id"
-            existing = set(
-                manager.through.objects.filter(
-                    **{manager.source_field_name: self._host}
-                ).values_list(target_id_field, "feature_id")
-            )
-            feature_ids = {
-                uid: Feature.get(uid).id if uid is not None else None
-                for uid in {uid for _, uid, _ in source_links}
-            }
-            links = []
-            # a collection stores one link per ulabel, so links with a feature go first
-            for _, uid, label in sorted(
-                source_links, key=lambda link: (link[1] is None, link[0])
-            ):
-                if (label.id, feature_ids[uid]) in existing:
-                    continue
-                existing.add((label.id, feature_ids[uid]))
-                links.append(
+            existing = set(_read_links(manager))
+            # a collection stores one link per ulabel and keeps the first one inserted
+            save(
+                [
                     manager.through(
                         **{
                             manager.source_field_name: self._host,
-                            manager.target_field_name: label,
-                            "feature_id": feature_ids[uid],
+                            f"{manager.target_field_name}_id": label_id,
+                            "feature_id": feature_id,
                         }
                     )
-                )
-            save(links, ignore_conflicts=True)
+                    for label_id, feature_id in dict.fromkeys(links)
+                    if (label_id, feature_id) not in existing
+                ],
+                ignore_conflicts=True,
+            )
             # drop the cached labels of a prefetched host, as `.add()` does
             manager._remove_prefetched_objects()
