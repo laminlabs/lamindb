@@ -1782,16 +1782,18 @@ class FeatureManager:
             if len(parsed_dtype) > 0:  # categorical features
                 registry = parsed_dtype[0]["registry"]
                 registry_name = registry.__get_name_with_module__()
-                registry_to_features[(registry, registry_name)].append(
-                    feature_record.id
-                )
+                registry_to_features[(registry, registry_name)].append(feature_record)
             else:  # non-categorical features
-                registry_to_features[(JsonValue, "JsonValue")].append(feature_record.id)
+                registry_to_features[(JsonValue, "JsonValue")].append(feature_record)
 
         value_records = {}
 
         # query once per registry with all feature_ids
-        for (registry, registry_name), feature_ids in registry_to_features.items():
+        for (registry, registry_name), features in registry_to_features.items():
+            feature_ids = [feature.id for feature in features]
+            is_list = any(
+                feature.dtype_as_str.startswith("list[") for feature in features
+            )
             if registry_name == "JsonValue":
                 # for non-categorical features
                 if host_name == "Record":
@@ -1837,7 +1839,7 @@ class FeatureManager:
                 }
 
                 linked_values = registry.objects.using(host_db).filter(**filters)
-                if feature_record.dtype_as_str.startswith("list["):
+                if is_list:
                     feature_values_qs = linked_values.alias(
                         first_link_id=Min(f"{links_value_name}__id")
                     ).order_by("first_link_id")
@@ -1847,7 +1849,7 @@ class FeatureManager:
             if len(feature_values_qs) == 1:
                 value_records[registry_name] = feature_values_qs[0]
             elif len(feature_values_qs) > 1:
-                if feature_record.dtype_as_str.startswith("list["):
+                if is_list:
                     value_records[registry_name] = SQLRecordList(feature_values_qs)
                 else:
                     value_records[registry_name] = feature_values_qs

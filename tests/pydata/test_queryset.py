@@ -225,6 +225,10 @@ def test_to_dataframe_linked_lists_follow_link_order(registry):
         for sample_type in sample_types
     ]
     steps_feature = ln.Feature(name="linked_list_steps", dtype=list[step_type]).save()
+    unrelated_type = ln.Feature(name="linked_list_unrelated", is_type=True).save()
+    unrelated_feature = ln.Feature(
+        name=steps_feature.name, dtype=str, type=unrelated_type
+    ).save()
     samples_feature = ln.Feature(
         name="linked_list_samples", dtype=list[ln.Record]
     ).save()
@@ -266,6 +270,8 @@ def test_to_dataframe_linked_lists_follow_link_order(registry):
             obj.delete(permanent=True)
         transform.delete(permanent=True)
         steps_feature.delete(permanent=True)
+        unrelated_feature.delete(permanent=True)
+        unrelated_type.delete(permanent=True)
         samples_feature.delete(permanent=True)
         for json_feature in json_features:
             json_feature.delete(permanent=True)
@@ -371,6 +377,39 @@ def test_to_dataframe_run_ignores_features_of_linking_artifacts():
         assert owners.name not in df.columns
     finally:
         for record in [owned, used, run, transform, owners, inputs]:
+            record.delete(permanent=True)
+
+
+def test_to_dataframe_features_accepting_several_registries():
+    status, mixed, phase = [
+        ln.Feature(name=f"several_registries_{name}", dtype=dtype).save()
+        for name, dtype in [
+            ("status", "cat[ULabel|Record]"),
+            ("mixed", "list[cat[ULabel|Record]]"),
+            ("phase", "cat[Record]"),
+        ]
+    ]
+    label = ln.ULabel(name="several_registries_label").save()
+    first, second = [
+        ln.Record(name=f"several_registries_{name}").save()
+        for name in ["first", "second"]
+    ]
+    artifact = ln.Artifact(".gitignore", key="several_registries").save()
+
+    try:
+        artifact.features.set_values(
+            {status: first, mixed: [second, label, first], phase: second}
+        )
+
+        df = ln.Artifact.filter(id=artifact.id).to_dataframe(include="features")
+
+        assert df[status.name].tolist() == [first.name]
+        assert df[phase.name].tolist() == [second.name]
+        exported = df[mixed.name].iloc[0]
+        assert sorted(exported) == sorted([second.name, label.name, first.name])
+        assert exported.index(second.name) < exported.index(first.name)
+    finally:
+        for record in [artifact, status, mixed, phase, label, first, second]:
             record.delete(permanent=True)
 
 
