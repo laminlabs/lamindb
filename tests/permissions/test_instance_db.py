@@ -169,9 +169,10 @@ def test_authentication():
             _set_jwt_temporary(False)
         _assert_no_temporary_objects(conn, cur)
     # check manual insert
+    # Only a client-side cursor can pass parameters to several statements at once.
     with (
         pytest.raises(psycopg.errors.InsufficientPrivilege),
-        connection.connection.cursor() as cur,
+        psycopg.ClientCursor(connection.connection) as cur,
     ):
         cur.execute(
             """
@@ -188,7 +189,7 @@ def test_authentication():
     ):
         cur.execute("SELECT security.get_secret('jwt_secret');")
     # second set_token in the same transaction replaces the first
-    with connection.connection.cursor() as cur:
+    with psycopg.ClientCursor(connection.connection) as cur:
         cur.execute(
             "SELECT set_token(%s); SELECT set_token(%s); SELECT * FROM check_access()",
             (token, token_read),
