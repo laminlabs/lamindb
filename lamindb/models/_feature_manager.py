@@ -1782,18 +1782,16 @@ class FeatureManager:
             if len(parsed_dtype) > 0:  # categorical features
                 registry = parsed_dtype[0]["registry"]
                 registry_name = registry.__get_name_with_module__()
-                registry_to_features[(registry, registry_name)].append(feature_record)
+                registry_to_features[(registry, registry_name)].append(
+                    feature_record.id
+                )
             else:  # non-categorical features
-                registry_to_features[(JsonValue, "JsonValue")].append(feature_record)
+                registry_to_features[(JsonValue, "JsonValue")].append(feature_record.id)
 
         value_records = {}
 
         # query once per registry with all feature_ids
-        for (registry, registry_name), features in registry_to_features.items():
-            feature_ids = [feature.id for feature in features]
-            is_list = any(
-                feature.dtype_as_str.startswith("list[") for feature in features
-            )
+        for (registry, registry_name), feature_ids in registry_to_features.items():
             if registry_name == "JsonValue":
                 # for non-categorical features
                 if host_name == "Record":
@@ -1815,6 +1813,7 @@ class FeatureManager:
                         .distinct()
                         .values_list("feature___dtype_str", "value")
                     )
+                is_list = any(dtype.startswith("list[") for dtype, _ in dtype_values)
                 feature_values_qs = []
                 for dtype, value in dtype_values:
                     if dtype == "date":
@@ -1839,6 +1838,12 @@ class FeatureManager:
                 }
 
                 linked_values = registry.objects.using(host_db).filter(**filters)
+                is_list = any(
+                    dtype.startswith("list[")
+                    for dtype in linked_values.values_list(
+                        f"{links_value_name}__feature___dtype_str", flat=True
+                    )
+                )
                 if is_list:
                     feature_values_qs = linked_values.alias(
                         first_link_id=Min(f"{links_value_name}__id")

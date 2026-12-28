@@ -303,6 +303,32 @@ def test_to_dataframe_linked_list_ignores_other_feature_with_same_name():
             record.delete(permanent=True)
 
 
+def test_feature_indexing_ignores_unlinked_list_feature_with_same_name():
+    feature_types = [
+        ln.Feature(name=f"indexing_type_{i}", is_type=True).save() for i in range(2)
+    ]
+    list_feature = ln.Feature(
+        name="indexing_status", dtype=list[ln.ULabel], type=feature_types[0]
+    ).save()
+    scalar_feature = ln.Feature(
+        name="indexing_status", dtype=ln.ULabel, type=feature_types[1]
+    ).save()
+    labels = [ln.ULabel(name=f"indexing_label_{i}").save() for i in range(2)]
+    artifact = ln.Artifact(".gitignore", key="indexing_status").save()
+
+    try:
+        for label in labels:
+            artifact.features.add_values({scalar_feature: label})
+
+        values = artifact.features[scalar_feature.name]
+
+        assert values.filter(name=labels[1].name).one() == labels[1]
+    finally:
+        artifact.delete(permanent=True)
+        for record in [list_feature, scalar_feature, *feature_types, *labels]:
+            record.delete(permanent=True)
+
+
 def test_to_dataframe_included_reverse_links_are_not_feature_values():
     feature = ln.Feature(name="reverse_link_samples", dtype=list[ln.Record]).save()
     sample = ln.Record(name="reverse_link_sample").save()
