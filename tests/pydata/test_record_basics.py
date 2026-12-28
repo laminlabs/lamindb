@@ -1,3 +1,4 @@
+import ast
 import os
 import re
 from datetime import UTC, date, datetime
@@ -793,6 +794,16 @@ def test_record_from_dataframe_bulk_save_paths():
         "from-df-kind": "from-df-alpha",
         "from-df-kinds": ["from-df-alpha", "from-df-beta"],
     }
+    supplied_kinds = {
+        "from-df-a": ["from-df-beta", "from-df-alpha"],
+        "from-df-b": ["from-df-alpha", "from-df-beta"],
+    }
+    exported = sheet.to_dataframe().set_index("__lamindb_record_name__")
+    assert exported["from-df-kinds"].to_dict() == supplied_kinds
+    csv_artifact = sheet.to_artifact()
+    csv = pd.read_csv(csv_artifact.cache(), index_col="__lamindb_record_name__")
+    assert csv["from-df-kinds"].map(ast.literal_eval).to_dict() == supplied_kinds
+    csv_artifact.delete(permanent=True)
 
     df2 = pd.DataFrame(
         {

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import ast
-import re
 import warnings
 from collections import UserList, defaultdict
 from collections.abc import Iterable
@@ -498,6 +497,10 @@ def get_basic_field_names(
     return field_names
 
 
+def feature_value_column(link_attr: str, registry_str: str, field: str) -> str:
+    return f"{link_attr}__{registry_str.replace('.', '_')}_value__{field}"
+
+
 def get_feature_annotate_kwargs(
     registry: Registry,
     features: list[str] | str | None,
@@ -506,6 +509,7 @@ def get_feature_annotate_kwargs(
     from lamindb.models import (
         Artifact,
         ArtifactJsonValue,
+        ArtifactRun,
         Feature,
         Record,
         RecordJson,
@@ -552,6 +556,14 @@ def get_feature_annotate_kwargs(
                 RunJsonValue.objects.using(qs.db)
                 .filter(run_id__in=ids_list)
                 .values_list("jsonvalue__feature_id", flat=True)
+            )
+            feature_ids += (
+                ArtifactRun.objects.using(qs.db)
+                .filter(
+                    run_id__in=ids_list,
+                    feature___dtype_str__contains="cat[Artifact",
+                )
+                .values_list("feature_id", flat=True)
             )
         elif registry is Record:
             # this request is not strictly necessary, but it makes the resulting reshaped
@@ -654,6 +666,8 @@ def get_feature_annotate_kwargs(
         link_models_on_models["ArtifactULabel"] = ULabel
     elif registry is Record:
         link_models_on_models["RecordRecord"] = Record
+    elif "Artifact" in cat_feature_types:
+        link_models_on_models["ArtifactRun"] = Artifact
     link_attributes_on_models = {
         obj.related_name: link_models_on_models[
             obj.related_model.__get_name_with_module__()
@@ -671,7 +685,7 @@ def get_feature_annotate_kwargs(
                     and hasattr(obj.related_model, "value_id")
                 )
                 if registry is Record
-                else True
+                else obj.field.name != "value"
             )
         )
     }
@@ -683,7 +697,7 @@ def get_feature_annotate_kwargs(
         feature_type = feature_type_model.__get_name_with_module__()
 
         # Determine field name
-        if registry in {Artifact, Run}:
+        if registry in {Artifact, Run} and feature_type_model is not registry:
             field_name = (
                 feature_type.split(".")[1] if "." in feature_type else feature_type
             ).lower()
@@ -715,16 +729,13 @@ def get_feature_annotate_kwargs(
                 value_relation_path
             )
 
-        # Add annotation for feature name (feature doesn't have branch_id)
-        annotate_kwargs[f"{link_attr}__feature__name"] = F(
-            f"{link_attr}__feature__name"
-        )
+        annotate_kwargs[f"{link_attr}__feature_id"] = F(f"{link_attr}__feature_id")
+        annotate_kwargs[f"{link_attr}__id"] = F(f"{link_attr}__id")
 
         # Add annotations for categorical feature fields using the filtered relation
         for field in cat_feature_fields[feature_type]:
-            annotate_kwargs[f"{link_attr}__{field_name}__{field}"] = F(
-                f"{filtered_value_relation_name}__{field}"
-            )
+            value_col = feature_value_column(link_attr, feature_type, field)
+            annotate_kwargs[value_col] = F(f"{filtered_value_relation_name}__{field}")
 
     # Handle JSON values (no branch filtering needed)
     json_values_attribute = (
@@ -832,6 +843,7 @@ def reshape_annotate_result(
     field_names: list[str],
     cols_from_include: dict[str, str] | None,
     feature_qs: QuerySet | None,
+    feature_columns: Iterable[str],
     record_metadata: bool = True,
 ) -> pd.DataFrame:
     """Reshapes tidy table to wide format.
@@ -843,6 +855,7 @@ def reshape_annotate_result(
         cols_from_include: Dict specifying additional columns to process with types
             ('one' or 'many'), e.g., {'ulabels__name': 'many', 'created_by__name': 'one'}
         feature_qs: QuerySet of features
+        feature_columns: Columns annotated for the features, without included fields
     """
     import pandas as pd
 
@@ -921,11 +934,11 @@ def reshape_annotate_result(
                 )
 
     # --- Process categorical/linked features ---
-    links_prefix = "links_" if registry in {Artifact, Run} else ("links_", "values_")
     links_features = [
         col
-        for col in df.columns
-        if "feature__name" in col and col.startswith(links_prefix)
+        for col in feature_columns
+        if col.endswith("__feature_id")
+        and col != f"{json_values_attribute}__feature_id"
     ]
 
     if links_features:
@@ -1066,44 +1079,37 @@ def reshape_annotate_result(
 def process_links_features(
     df: pd.DataFrame,
     result: pd.DataFrame,
-    feature_cols: list[str],
+    feature_id_cols: list[str],
     feature_qs: QuerySet | None,
     pk_name: str = "id",
 ) -> pd.DataFrame:
     """Process links_XXX feature columns."""
-    import pandas as pd
-
     from lamindb.models.feature import parse_dtype
 
     # this loops over different entities that might be linked under a feature
-    for feature_col in feature_cols:
-        links_attribute = "links_" if feature_col.startswith("links_") else "values_"
-        regex = f"{links_attribute}(.+?)__feature__name"
-        prefix = re.match(regex, feature_col).group(1)
-
-        value_cols = [
-            col
-            for col in df.columns
-            if col.startswith(f"{links_attribute}{prefix}__")
-            and "feature__name" not in col
-        ]
-
-        if not value_cols:
-            continue
-
-        value_col = value_cols[0]
-        feature_names = df[feature_col].unique()
-        feature_names = feature_names[~pd.isna(feature_names)]
+    for feature_id_col in feature_id_cols:
+        link_attr = feature_id_col.removesuffix("__feature_id")
+        link_id_col = f"{link_attr}__id"
+        feature_ids = set(df[feature_id_col].dropna())
 
         for feature in feature_qs:
-            if feature.name not in feature_names:
+            if feature.id not in feature_ids:
                 continue
             if feature.name in result.columns:
                 continue
-            field_name = parse_dtype(feature._dtype_str)[0]["field_str"]
-            value_col = [c for c in value_cols if c.endswith(f"__{field_name}")][0]
-            mask = (df[feature_col] == feature.name) & df[value_col].notna()
-            feature_values = df[mask].groupby(pk_name)[value_col].agg(set)
+            dtype = parse_dtype(feature._dtype_str)[0]
+            value_col = feature_value_column(
+                link_attr, dtype["registry_str"], dtype["field_str"]
+            )
+            if value_col not in df.columns:
+                continue
+            links = df[(df[feature_id_col] == feature.id) & df[value_col].notna()]
+            is_list = feature._dtype_str.startswith("list")
+            if is_list:
+                links = links.drop_duplicates(link_id_col).sort_values(link_id_col)
+            feature_values = links.groupby(pk_name)[value_col].agg(
+                list if is_list else set
+            )
             insert_loc = min(3, len(result.columns))
             result.insert(insert_loc, feature.name, result[pk_name].map(feature_values))
 
@@ -1264,6 +1270,7 @@ class BasicQuerySet(models.QuerySet):
         )
 
         annotate_kwargs = {}
+        feature_annotate_kwargs = {}  # type: ignore
         filtered_relations = {}  # type: ignore
         feature_qs = None
         if features:
@@ -1304,17 +1311,19 @@ class BasicQuerySet(models.QuerySet):
         else:
             queryset = subset
 
-        # our main problem with this approach is that we lose ordering in categorical lists
-        # we'd need to respect ordering through the primary key on the link table, but that's
-        # another refactoring effort
-        # we have the correct ordering in `features.get_values()`, though
         df = pd.DataFrame(queryset.values(*field_names, *list(annotate_kwargs.keys())))
         if len(df) == 0:
             df = pd.DataFrame({}, columns=field_names)
             return df
         cols_from_include = analyze_lookup_cardinality(self.model, include_input)  # type: ignore
         df_reshaped = reshape_annotate_result(
-            self.model, df, field_names, cols_from_include, feature_qs, record_metadata
+            self.model,
+            df,
+            field_names,
+            cols_from_include,
+            feature_qs,
+            feature_annotate_kwargs,
+            record_metadata,
         )
         pk_name = self.model._meta.pk.name
         if record_metadata:
