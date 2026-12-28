@@ -336,3 +336,64 @@ def test_add_from(get_test_artifacts):
         record.delete(permanent=True)
     for cell_line in cell_lines:
         cell_line.delete(permanent=True)
+
+
+def test_add_from_copies_every_feature_link_in_order(get_test_artifacts):
+    target, source = get_test_artifacts
+    read, capture, wash = [
+        ln.Record(name=name).save() for name in ["Read", "Capture", "Wash"]
+    ]
+    steps = ln.Feature(name="steps", dtype=list[ln.Record]).save()
+    repeats = ln.Feature(name="repeats", dtype=list[ln.Record]).save()
+    source.records.add(capture)
+    source.features.set_values(
+        {steps: [wash, read, capture], repeats: [capture, wash]}
+    )
+
+    def links(artifact):
+        return list(
+            artifact.links_record.order_by("id").values_list(
+                "feature__name", "record__name"
+            )
+        )
+
+    expected = [
+        (None, "Capture"),
+        ("steps", "Wash"),
+        ("steps", "Read"),
+        ("steps", "Capture"),
+        ("repeats", "Capture"),
+        ("repeats", "Wash"),
+    ]
+    assert links(source) == expected
+    LabelManager(target).add_from(source)
+    assert links(target) == expected
+    # copying again adds nothing
+    LabelManager(target).add_from(source)
+    assert links(target) == expected
+
+    source.links_record.all().delete()
+    target.links_record.all().delete()
+    for sqlrecord in [steps, repeats, read, capture, wash]:
+        sqlrecord.delete(permanent=True)
+
+
+def test_add_from_collection_keeps_order(get_test_artifacts):
+    artifact1, artifact2 = get_test_artifacts
+    source = ln.Collection(artifact1, key="add-from-source").save()
+    target = ln.Collection(artifact2, key="add-from-target").save()
+    records = [ln.Record(name=name).save() for name in ["Read", "Capture", "Wash"]]
+    steps = ln.Feature(name="steps", dtype=list[ln.Record]).save()
+    stored = [records[2], records[0], records[1]]
+    for record in stored:
+        source.links_record.create(record=record, feature=steps)
+
+    LabelManager(target).add_from(source)
+    assert [
+        link.record for link in target.links_record.filter(feature=steps).order_by("id")
+    ] == stored
+
+    source.delete(permanent=True)
+    target.delete(permanent=True)
+    for sqlrecord in [steps, *records]:
+        sqlrecord.delete(permanent=True)

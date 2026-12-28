@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from operator import itemgetter
 from typing import TYPE_CHECKING
 
 from django.db import connections
@@ -264,8 +265,7 @@ class LabelManager:
                 keys: list = []
                 # if the link table doesn't follow this convention, we'll ignore it
                 if not hasattr(label, f"links_{data_name_lower}"):
-                    key = None
-                    keys.append(key)
+                    keys.append((None, None))
                 else:
                     links = getattr(label, f"links_{data_name_lower}").filter(
                         **{f"{data_name_lower}_id": data.id}
@@ -276,7 +276,7 @@ class LabelManager:
                             key = link.feature.uid
                         else:
                             key = None
-                        keys.append(key)
+                        keys.append((key, link.id))
                 label_returned = transfer_to_default_db(
                     label,
                     using,
@@ -287,8 +287,8 @@ class LabelManager:
                 # TODO: refactor return value of transfer to default db
                 if label_returned is not None:
                     label = label_returned
-                for key in keys:
-                    labels_by_features[key].append(label)
+                for key, link_id in keys:
+                    labels_by_features[key].append((link_id, label))
             # treat features
             new_features = save_validated_records(list(features))
             if len(new_features) > 0:
@@ -304,11 +304,26 @@ class LabelManager:
                     )
                 save(new_features)  # type: ignore
             if hasattr(self._host, related_name):
+                manager = getattr(self._host, related_name)
+                # `.add()` skips labels that are already linked through any feature
+                manager.add(*[label for _, label in labels_by_features.pop(None, [])])
+                links = []
                 for feature_uid, feature_labels in labels_by_features.items():
-                    if feature_uid is not None:
-                        feature_id = Feature.get(feature_uid).id
-                    else:
-                        feature_id = None
-                    getattr(self._host, related_name).add(
-                        *feature_labels, through_defaults={"feature_id": feature_id}
-                    )
+                    ordered_labels = [
+                        label for _, label in sorted(feature_labels, key=itemgetter(0))
+                    ]
+                    if not hasattr(manager.through, "feature_id"):
+                        manager.add(*ordered_labels)
+                        continue
+                    feature = Feature.get(feature_uid)
+                    links += [
+                        manager.through(
+                            **{
+                                manager.source_field_name: self._host,
+                                manager.target_field_name: label,
+                                "feature": feature,
+                            }
+                        )
+                        for label in ordered_labels
+                    ]
+                save(links, ignore_conflicts=True)
