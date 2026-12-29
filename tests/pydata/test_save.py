@@ -237,14 +237,19 @@ def test_failed_recovery_of_a_stopped_upload(tmp_path, monkeypatch):
     assert recovered.path.read_bytes() == source.read_bytes()
 
 
-@pytest.mark.parametrize("error", [None, PermissionError("unreadable")])
-def test_replace_takes_over_an_upload(tmp_path, monkeypatch, error):
+@pytest.mark.parametrize(
+    "content, error",
+    [("other", None), ("other", PermissionError("unreadable")), ("original", None)],
+)
+def test_replace_takes_over_an_upload(tmp_path, monkeypatch, content, error):
     import shutil
 
-    sources = [tmp_path / f"{name}.txt" for name in ("original", "slow", "other")]
-    for source in sources:
-        source.write_text(f"{source.name} {tmp_path.name}")
-    original, slow, other = sources
+    original, slow, other = (
+        tmp_path / f"{name}.txt" for name in ("original", "slow", "other")
+    )
+    original.write_text(f"original {tmp_path.name}")
+    slow.write_text(f"slow {tmp_path.name}")
+    other.write_text(f"{content} {tmp_path.name}")
     artifact = ln.Artifact(original, key=f"{tmp_path.name}/data.txt").save()
     artifact.replace(slow)
     copyfile = shutil.copyfile
