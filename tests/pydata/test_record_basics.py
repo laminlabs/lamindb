@@ -1430,6 +1430,68 @@ def test_record_export_keeps_links_of_replaced_feature_with_same_name():
             record.delete(permanent=True)
 
 
+@pytest.mark.parametrize(
+    ("old_dtype", "new_dtype", "is_exported_alone", "is_exported_with_new_value"),
+    [
+        (ln.ULabel, ln.Record, False, False),
+        (ln.Record, str, True, False),
+        (str, str, True, True),
+    ],
+)
+def test_record_export_uses_schema_feature_over_replaced_one(
+    old_dtype, new_dtype, is_exported_alone, is_exported_with_new_value
+):
+    feature_types = [
+        ln.Feature(name=f"superseded_type_{i}", is_type=True).save() for i in range(2)
+    ]
+    old, new = [
+        ln.Feature(name="superseded", dtype=dtype, type=feature_type).save()
+        for dtype, feature_type in zip([old_dtype, new_dtype], feature_types)
+    ]
+    other = ln.Feature(name="superseded_other", dtype=ln.ULabel).save()
+    schemas = [ln.Schema([feature, other]).save() for feature in [old, new]]
+    sheet = ln.Record(name="superseded_sheet", is_type=True, schema=schemas[0]).save()
+    label = ln.ULabel(name="superseded_ulabel").save()
+    record = ln.Record(name="superseded_record").save()
+    values = {ln.ULabel: label.name, ln.Record: record.name, str: "text"}
+    old_values = {"old_row": values[old_dtype]}
+    rows = [
+        ln.Record(
+            name="old_row",
+            type=sheet,
+            features={old: values[old_dtype], other: label.name},
+        ).save()
+    ]
+
+    def exported():
+        artifact = sheet.to_artifact()
+        csv = pd.read_csv(artifact.cache(), index_col="__lamindb_record_name__")
+        artifact.delete(permanent=True)
+        return csv[new.name].dropna().to_dict()
+
+    try:
+        sheet.schema = schemas[1]
+        sheet.save()
+        assert exported() == (old_values if is_exported_alone else {})
+
+        rows.append(
+            ln.Record(
+                name="new_row",
+                type=sheet,
+                features={new: values[new_dtype], other: label.name},
+            ).save()
+        )
+        new_values = {"new_row": values[new_dtype]}
+        if is_exported_with_new_value:
+            new_values |= old_values
+        assert exported() == new_values
+    finally:
+        for obj in [*rows, sheet, *schemas, old, new, other, *feature_types]:
+            obj.delete(permanent=True)
+        for obj in [label, record]:
+            obj.delete(permanent=True)
+
+
 def test_record_schema_index_with_name_feature_export():
     """Keep a regular name feature separate from the schema index on Record.name."""
     sample_id = ln.Feature(name="name_export_sample_id", dtype=str).save()
