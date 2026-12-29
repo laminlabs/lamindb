@@ -626,3 +626,20 @@ def test_save_duplicate_artifact_to_another_db(tmp_path):
         ln.save([edited, new, duplicate()], using=using)
     assert remote.get(uid=existing.uid).description is None
     assert not remote.filter(key=new.key).exists()
+
+
+@pytest.mark.parametrize("branch_id", [-1, 0])
+def test_save_duplicate_label_from_another_branch_to_another_db(branch_id):
+    using = f"{ln.setup.settings.user.handle}/testdb1"
+    existing = ln.ULabel(name=f"save-using-duplicate{branch_id}").save(using=using)
+    remote = ln.ULabel.objects.using(using).filter(pk=existing.pk)
+    remote.update(branch_id=branch_id)
+    duplicate = ln.ULabel(name=existing.name, description="updated")
+    duplicate.uid = existing.uid
+    duplicate.branch_id = 0
+    duplicate.save(using=using)
+    assert (duplicate.pk, duplicate._state.db) == (existing.pk, using)
+    row = remote.get()
+    assert (row.branch_id, row.description) == (0, "updated")
+    assert not ln.ULabel.objects.filter(uid=existing.uid).exists()
+    row.delete(permanent=True)

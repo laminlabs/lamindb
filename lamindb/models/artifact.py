@@ -2549,7 +2549,9 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             return False
         return "so" in self._aux
 
-    def _reassign_colliding_artifact_uid(self, error: BaseException) -> bool:
+    def _reassign_colliding_artifact_uid(
+        self, error: BaseException, using: str
+    ) -> bool:
         """Give a new version its own uid when another writer took the one it chose.
 
         Adopting the existing row would upload this writer's bytes onto that row.
@@ -2573,7 +2575,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             )
         self._uid_collision_retries = retries + 1
         old_uid = self.uid
-        max_uid = max_version_uid_in_family(self) or old_uid
+        max_uid = max_version_uid_in_family(self, using) or old_uid
         self.uid = self.stem_uid + increment_base62(max_uid[-4:])
         self.pk = None
         logger.warning(f"artifact uid {old_uid} already exists; saving as {self.uid}")
