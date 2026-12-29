@@ -517,6 +517,7 @@ def test_failed_cloud_upload_restores_only_an_unchanged_object(
     artifact = ln.Artifact(source, key=f"{tmp_path.name}/data.txt").save()
     path = artifact.path
     published = _columns(artifact)
+    older = ln.Artifact.get(artifact.uid)
     replacement = tmp_path / "replacement.txt"
     replacement.write_text(f"replacement {tmp_path.name}")
     artifact.replace(replacement)
@@ -549,12 +550,22 @@ def test_failed_cloud_upload_restores_only_an_unchanged_object(
             put_file(local_path, remote_path, **kwargs)
         raise error
 
+    def deny_upload(*args, **kwargs):
+        raise error
+
     with monkeypatch.context() as limited:
         limited.setattr(root.fs, "invalidate_cache", refresh)
         limited.setattr(root.fs, "info", limited_info)
         limited.setattr(root.fs, "put_file", fail_upload)
         with pytest.raises(type(error)):
             artifact.save()
+        if kind == "stored":
+            # the retries store nothing, but the first attempt did
+            limited.setattr(root.fs, "put_file", deny_upload)
+            for batch in ([artifact, older], [older, artifact]):
+                with pytest.raises(RuntimeError, match="upload denied"):
+                    ln.save(batch)
+                assert _columns(artifact)["_aux"] is not None
     stored = replacement if kind == "stored" else source
     assert path.read_bytes() == stored.read_bytes()
     if kind == "stale listing":
