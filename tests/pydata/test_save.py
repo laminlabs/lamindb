@@ -230,7 +230,12 @@ def test_failed_recovery_of_a_stopped_upload(tmp_path, monkeypatch, replacing):
     assert (recovered.path / "b.txt").read_text() == "b"
 
 
-def test_failed_publication_releases_later_reservations(tmp_path, monkeypatch):
+def test_failed_publication_can_be_retried(tmp_path):
+    from django.db import OperationalError, connection
+
+    source = tmp_path / "first.txt"
+    source.write_text(f"previous {tmp_path.name}")
+    previous = ln.Artifact(source, key=f"{tmp_path.name}/first.txt").save()
     artifacts = []
     for name in ["first", "second"]:
         source = tmp_path / f"{name}.txt"
@@ -238,20 +243,24 @@ def test_failed_publication_releases_later_reservations(tmp_path, monkeypatch):
         artifacts.append(ln.Artifact(source, key=f"{tmp_path.name}/{name}.txt"))
     first, second = artifacts
 
-    def fail(*args, **kwargs):
-        raise RuntimeError("database unavailable")
+    def reject_publication(execute, sql, params, many, context):
+        if sql.startswith("UPDATE") and first.uid in map(str, params or ()):
+            raise OperationalError("database unavailable")
+        return execute(sql, params, many, context)
 
-    with monkeypatch.context() as unavailable:
-        unavailable.setattr(ln.Artifact, "_finish_artifact_storage", fail)
-        with pytest.raises(RuntimeError, match="database unavailable"):
+    with connection.execute_wrapper(reject_publication):
+        with pytest.raises(OperationalError, match="database unavailable"):
             ln.save(artifacts)
     assert ln.Artifact.objects.get(uid=first.uid)._storage_ongoing
+    assert ln.Artifact.objects.get(uid=previous.uid).is_latest
     assert first.path.exists()
     assert not ln.Artifact.objects.filter(uid=second.uid).exists()
     ln.save(artifacts)
     for artifact in artifacts:
-        assert not ln.Artifact.get(artifact.uid)._storage_ongoing
+        current = ln.Artifact.objects.get(uid=artifact.uid)
+        assert current.is_latest and not current._storage_ongoing
         assert artifact.path.exists()
+    assert not ln.Artifact.objects.get(uid=previous.uid).is_latest
 
 
 @pytest.mark.parametrize("shared", [False, True])

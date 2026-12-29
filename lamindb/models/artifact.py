@@ -2790,6 +2790,18 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         )
 
     def _finish_artifact_storage(self, **kwargs) -> None:
+        """Publish this version. If that fails, this object can publish it again."""
+        pending = {
+            name: getattr(self, name) for name in ("_aux", "_revises", "is_latest")
+        }
+        try:
+            self._publish(**kwargs)
+        except BaseException:
+            for name, value in pending.items():
+                setattr(self, name, value)
+            raise
+
+    def _publish(self, **kwargs) -> None:
         """Clear `so` and publish this version.
 
         A new version is inserted with `is_latest=False` while `so` is set, so the
