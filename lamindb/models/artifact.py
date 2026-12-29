@@ -2855,7 +2855,8 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
                     )
                     target.is_latest = False
                     target._revises = None
-                    target.save(using=using)
+                    # `target` may be older than its row, which can describe new content
+                    SQLRecord.save(target, using=using, update_fields=["is_latest"])
             # Removing `so` publishes this row.
             # While it is set, the previous head stays.
             self._clear_storage_ongoing()

@@ -105,6 +105,24 @@ def test_failed_batch_preserves_unstarted_revision(tmp_path):
     assert not ln.Artifact.objects.filter(uid=pending.uid).exists()
 
 
+def test_batch_replaces_and_revises_an_artifact(tmp_path):
+    source = tmp_path / "data.txt"
+    source.write_text(f"original {tmp_path.name}")
+    key = f"{tmp_path.name}/data.txt"
+    uid = ln.Artifact(source, key=key).save().uid
+    source.write_text(f"new version {tmp_path.name}")
+    version = ln.Artifact(source, key=key)
+    replacement = tmp_path / "replacement.txt"
+    replacement.write_text(f"replacement {tmp_path.name}")
+    replaced = ln.Artifact.get(uid)
+    replaced.replace(replacement)
+    ln.save([replaced, version])
+    current = ln.Artifact.get(uid)
+    assert current.hash == replaced.hash
+    assert not current.is_latest
+    assert version.is_latest
+
+
 def _fail_copy_of(monkeypatch, name, error):
     """Let the local upload fail after writing part of the file called `name`."""
     import shutil
