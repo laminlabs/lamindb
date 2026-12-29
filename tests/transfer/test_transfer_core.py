@@ -1272,7 +1272,8 @@ def test_artifact_transfer_annotations_and_notes():
     # on the target, the ids of the labels follow a different order than the links
     for record in records:
         db1.Record.get(uid=record.uid).save()
-    transferred = db1.Artifact.get(uid=source.uid).save(transfer="annotations")
+    for _ in range(2):
+        transferred = db1.Artifact.get(uid=source.uid).save(transfer="annotations")
     links = transferred.links_record.order_by("id")
     assert [link.record.uid for link in links] == [record.uid for record in stored]
     file_link = transferred.links_artifact.get()
