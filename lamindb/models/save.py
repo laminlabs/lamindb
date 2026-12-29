@@ -33,6 +33,12 @@ def _ensure_using_connection(registry: type[SQLRecord], using: str | None) -> No
     registry.connect(using)
 
 
+def _has_upload(artifact: Artifact) -> bool:
+    return getattr(artifact, "_local_filepath", None) is not None and getattr(
+        artifact, "_to_store", False
+    )
+
+
 def _prepare_cross_instance_create(record: SQLRecord, using: str | None) -> None:
     if using is None:
         return
@@ -145,11 +151,17 @@ def save(
             _prepare_cross_instance_create(record, using)
         _ensure_using_connection(Artifact, using)
         in_transaction = connections[using or "default"].in_atomic_block
+        # A copy without an upload would overwrite the reservation of the same artifact.
+        upload_uids = {r.uid for r in artifacts if _has_upload(r) or r._storage_ongoing}
+        copies_first = sorted(
+            artifacts,
+            key=lambda r: (
+                _has_upload(r) or r._storage_ongoing or r.uid not in upload_uids
+            ),
+        )
         with transaction.atomic(using=using):
-            for record in artifacts:
-                if getattr(record, "_local_filepath", None) is not None and getattr(
-                    record, "_to_store", False
-                ):
+            for record in copies_first:
+                if _has_upload(record):
                     record._reserve(using=using)
                     # `_reserve()` counts the block above as the caller's transaction
                     record._is_reserved_in_transaction = in_transaction

@@ -105,7 +105,8 @@ def test_failed_batch_preserves_unstarted_revision(tmp_path):
     assert not ln.Artifact.objects.filter(uid=pending.uid).exists()
 
 
-def test_batch_replaces_and_revises_an_artifact(tmp_path):
+@pytest.mark.parametrize("is_retried", [False, True])
+def test_batch_replaces_and_revises_an_artifact(tmp_path, monkeypatch, is_retried):
     source = tmp_path / "data.txt"
     source.write_text(f"original {tmp_path.name}")
     key = f"{tmp_path.name}/data.txt"
@@ -114,9 +115,19 @@ def test_batch_replaces_and_revises_an_artifact(tmp_path):
     version = ln.Artifact(source, key=key)
     replacement = tmp_path / "replacement.txt"
     replacement.write_text(f"replacement {tmp_path.name}")
-    replaced = ln.Artifact.get(uid)
+    replaced, older = ln.Artifact.get(uid), ln.Artifact.get(uid)
     replaced.replace(replacement)
-    ln.save([replaced, version])
+    batch = [replaced, version, older]
+    if is_retried:
+
+        def fail_to_lock(*args, **kwargs):
+            raise RuntimeError("database unavailable")
+
+        with monkeypatch.context() as failing:
+            failing.setattr(ln.Artifact, "_lock_version_family", fail_to_lock)
+            with pytest.raises(RuntimeError, match="database unavailable"):
+                ln.save(batch)
+    ln.save(batch)
     current = ln.Artifact.get(uid)
     assert current.hash == replaced.hash
     assert not current.is_latest
