@@ -293,6 +293,8 @@ class LabelManager:
                     f" linked {source.model.__name__} labels of {data.__class__.__name__}"
                     f" {data.uid!r} because this account cannot read them"
                 )
+            if not labels:
+                continue
             readable_ids = {label.id for label in labels}
             links_by_relation[related_name] = (
                 labels,
@@ -314,27 +316,9 @@ class LabelManager:
                 " because they are linked through features that this account cannot"
                 f" read (feature ids: {', '.join(map(str, sorted(unreadable_ids)))})."
             )
-        new_features = save_validated_records(features)
-        if len(new_features) > 0:
-            transfer_fk_to_default_db_bulk(
-                new_features, using, transfer_logs=transfer_logs
-            )
-            for feature in new_features:
-                transfer_to_default_db(
-                    feature,  # type: ignore
-                    using,
-                    transfer_logs=transfer_logs,
-                    transfer_fk=False,
-                )
-            save(new_features)  # type: ignore
-        feature_ids: dict[int | None, int | None] = {None: None}
-        for id, uid in feature_uids.items():
-            feature_ids[id] = Feature.get(uid).id
 
-        for related_name, (labels, source_links) in links_by_relation.items():
-            if not labels:
-                continue
-            label_ids = {}
+        label_ids = {}
+        for related_name, (labels, _) in links_by_relation.items():
             new_labels = save_validated_records(labels)
             if len(new_labels) > 0:
                 transfer_fk_to_default_db_bulk(
@@ -352,7 +336,26 @@ class LabelManager:
                 # TODO: refactor return value of transfer to default db
                 if label_returned is not None:
                     label = label_returned
-                label_ids[source_id] = label.id
+                label_ids[related_name, source_id] = label.id
+        # a feature's dtype can create a record type that the labels above need complete
+        new_features = save_validated_records(features)
+        if len(new_features) > 0:
+            transfer_fk_to_default_db_bulk(
+                new_features, using, transfer_logs=transfer_logs
+            )
+            for feature in new_features:
+                transfer_to_default_db(
+                    feature,  # type: ignore
+                    using,
+                    transfer_logs=transfer_logs,
+                    transfer_fk=False,
+                )
+            save(new_features)  # type: ignore
+        feature_ids: dict[int | None, int | None] = {None: None}
+        for id, uid in feature_uids.items():
+            feature_ids[id] = Feature.get(uid).id
+
+        for related_name, (_, source_links) in links_by_relation.items():
             manager = getattr(self._host, related_name)
             has_feature = hasattr(manager.through, "feature_id")
             source_field = manager.source_field_name
@@ -370,7 +373,7 @@ class LabelManager:
             }
             links = []
             for source_label_id, source_feature_id in source_links:
-                label_id = label_ids[source_label_id]
+                label_id = label_ids[related_name, source_label_id]
                 values = {source_field: self._host, f"{label_field}_id": label_id}
                 if has_feature:
                     values["feature_id"] = feature_ids[source_feature_id]

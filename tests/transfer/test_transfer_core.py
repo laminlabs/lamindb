@@ -1277,3 +1277,22 @@ def test_artifact_transfer_annotations_and_notes():
     assert (file_link.feature.uid, file_link.value.uid) == (file.uid, linked.uid)
     assert transferred.ablocks.get().content == "readme"
     assert db1.Artifact.get(uid=source.uid).ablocks.count() == 2
+
+
+def test_artifact_transfer_requires_type_of_linked_record():
+    ln.connect("testdb1")
+    schema = ln.Schema([ln.Feature(name="transfer_ci_cell", dtype=str).save()]).save()
+    sheet = ln.Record(name="transfer_ci_sheet", is_type=True, schema=schema).save()
+    row = ln.Record(type=sheet, features={"transfer_ci_cell": "x"}).save()
+    feature = ln.Feature(name="transfer_ci_row", dtype=sheet).save()
+    source = ln.Artifact.from_dataframe(
+        pd.DataFrame({"a": [3]}), key="transfer-ci-row.parquet"
+    ).save()
+    source.links_record.create(record=row, feature=feature)
+
+    ln.connect("testdb2")
+    db1 = ln.DB(f"{ln.setup.settings.user.handle}/testdb1")
+    with pytest.raises(ValueError, match="Please transfer type 'transfer_ci_sheet'"):
+        db1.Artifact.get(uid=source.uid).save(transfer="annotations")
+    # the dtype of the feature must not create the sheet without its schema
+    assert ln.Record.filter(uid=sheet.uid).one_or_none() is None
