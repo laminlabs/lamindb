@@ -408,6 +408,8 @@ def _resolve_record_categorical_from_sheet_export(
     - Returns `None` for dataframes without source rows, so normal name lookup
       resolves their values. Values that the source rows do not link to, such as a
       value edited after the export, are resolved the same way.
+    - Does not keep a link whose row no longer holds the value, if the dataframe
+      carries row uids.
 
     Args:
         cat_vector: Categorical being validated; must be a `Record` registry feature.
@@ -438,11 +440,17 @@ def _resolve_record_categorical_from_sheet_export(
     source_record_ids = cat_vector._cat_manager._source_record_ids
     uid_col = encode_lamindb_fields_as_columns(RecordModel, "uid")
     row_filter: dict[str, Any]
+    row_values: set[tuple[str, str]] | None = None
     if source_record_ids is not None:
         row_filter = {"record_id__in": source_record_ids}
     elif uid_col in dataset.columns:
         row_uids = dataset[uid_col].dropna().astype(str).unique().tolist()
         row_filter = {"record__uid__in": row_uids}
+        row_values = {
+            (row_uid, value)
+            for row_uid, cell in zip(dataset[uid_col], cat_vector.values)
+            for value in _flatten_unique([cell])
+        }
     else:
         return None
 
@@ -451,7 +459,7 @@ def _resolve_record_categorical_from_sheet_export(
         **row_filter,
         feature_id=cat_vector.feature.id,
         value__branch_id__in=branch_ids,
-    ).select_related("value", "value__type")
+    ).select_related("record", "value", "value__type")
     if cat_vector._filter_kwargs:
         value_filters = {}
         for key, val in cat_vector._filter_kwargs.items():
@@ -468,7 +476,11 @@ def _resolve_record_categorical_from_sheet_export(
     for link in links:
         record = link.value
         field_value = getattr(record, field_name, None)
-        if field_value in observed_values:
+        if (
+            field_value in observed_values
+            if row_values is None
+            else (link.record.uid, field_value) in row_values
+        ):
             records_by_id[record.id] = record
             linked_field_values.add(field_value)
 
