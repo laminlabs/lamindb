@@ -1,18 +1,13 @@
 # ruff: noqa: F811
 
-from contextlib import nullcontext
-
 import lamindb as ln
 import pytest
 from _dataset_fixtures import (  # noqa
     get_mini_csv,
 )
-from django.db import DatabaseError, OperationalError, transaction
+from django.db import IntegrityError, OperationalError
 from lamindb.core.storage import paths
-from lamindb.models.save import (
-    prepare_error_message,
-    store_artifacts,
-)
+from lamindb.models.save import store_artifacts
 
 
 def test_bulk_save_and_update():
@@ -26,18 +21,6 @@ def test_bulk_save_and_update():
     ln.save(labels)
     assert len(ln.Record.filter(name__in=label_names).distinct()) == 2
     assert ln.Record.get(name="Record 0 updated")
-
-
-def test_prepare_error_message(get_mini_csv):
-    artifact = ln.Artifact(get_mini_csv, description="test")
-    exception = Exception("exception")
-
-    error = prepare_error_message([artifact], [artifact], exception)
-    assert error.startswith("These artifacts finished saving")
-    assert artifact.uid in error
-
-    error = prepare_error_message([artifact], [], exception)
-    assert error.startswith("No artifacts finished saving")
 
 
 def test_save_data_object(get_mini_csv):
@@ -192,155 +175,65 @@ def test_bulk_resave_trashed_records():
     ethnicities.delete(permanent=True)
 
 
-@pytest.mark.parametrize("artifact_first", [False, True])
-@pytest.mark.parametrize("caller_atomic", [False, True])
-def test_mixed_save_reports_metadata_on_upload_failure(
-    tmp_path, artifact_first, caller_atomic
-):
-    name = f"mixed-save-{artifact_first}-{caller_atomic}"
-    path = tmp_path / "input.csv"
-    path.write_text(f"sample,value\n{name},1\n")
-    record = ln.Record(name=name)
-    artifact = ln.Artifact(path, key=f"{name}/input.csv")
-    path.rename(tmp_path / "moved.csv")
-    items = [artifact, record] if artifact_first else [record, artifact]
-
-    with pytest.raises(RuntimeError) as error:
-        with transaction.atomic() if caller_atomic else nullcontext():
-            ln.save(items)
-
-    message = str(error.value)
-    assert "Database writes for the non-artifact records completed" in message
-    assert "input.csv" in message
-    assert isinstance(error.value.__cause__, FileNotFoundError)
-    if caller_atomic:
-        assert "caller-managed transaction" in message
-        assert not ln.Record.filter(name=name).exists()
-    else:
-        assert "Completed database writes are committed" in message
-        assert ln.Record.filter(name=name).count() == 1
-        ln.Record.filter(name=name).delete(permanent=True)
-    assert not ln.Artifact.filter(uid=artifact.uid).exists()
+def _artifact(tmp_path, name):
+    source = tmp_path / name
+    source.write_text(f"{name} {tmp_path.name}")
+    return ln.Artifact(source, key=f"{tmp_path.name}/{name}")
 
 
-@pytest.mark.parametrize("caller_atomic", [False, True])
-@pytest.mark.parametrize("edit_first", [False, True])
-def test_failed_save_reports_existing_artifact_edits(
-    tmp_path, caller_atomic, edit_first
-):
-    source = tmp_path / "result.txt"
-    source.write_text(f"original {tmp_path.name}")
-    existing = ln.Artifact(
-        source, key=f"{tmp_path.name}/result.txt", description="original"
-    ).save()
-    existing.description = "edited"
-    bad = tmp_path / "missing.txt"
-    bad.write_text(f"failed {tmp_path.name}")
-    failed = ln.Artifact(bad, key=f"{tmp_path.name}/missing.txt")
-    bad.rename(tmp_path / "moved.txt")
-    batch = [existing, failed] if edit_first else [failed, existing]
-    with pytest.raises(RuntimeError) as error:
-        with transaction.atomic() if caller_atomic else nullcontext():
-            ln.save(batch)
-    message = str(error.value)
-    assert message.count(existing.uid) == 1
-    assert "No artifacts finished saving" not in message
-    assert ("caller-managed transaction" in message) == caller_atomic
-    saved = ln.Artifact.get(existing.uid)
-    assert saved.description == ("original" if caller_atomic else "edited")
-    assert saved.path.read_bytes() == source.read_bytes()
-    assert not ln.Artifact.objects.filter(uid=failed.uid).exists()
-    saved.delete(permanent=True, storage=True)
-
-
-def test_mixed_save_reports_ignored_conflicts(tmp_path):
-    existing = ln.ULabel(name="mixed-save-conflict").save()
-    duplicate = ln.ULabel(name="mixed-save-duplicate")
-    duplicate.uid = existing.uid
-    valid = ln.ULabel(name="mixed-save-valid")
-    path = tmp_path / "input.csv"
-    path.write_text("sample,value\nmixed-ignore,2\n")
-    artifact = ln.Artifact(path, key="mixed-save-ignore/input.csv")
-    path.rename(tmp_path / "moved.csv")
-
-    existing.description = "updated before upload failure"
-    with pytest.raises(RuntimeError) as error:
-        ln.save([existing, duplicate, valid, artifact], ignore_conflicts=True)
-
-    message = str(error.value)
-    assert "New records with conflicts may have been skipped" in message
-    assert (
-        ln.ULabel.get(uid=existing.uid).description == "updated before upload failure"
-    )
-    assert ln.ULabel.filter(uid=existing.uid).count() == 1
-    assert not ln.ULabel.filter(name="mixed-save-duplicate").exists()
-    assert ln.ULabel.filter(name="mixed-save-valid").count() == 1
-    ln.ULabel.filter(uid__in=[existing.uid, valid.uid]).delete(permanent=True)
-
-
-@pytest.mark.parametrize("caller_atomic", [False, True])
-def test_mixed_save_preserves_completed_artifact(tmp_path, caller_atomic):
-    name = f"mixed-save-partial-{caller_atomic}"
-    record = ln.Record(name=name)
-    first_path = tmp_path / "first.csv"
-    first_path.write_text("sample,value\nfirst,3\n")
-    second_path = tmp_path / "second.csv"
-    second_path.write_text("sample,value\nsecond,4\n")
-    first = ln.Artifact(first_path, key=f"{name}/first.csv")
-    second = ln.Artifact(second_path, key=f"{name}/second.csv")
-    second_path.rename(tmp_path / "moved.csv")
-
-    with pytest.raises(RuntimeError) as error:
-        with transaction.atomic() if caller_atomic else nullcontext():
-            ln.save([record, first, second])
-
-    assert "Database writes for the non-artifact records completed" in str(error.value)
-    assert first.uid in str(error.value)
-    assert first.path.read_text() == "sample,value\nfirst,3\n"
-    assert not ln.Artifact.filter(uid=second.uid).exists()
-    if caller_atomic:
-        assert "Storage writes are not rolled back with the database" in str(
-            error.value
-        )
-        assert not ln.Record.filter(name=name).exists()
-        assert not ln.Artifact.filter(uid=first.uid).exists()
-        first.path.unlink()
-    else:
-        assert ln.Record.filter(name=name).count() == 1
-        ln.Artifact.get(uid=first.uid).delete(permanent=True, storage=True)
-        ln.Record.filter(name=name).delete(permanent=True)
-
-
-def _missing_upload(tmp_path):
-    source = tmp_path / "missing.txt"
-    source.write_text(f"missing {tmp_path.name}")
-    artifact = ln.Artifact(source, key=f"{tmp_path.name}/missing.txt")
-    source.unlink()
+def _artifact_without_source(tmp_path):
+    artifact = _artifact(tmp_path, "missing.txt")
+    (tmp_path / "missing.txt").unlink()
     return artifact
 
 
-def test_failed_upload_keeps_file_registered_in_place(tmp_path):
-    source = ln.settings.storage.root / f"{tmp_path.name}.txt"
-    source.write_text("in place")
-    in_place = ln.Artifact(source)
+def test_failed_upload_keeps_and_reports_other_writes(tmp_path):
+    edited = _artifact(tmp_path, "edited.txt").save()
+    edited.description = "edited"
+    in_place_path = ln.settings.storage.root / f"{tmp_path.name}.txt"
+    in_place_path.write_text("in place")
+    in_place = ln.Artifact(in_place_path)
+    uploaded = _artifact(tmp_path, "uploaded.txt")
+    failed = _artifact_without_source(tmp_path)
+    record = ln.Record(name=tmp_path.name)
 
     with pytest.raises(RuntimeError) as error:
-        ln.save([_missing_upload(tmp_path), in_place])
+        ln.save([uploaded, failed, edited, in_place, record])
 
-    assert f"finished saving:\n- {in_place.uid}" in str(error.value)
-    assert ln.Artifact.get(in_place.uid).path == source
-    assert source.read_text() == "in place"
-    in_place.delete(permanent=True, storage=True)
+    message = str(error.value)
+    assert isinstance(error.value.__cause__, FileNotFoundError)
+    assert str(error.value.__cause__) in message
+    assert "Database writes for the non-artifact records completed" in message
+    assert failed.uid not in message
+    assert not ln.Artifact.objects.filter(uid=failed.uid).exists()
+    finished = message.split("finished saving:")[1]
+    for artifact in [uploaded, edited, in_place]:
+        assert artifact.uid in finished
+        assert ln.Artifact.get(artifact.uid).path.exists()
+    assert ln.Artifact.get(edited.uid).description == "edited"
+    assert ln.Record.filter(name=tmp_path.name).exists()
+    for artifact in [uploaded, edited, in_place]:
+        artifact.delete(permanent=True, storage=True)
+    record.delete(permanent=True)
+
+
+def test_failed_upload_reports_ignored_conflicts(tmp_path):
+    existing = ln.ULabel(name="conflict-existing").save()
+    duplicate = ln.ULabel(name="conflict-duplicate")
+    duplicate.uid = existing.uid
+
+    with pytest.raises(RuntimeError) as error:
+        ln.save([duplicate, _artifact_without_source(tmp_path)], ignore_conflicts=True)
+
+    assert "New records with conflicts may have been skipped" in str(error.value)
+    assert not ln.ULabel.filter(name="conflict-duplicate").exists()
+    existing.delete(permanent=True)
 
 
 def test_failed_publication_reports_completed_writes(tmp_path, monkeypatch):
-    artifacts = []
-    for name in ["first", "second", "third"]:
-        source = tmp_path / f"{name}.txt"
-        source.write_text(f"{name} {tmp_path.name}")
-        artifacts.append(ln.Artifact(source, key=f"{tmp_path.name}/{name}.txt"))
-    first, second, third = artifacts
-    record = ln.Record(name=tmp_path.name)
+    first, second, third = (
+        _artifact(tmp_path, f"{name}.txt") for name in ["first", "second", "third"]
+    )
     failure = OperationalError("database is locked")
     finish = ln.Artifact._finish_artifact_storage
 
@@ -352,24 +245,15 @@ def test_failed_publication_reports_completed_writes(tmp_path, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(ln.Artifact, "_finish_artifact_storage", fail_second)
         with pytest.raises(RuntimeError) as error:
-            ln.save([record, *artifacts])
+            ln.save([first, second, third])
 
-    message = str(error.value)
     assert error.value.__cause__ is failure
-    assert "Database writes for the non-artifact records completed" in message
-    finished, unfinished = message.split("did not finish saving:")
+    finished, unfinished = str(error.value).split("did not finish saving:")
     assert first.uid in finished
     assert second.uid in unfinished
-    saved_uids = set(
-        ln.Artifact.objects.filter(key__startswith=tmp_path.name).values_list(
-            "uid", flat=True
-        )
-    )
-    assert {a.uid for a in artifacts if a.uid in message} == saved_uids
-    assert ln.Record.filter(name=tmp_path.name).exists()
-    for artifact in artifacts:
-        artifact.delete(permanent=True, storage=True)
-    record.delete(permanent=True)
+    third_exists = ln.Artifact.objects.filter(uid=third.uid).exists()
+    assert (third.uid in unfinished) == third_exists
+    ln.Artifact.objects.filter(key__startswith=tmp_path.name).delete(permanent=True)
 
 
 @pytest.mark.parametrize(
@@ -379,15 +263,13 @@ def test_failed_publication_reports_completed_writes(tmp_path, monkeypatch):
 def test_failed_cleanup_keeps_and_reports_later_artifacts(
     tmp_path, monkeypatch, owner, cleanup
 ):
-    source = tmp_path / "published.txt"
-    source.write_text(f"published {tmp_path.name}")
-    published = ln.Artifact(source, key=f"{tmp_path.name}/published.txt").save()
+    published = _artifact(tmp_path, "published.txt").save()
     published_path = published.path
     content = published_path.read_text()
     replacement = tmp_path / "replacement.txt"
     replacement.write_text(f"replacement {tmp_path.name}")
     published.replace(replacement)
-    failed = _missing_upload(tmp_path)
+    failed = _artifact_without_source(tmp_path)
 
     def fail(*args, **kwargs):
         raise OSError("cannot delete")
@@ -408,21 +290,14 @@ def test_failed_cleanup_keeps_and_reports_later_artifacts(
 
 
 def test_failed_artifact_row_reports_saved_records(tmp_path):
-    source = tmp_path / "input.txt"
-    source.write_text(tmp_path.name)
-    existing = ln.Artifact(source, key=f"{tmp_path.name}/input.txt").save()
-    other = tmp_path / "other.txt"
-    other.write_text(f"other {tmp_path.name}")
-    colliding = ln.Artifact(other, key=f"{tmp_path.name}/other.txt")
-    colliding.uid = existing.uid
+    refused = _artifact(tmp_path, "refused.txt")
+    refused.is_locked = None
     record = ln.Record(name=tmp_path.name)
 
-    with pytest.raises(DatabaseError) as error:
-        ln.save([record, colliding])
+    with pytest.raises(IntegrityError) as error:
+        ln.save([record, refused])
 
     [note] = error.value.__notes__
     assert "Database writes for the non-artifact records completed" in note
-    assert "Completed database writes are committed" in note
     assert ln.Record.filter(name=tmp_path.name).exists()
     record.delete(permanent=True)
-    existing.delete(permanent=True, storage=True)

@@ -26,6 +26,12 @@ if TYPE_CHECKING:
     from .artifact import Artifact
 
 
+ROLLBACK_NOTE = (
+    "Rolling back a transaction that you opened undoes database writes "
+    "but not files written to storage.\n"
+)
+
+
 def _ensure_using_connection(registry: type[SQLRecord], using: str | None) -> None:
     if using is None or using == "default" or using in connections:
         return
@@ -66,8 +72,8 @@ def save(
         Save related objects before calling `save()`. Non-artifact records,
         metadata-only edits to existing artifacts, and files registered in place
         are saved before uploads begin and remain saved if an upload fails.
-        The error reports what was saved. A caller-managed transaction can roll
-        back database changes but cannot undo file writes.
+        An upload error reports what was saved. Rolling back a transaction that
+        you opened undoes database writes but not files written to storage.
 
     Args:
         records: Multiple :class:`~lamindb.models.SQLRecord` objects.
@@ -147,7 +153,6 @@ def save(
             saved_records += "New records with conflicts may have been skipped.\n"
 
     if artifacts:
-        saved_artifacts = []
         try:
             for record in artifacts:
                 _prepare_cross_instance_create(record, using)
@@ -159,18 +164,11 @@ def save(
                     ):
                         record._assign_storage_ongoing()
                     super(Artifact, record).save(using=using)
-                    if not record._storage_ongoing:
-                        saved_artifacts.append(record)
         except Exception as error:
             if saved_records:
-                error.add_note(saved_records + _describe_transaction(using))
+                error.add_note(saved_records + ROLLBACK_NOTE)
             raise
-        store_artifacts(
-            artifacts,
-            using=using,
-            saved_artifacts=saved_artifacts,
-            saved_records=saved_records,
-        )
+        store_artifacts(artifacts, using=using, saved_records=saved_records)
 
     # this function returns None as potentially 10k records might be saved
     # refreshing all of them from the DB would mean a severe performance penalty
@@ -483,20 +481,18 @@ def check_and_attempt_clearing(
 
 
 def store_artifacts(
-    artifacts: Iterable[Artifact],
-    using: str | None = None,
-    *,
-    saved_artifacts: Iterable[Artifact] = (),
-    saved_records: str = "",
+    artifacts: Iterable[Artifact], using: str | None = None, saved_records: str = ""
 ) -> None:
     """Upload artifacts after saving their database rows.
 
     If any upload fails, the artifacts that did not finish saving are cleaned up
-    from storage and the DB. Those in `saved_artifacts` had nothing to upload and
-    are kept. `saved_records` describes earlier writes in the error message.
+    from storage and the DB. Artifacts that had nothing to upload are kept.
+    `saved_records` describes earlier writes in the error message.
     """
     exception: Exception | None = None
-    stored_artifacts = list(saved_artifacts)
+    stored_artifacts = [
+        artifact for artifact in artifacts if not artifact._storage_ongoing
+    ]
 
     # upload new local artifacts
     for artifact in artifacts:
@@ -514,10 +510,10 @@ def store_artifacts(
             except Exception as error:
                 raise RuntimeError(
                     prepare_error_message(
-                        artifacts, stored_artifacts, error, saved_records, using
+                        artifacts, stored_artifacts, error, saved_records
                     )
                 ) from error
-        stored_artifacts.append(artifact)
+            stored_artifacts.append(artifact)
         # if check_and_attempt_upload was successful
         # then this can have only ._clear_storagekey from .replace
         exception = check_and_attempt_clearing(
@@ -538,9 +534,7 @@ def store_artifacts(
             # Stop here: the next artifact would lose its file and keep its row.
             logger.warning(f"clean up after the failed upload stopped: {error}")
         raise RuntimeError(
-            prepare_error_message(
-                artifacts, stored_artifacts, exception, saved_records, using
-            )
+            prepare_error_message(artifacts, stored_artifacts, exception, saved_records)
         ) from exception
 
 
@@ -548,8 +542,7 @@ def prepare_error_message(
     artifacts: Iterable[Artifact],
     stored_artifacts: list[Artifact],
     exception: Exception,
-    saved_records: str = "",
-    using: str | None = None,
+    saved_records: str,
 ) -> str:
     # Deleting a row clears its pk.
     unfinished_artifacts = [
@@ -565,30 +558,18 @@ def prepare_error_message(
         error_message += "No artifacts finished saving.\n"
     if unfinished_artifacts:
         error_message += (
-            "These artifacts are in the database but did not finish saving:\n"
+            "These artifacts were written to the database but did not finish saving:\n"
         )
         error_message += _list_artifacts(unfinished_artifacts)
-    if saved_records or stored_artifacts or unfinished_artifacts:
-        error_message += _describe_transaction(using)
-    return f"{error_message}\n{exception}"
+    return f"{error_message}{ROLLBACK_NOTE}\n{exception}"
 
 
 def _list_artifacts(artifacts: Iterable[Artifact]) -> str:
-    keys = {artifact.uid: artifact.key for artifact in artifacts}
+    # Reading a deferred key would query, which fails if the connection was lost.
     return "".join(
-        f"- {uid} ({key})\n" if key else f"- {uid}\n" for uid, key in keys.items()
+        f"- {artifact.uid} {vars(artifact).get('key') or ''}".rstrip() + "\n"
+        for artifact in artifacts
     )
-
-
-def _describe_transaction(using: str | None) -> str:
-    # get_autocommit() would reconnect and hide the error if the database is down.
-    connection = connections[using or "default"]
-    if connection.connection is not None and not connection.autocommit:
-        return (
-            "The caller-managed transaction can still commit or roll back database writes. "
-            "Storage writes are not rolled back with the database.\n"
-        )
-    return "Completed database writes are committed.\n"
 
 
 def upload_artifact(
