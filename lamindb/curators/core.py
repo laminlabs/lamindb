@@ -407,7 +407,8 @@ def _resolve_record_categorical_from_sheet_export(
     - Does not replace dtype-based validation — dtype still defines *what* to validate.
     - Returns `None` for dataframes without source rows, so normal name lookup
       resolves their values. Values that the source rows do not link to, such as a
-      value edited after the export, are resolved the same way.
+      value edited after the export, are resolved the same way. So are the values of
+      rows whose uid is missing or matches no record.
     - Does not keep a link whose row no longer holds the value, if the dataframe
       carries row uids.
 
@@ -441,6 +442,7 @@ def _resolve_record_categorical_from_sheet_export(
     uid_col = encode_lamindb_fields_as_columns(RecordModel, "uid")
     row_filter: dict[str, Any]
     row_values: set[tuple[str, str]] | None = None
+    values_of_unknown_rows: set[str] = set()
     if source_record_ids is not None:
         row_filter = {"record_id__in": source_record_ids}
     elif uid_col in dataset.columns:
@@ -450,6 +452,12 @@ def _resolve_record_categorical_from_sheet_export(
             (row_uid, value)
             for row_uid, cell in zip(dataset[uid_col].astype(str), cat_vector.values)
             for value in _flatten_unique([cell])
+        }
+        known_uids = set(
+            RecordModel.objects.filter(uid__in=row_uids).values_list("uid", flat=True)
+        )
+        values_of_unknown_rows = {
+            value for row_uid, value in row_values if row_uid not in known_uids
         }
     else:
         return None
@@ -481,6 +489,7 @@ def _resolve_record_categorical_from_sheet_export(
         ):
             records_by_id[record.id] = record
             linked_field_values.add(field_value)
+    linked_field_values -= values_of_unknown_rows
 
     validated_values = [v for v in str_values if v in linked_field_values]
     remaining_values = [v for v in str_values if v not in linked_field_values]

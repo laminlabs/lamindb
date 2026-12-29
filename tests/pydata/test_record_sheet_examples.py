@@ -563,27 +563,53 @@ def test_dataframe_values_ignore_matching_index_in_record_frames(plates, rows):
 
 def test_edited_export_links_supplied_values(plates):
     left, _, kits = plates
-    schema = ln.Schema([left.schema.members.get(name="plate_reagent")]).save()
-    source = ln.Record(name="Unindexed", is_type=True, schema=schema).save()
-    ln.Record.from_dataframe(
-        pd.DataFrame({"plate_reagent": ["kit-a", "kit-c"]}), type=source
-    ).save()
+    kit_type = kits["kit-a"].type
     kits["kit-c"].name = "kit-a"
     kits["kit-c"].save()
-    df = source.to_dataframe()
-    assert "__lamindb_record_uid__" in df.columns
-    df["plate_reagent"] = pd.Categorical(["kit-a", "kit-b"])
+    kits["buffer"] = ln.Record(name="buffer", type=kit_type).save()
+    kits["unnamed"] = ln.Record(type=kit_type).save()
+    additives = ln.Feature(name="plate_additives", dtype=list[kit_type]).save()
+    reagent = left.schema.members.get(name="plate_reagent")
+    schema = ln.Schema([reagent, additives]).save()
+    source = ln.Record(name="Unindexed", is_type=True, schema=schema).save()
+    rows = [
+        ln.Record(
+            type=source,
+            features={"plate_reagent": kits[kit], "plate_additives": [kits[additive]]},
+        ).save()
+        for kit, additive in [("kit-a", "unnamed"), ("kit-c", "buffer")]
+    ]
 
-    artifact = ln.Artifact.from_dataframe(df, key="edited.csv", schema=schema).save()
-    try:
-        assert sorted(artifact.records.to_list("uid")) == sorted(
-            [kits["kit-a"].uid, kits["kit-b"].uid]
-        )
-    finally:
+    def linked_kits(reagents, uid_dtype):
+        df = source.to_dataframe().sort_index()
+        df = df.astype({"__lamindb_record_uid__": uid_dtype})
+        df["plate_reagent"] = pd.Categorical(reagents)
+        df["plate_additives"] = [None, ["buffer"]]
+        df.attrs["plate_additives"] = "list_of_categories"
+        artifact = ln.Artifact.from_dataframe(
+            df, key="edited.parquet", schema=schema
+        ).save()
+        uids = artifact.records.to_list("uid")
         artifact.delete(permanent=True)
+        return {name for name, kit in kits.items() if kit.uid in uids}
+
+    try:
+        assert linked_kits(["kit-a", "kit-b"], str) == {"kit-a", "kit-b", "buffer"}
+
+        for row, uid in zip(rows, ["1234567890123456", "2234567890123456"]):
+            row.uid = uid
+            row.save()
+        assert linked_kits(["kit-a", "kit-a"], int) == {"kit-a", "kit-c", "buffer"}
+
+        rows[0].uid = "0234567890123456"
+        rows[0].save()
+        with pytest.raises(ln.errors.ValidationError, match="Ambiguous match"):
+            linked_kits(["kit-a", "kit-a"], int)
+    finally:
         source.records.all().delete(permanent=True)
         source.delete(permanent=True)
         schema.delete(permanent=True)
+        additives.delete(permanent=True)
 
 
 def test_to_artifact_exports_all_records():
