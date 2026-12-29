@@ -2813,6 +2813,8 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             for name, value in pending.items():
                 setattr(self, name, value)
             raise
+        if self.is_latest:
+            self._install_virtual_key_cache(kwargs.get("using"))
 
     def _publish(self, **kwargs) -> None:
         """Clear `so` and publish this version.
@@ -2863,8 +2865,6 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             self._revises = None
             self.is_latest = not newer_is_published
             super().save(**kwargs)
-        if self.is_latest:
-            self._install_virtual_key_cache(using)
 
     @property
     @deprecated("schemas")

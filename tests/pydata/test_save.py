@@ -240,7 +240,7 @@ def test_failed_recovery_of_a_stopped_upload(tmp_path, monkeypatch, kind):
     assert (recovered.path / "b.txt").read_text() == "b"
 
 
-def test_failed_publication_can_be_retried(tmp_path):
+def test_failed_publication_can_be_retried(tmp_path, monkeypatch):
     from django.db import OperationalError, connection
 
     source = tmp_path / "first.txt"
@@ -265,6 +265,15 @@ def test_failed_publication_can_be_retried(tmp_path):
     assert ln.Artifact.objects.get(uid=previous.uid).is_latest
     assert first.path.exists()
     assert not ln.Artifact.objects.filter(uid=second.uid).exists()
+
+    def fail_cache(*args, **kwargs):
+        raise OSError("cache is full")
+
+    # this fails after the publication is committed
+    with monkeypatch.context() as full:
+        full.setattr(ln.Artifact, "_install_virtual_key_cache", fail_cache)
+        with pytest.raises(OSError, match="cache is full"):
+            ln.save(artifacts)
     ln.save(artifacts)
     for artifact in artifacts:
         current = ln.Artifact.objects.get(uid=artifact.uid)
