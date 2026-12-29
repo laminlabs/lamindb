@@ -29,9 +29,9 @@ If an upload process is externally killed during Phase 2, `so` stays set and `_s
 
 All versions of a folder share one storage path by default, as do versions of a file that is stored under its key. If saving a new version there is interrupted, or the database fails after the upload, the new version stays incomplete. The older version stays published although its files may be missing or may already be the new ones.
 
-If you call `save()` inside your own database transaction, a database error after the upload has the same effect as a killed process: the rollback restores the metadata but not the stored file.
+If you call `save()` inside your own database transaction, a database error after the upload has the same effect as a killed process: the rollback restores the metadata but not the stored file. To complete the artifact, call `save()` again on the same object.
 
-If a second process replaces an artifact while the first is still uploading it, the second takes over and `save()` fails in the first. The artifact is marked as incomplete again if the first process may have overwritten the new content.
+If a second process replaces an artifact while the first is still uploading it, the second takes over and `save()` fails in the first. If the first process may have overwritten the new content, it marks the artifact as incomplete again. It cannot do so if it is killed after it wrote its file. The artifact then stays published with the wrong content.
 
 When LaminDB overwrites a local file or any folder, it keeps the previous content next to it as `.<id>.backup` until the upload is done. Appending to a Lance dataset needs no backup, and a folder that the credentials cannot read is overwritten without one. A killed process can leave a backup behind. Pressing Ctrl+C during an upload to cloud storage leaves the artifact incomplete because the transfer can continue in the background.
 
