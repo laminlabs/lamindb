@@ -1201,6 +1201,7 @@ class BasicQuerySet(models.QuerySet):
         limit: int | None = SEARCH_QUERY_DEFAULT_LIMIT,
         order_by: str | None = "-id",
         record_metadata: bool = True,
+        _index_by_id: bool = False,
     ) -> pd.DataFrame:
         """{}"""  # noqa: D415
         import pandas as pd
@@ -1317,7 +1318,7 @@ class BasicQuerySet(models.QuerySet):
             self.model, df, field_names, cols_from_include, feature_qs, record_metadata
         )
         pk_name = self.model._meta.pk.name
-        if record_metadata:
+        if record_metadata or _index_by_id:
             encoded_pk_name = encode_lamindb_fields_as_columns(self.model, pk_name)
             if encoded_pk_name in df_reshaped.columns:
                 df_reshaped = df_reshaped.set_index(encoded_pk_name)
