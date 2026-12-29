@@ -1525,6 +1525,7 @@ def test_record_export_rejects_linked_artifact_without_key():
     sheet = ln.Record(name="keyless_sheet", is_type=True, schema=schemas[0]).save()
     label = ln.ULabel(name="keyless_label").save()
     artifact = ln.Artifact(".gitignore", description="keyless").save()
+    keyed = ln.Artifact("README.md", key="keyless_sheet_keyed.md").save()
     row = ln.Record(type=sheet, features={old: artifact}).save()
     n_runs = ln.Run.objects.count()
 
@@ -1539,10 +1540,13 @@ def test_record_export_rejects_linked_artifact_without_key():
         assert not ln.Artifact.objects.filter(key="keyless_sheet.csv").exists()
         assert ln.Run.objects.count() == n_runs
 
-        row.features.add_values({new: [label]})
-        assert sheet.to_dataframe()[new.name].tolist() == [[label.name]]
+        row.features.add_values({new: [label, keyed]})
+        exported = sheet.to_dataframe()[new.name].item()
+        assert sorted(exported) == [label.name, keyed.key]
     finally:
-        for obj in [row, sheet, *schemas, old, new, *feature_types, artifact, label]:
+        for obj in [row, sheet, *schemas, old, new, *feature_types]:
+            obj.delete(permanent=True)
+        for obj in [artifact, keyed, label]:
             obj.delete(permanent=True)
 
 
