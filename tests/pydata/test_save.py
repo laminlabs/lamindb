@@ -278,6 +278,32 @@ def test_replace_takes_over_an_upload(tmp_path, monkeypatch, error):
     assert not ln.Artifact.objects.get(uid=artifact.uid)._storage_ongoing
 
 
+def test_slow_upload_keeps_the_suffix_of_another_writer(tmp_path, monkeypatch):
+    source = tmp_path / "data.txt"
+    source.write_text(f"original {tmp_path.name}")
+    artifact = ln.Artifact(source, key=f"{tmp_path.name}/data.txt").save()
+    source.write_text(f"replacement {tmp_path.name}")
+    same_content = tmp_path / "data.md"
+    same_content.write_bytes(source.read_bytes())
+    artifact.replace(source)
+    finish = ln.Artifact._finish_artifact_storage
+
+    def replace_before_finish(self, **kwargs):
+        monkeypatch.setattr(ln.Artifact, "_finish_artifact_storage", finish)
+        other = ln.Artifact.objects.get(uid=artifact.uid)
+        other.replace(same_content)
+        other.save()
+        finish(self, **kwargs)
+
+    monkeypatch.setattr(ln.Artifact, "_finish_artifact_storage", replace_before_finish)
+    with pytest.raises(ValueError, match="Another process changed"):
+        artifact.save()
+    current = ln.Artifact.objects.get(uid=artifact.uid)
+    assert current.suffix == ".md"
+    assert current._storage_ongoing
+    assert current.path.read_bytes() == source.read_bytes()
+
+
 def test_failed_publication_can_be_retried(tmp_path, monkeypatch):
     from django.db import OperationalError, connection
 

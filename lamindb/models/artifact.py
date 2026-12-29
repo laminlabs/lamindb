@@ -2863,7 +2863,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             return True
         # without a token, an earlier attempt may have published this content
         return token != self._upload_token and (
-            token is not None or row.hash != self.hash
+            token is not None or (row.hash, row.suffix) != (self.hash, self.suffix)
         )
 
     def _mark_if_taken_over(
@@ -2873,8 +2873,8 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
 
         Both writers wrote to the same path, so the row of the other writer may not
         describe the content there, unless this writer stored (`is_stored`) content
-        with the same hash. This writer gives up its token, because it cannot publish
-        anymore.
+        with the same hash and suffix. This writer gives up its token, because it
+        cannot publish anymore.
         """
         from django.db import transaction
 
@@ -2888,7 +2888,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             aux = row._aux or {}
             if aux.get("so") == self._upload_token:
                 return False
-            if not is_stored or row.hash != self.hash:
+            if not is_stored or (row.hash, row.suffix) != (self.hash, self.suffix):
                 rows.update(_aux={**aux, "so": base62_8()})
                 logger.warning(
                     f"artifact {self.uid} is incomplete because another process changed"
