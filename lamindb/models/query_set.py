@@ -517,14 +517,6 @@ def get_exported_dtypes(registry: Registry, feature: Feature) -> list[dict[str, 
     return dtypes
 
 
-def _explicit_feature_names(features: list[str] | str | None) -> list[str] | None:
-    if isinstance(features, list):
-        return features
-    if isinstance(features, str) and features != "queryset":
-        return [features]
-    return None
-
-
 def get_feature_annotate_kwargs(
     registry: Registry,
     features: list[str] | str | None,
@@ -603,8 +595,11 @@ def get_feature_annotate_kwargs(
         feature_ids = list(set(feature_ids))  # remove duplicates
 
     feature_qs = Feature.connect(qs.db).filter(_dtype_str__isnull=False)
-    explicit_feature_names = _explicit_feature_names(features)
-    if explicit_feature_names is not None:
+    explicit_feature_names = None
+    if isinstance(features, list) or (
+        isinstance(features, str) and features != "queryset"
+    ):
+        explicit_feature_names = features if isinstance(features, list) else [features]
         feature_qs = feature_qs.filter(name__in=explicit_feature_names)
         if len(explicit_feature_names) != feature_qs.count():
             logger.warning(

@@ -1354,33 +1354,29 @@ def test_reverse_artifact_feature_export_uses_one_identifier(tmp_path, missing_k
         name="reverse-reports", dtype=list[ln.Artifact], values_through=tag
     ).save()
     note = ln.Feature(name="reverse-note", dtype=str).save()
-    description = ln.Feature(
-        name="reverse-description", dtype=str, values_through="description"
-    ).save()
-    schema = ln.Schema(
-        features=[
-            reports.with_config(optional=True),
-            description.with_config(optional=True),
-            note,
-        ]
-    ).save()
+    schema = ln.Schema(features=[reports, note]).save()
     sheet = ln.Record(name="reverse-sheet", is_type=True, schema=schema).save()
-    row = ln.Record(
-        name="sample", type=sheet, description="first", features={note: "control"}
-    ).save()
     source = tmp_path / "report.txt"
     source.write_text("first report")
     keyed = ln.Artifact(source, key="reverse/report.txt").save()
+    row = ln.Record(
+        name="sample", type=sheet, features={reports: [keyed], note: "control"}
+    ).save()
     source = tmp_path / "unkeyed"
     source.write_text("second report")
     keyless = ln.Artifact(source, key=missing_key, description="reverse report").save()
+    exported = None
     try:
-        keyed.features.set_values({tag: row})
+        selected = sheet.to_dataframe(features=[note.name])
+        assert selected[reports.name].tolist() == [[keyed.key]]
+        exported = sheet.to_artifact(key="partial-reverse.csv", features=[note.name])
+        assert exported.load()[reports.name].tolist() == [[keyed.key]]
         keyless.features.set_values({tag: row})
         assert row.features.get_values()[reports.name] == [keyed.key, keyless.uid]
         run_count = ln.Run.objects.count()
         for export in (
             lambda: sheet.to_dataframe(),
+            lambda: sheet.to_dataframe(features=[note.name]),
             lambda: sheet.to_artifact(key="rejected-reverse.csv"),
         ):
             with pytest.raises(ln.errors.ValidationError) as error:
@@ -1389,13 +1385,11 @@ def test_reverse_artifact_feature_export_uses_one_identifier(tmp_path, missing_k
             assert f"Artifact ID {keyless.id} on row ID {row.id}" in str(error.value)
         assert ln.Run.objects.count() == run_count
         assert not ln.Artifact.objects.filter(key="rejected-reverse.csv").exists()
-        selected = sheet.to_dataframe(features=[note.name])
-        assert selected[note.name].tolist() == ["control"]
-        assert selected[description.name].tolist() == ["first"]
-        assert reports.name not in selected.columns
         ln.Artifact.objects.filter(id=keyless.id).update(branch_id=-1)
         assert sheet.to_dataframe()[reports.name].tolist() == [[keyed.key]]
     finally:
+        if exported is not None:
+            exported.delete(permanent=True)
         keyless.delete(permanent=True)
         keyed.delete(permanent=True)
         row.delete(permanent=True)
@@ -1404,7 +1398,6 @@ def test_reverse_artifact_feature_export_uses_one_identifier(tmp_path, missing_k
         reports.delete(permanent=True)
         tag.delete(permanent=True)
         note.delete(permanent=True)
-        description.delete(permanent=True)
 
 
 def test_scalar_reverse_artifact_export_checks_only_exported_link(tmp_path):

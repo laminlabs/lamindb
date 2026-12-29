@@ -1040,9 +1040,10 @@ class Registry(ModelBase):
                 If `"privates"`, includes private fields (fields starting with `_`).
             features: Configure the features to include. Can be a feature name or a list of such names.
                 Only available for `Artifact`, `Record`, and `Run`.
-                Raises `ValidationError` if a feature refers to artifacts by key, as with
-                `dtype=ln.Artifact`, and a linked artifact has no key. Set the key and save
-                the artifact, or link it through a feature with dtype `Artifact.uid`.
+                Raises `ValidationError` if an exported feature refers to artifacts by
+                key, as with `dtype=ln.Artifact`, and a linked artifact has no key. Set
+                the key and save the artifact, or link it through a feature with dtype
+                `Artifact.uid`.
             limit: Maximum number of rows to display. Defaults to 20. If `None`,
                 includes all results.
             order_by: Field name to order the records by. Prefix with '-' for descending order.
