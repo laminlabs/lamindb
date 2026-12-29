@@ -152,9 +152,10 @@ def store_file_or_folder(
 ) -> UPath | None:
     """Store file or folder (localpath) at storagepath.
 
-    With `preserve_existing`, a failed write leaves the previous content at
-    `storage_path`. Returns the backup of that content if the write made one, for
-    the caller to pass to `discard_backup()`.
+    With `preserve_existing`, a failed write puts the previous content back at
+    `storage_path`, except for a single cloud object, see
+    `content_may_have_changed()`. Returns the backup of that content if the write
+    made one, for the caller to pass to `discard_backup()`.
     """
     local_path = UPath(local_path)
     # A `.lance` directory is an append-only version store. Copying it by
@@ -179,13 +180,45 @@ def store_file_or_folder(
         return None
     if preserve_existing and isinstance(storage_path, LocalPathClasses):
         return _overwrite_local(local_path, storage_path, print_progress, **kwargs)
-    # Uploading a single object to the cloud either replaces it or leaves it as it was.
     if preserve_existing and local_path.is_dir():
         return _overwrite_cloud_folder(
             local_path, storage_path, print_progress, **kwargs
         )
     _store_file_or_folder(local_path, storage_path, print_progress, **kwargs)
     return None
+
+
+def stat_uncached(path: UPath) -> os.stat_result | None:
+    """Stat `path` without a cached listing. Returns `None` if nothing is there."""
+    path.fs.invalidate_cache(path.path)
+    try:
+        return path.stat()
+    except FileNotFoundError:
+        return None
+
+
+def content_may_have_changed(
+    local_path: AnyPathStr,
+    storage_path: UPath,
+    previous: os.stat_result | None,
+    error: Exception,
+) -> bool:
+    """Whether a failed `store_file_or_folder()` may have changed `storage_path`.
+
+    `previous` is the result of `stat_uncached()` before the write.
+    """
+    if isinstance(error, PreviousContentNotRestored):
+        return True
+    if isinstance(storage_path, LocalPathClasses):
+        return False
+    if previous is not None and UPath(local_path).is_dir():
+        # the write restored the folder from its backup
+        return False
+    # a server can store an object and still answer with an error
+    try:
+        return stat_uncached(storage_path) != previous
+    except Exception:
+        return True
 
 
 class PreviousContentNotRestored(RuntimeError):

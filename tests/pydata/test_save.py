@@ -193,37 +193,31 @@ def test_replacement_keeps_its_file_if_the_row_is_rejected(tmp_path, suffix):
     assert path.read_bytes() == source.read_bytes()
 
 
-@pytest.mark.parametrize("replacing", [False, True])
-def test_failed_recovery_of_a_stopped_upload(tmp_path, monkeypatch, replacing):
+@pytest.mark.parametrize("kind", ["new", "replacement", "version"])
+def test_failed_recovery_of_a_stopped_upload(tmp_path, monkeypatch, kind):
     folder = tmp_path / "folder"
     folder.mkdir()
     (folder / "a.txt").write_text(f"a {tmp_path.name}")
     key = f"{tmp_path.name}/folder"
-    if replacing:
-        artifact = ln.Artifact(folder, key=key).save()
-        (folder / "b.txt").write_text("b")
+    artifact = None if kind == "new" else ln.Artifact(folder, key=key).save()
+    (folder / "b.txt").write_text("b")
+    if kind == "replacement":
         artifact.replace(folder)
     else:
-        (folder / "b.txt").write_text("b")
         artifact = ln.Artifact(folder, key=key)
     allow_copy = _fail_copy_of(monkeypatch, "b.txt", PermissionError("unreadable"))
     with monkeypatch.context() as stopped:
         stopped.setattr(ln.Artifact, "_abort_upload", lambda *args, **kwargs: None)
         with pytest.raises(OSError, match="unreadable"):
             artifact.save()
-    row = ln.Artifact.objects.get(uid=artifact.uid)
-    path = row.path
-    assert row._storage_ongoing and row.hash == artifact.hash
+    path = ln.Artifact.objects.get(uid=artifact.uid).path
+    stored = {file.name: file.read_bytes() for file in path.iterdir()}
 
-    recovered = ln.Artifact(folder, key=key, recover_upload=True)
+    # The content could belong to a published artifact, so both stay as they are.
     with pytest.raises(OSError, match="unreadable"):
-        recovered.save()
-    row = ln.Artifact.objects.filter(uid=artifact.uid).first()
-    if replacing:
-        assert row is not None and row._storage_ongoing
-    else:
-        assert row is None
-        assert not path.exists()
+        ln.Artifact(folder, key=key, recover_upload=True).save()
+    assert ln.Artifact.objects.get(uid=artifact.uid)._storage_ongoing
+    assert {file.name: file.read_bytes() for file in path.iterdir()} == stored
     allow_copy()
     recovered = ln.Artifact(folder, key=key, recover_upload=True).save()
     assert not recovered._storage_ongoing
@@ -261,6 +255,120 @@ def test_failed_publication_can_be_retried(tmp_path):
         assert current.is_latest and not current._storage_ongoing
         assert artifact.path.exists()
     assert not ln.Artifact.objects.get(uid=previous.uid).is_latest
+
+
+def test_replacement_is_undone_if_a_link_is_denied(tmp_path, monkeypatch):
+    from django.db.models.query import QuerySet
+
+    source = tmp_path / "data.txt"
+    source.write_text(f"original {tmp_path.name}")
+    artifact = ln.Artifact(source, key=f"{tmp_path.name}/data.txt").save()
+    published = _columns(artifact)
+    source.write_text(f"replacement {tmp_path.name}")
+    artifact.replace(source)
+    project = ln.Project(name=tmp_path.name).save()
+    monkeypatch.setattr(ln.context, "_project", project)
+
+    def deny(*args, **kwargs):
+        raise PermissionError("link denied")
+
+    with monkeypatch.context() as denied:
+        denied.setattr(QuerySet, "bulk_create", deny)
+        with pytest.raises(PermissionError, match="link denied"):
+            artifact.save()
+    assert _columns(artifact) == published
+    artifact.save()
+    assert ln.Artifact.get(artifact.uid).path.read_bytes() == source.read_bytes()
+
+
+def test_rejected_row_raises_its_own_error_in_a_transaction(tmp_path):
+    from django.db import IntegrityError, transaction
+
+    source = tmp_path / "data.txt"
+    source.write_text(tmp_path.name)
+    artifact = ln.Artifact(source, key=f"{tmp_path.name}/data.txt")
+    artifact.is_locked = None
+    with pytest.raises(IntegrityError, match="is_locked"), transaction.atomic():
+        artifact.save()
+
+
+def test_retried_upload_keeps_the_source_file(tmp_path, monkeypatch):
+    from lamindb_setup import settings as setup_settings
+
+    storage = ln.Storage(root=(tmp_path / "local").as_posix()).save()
+    source = tmp_path / "data.txt"
+    source.write_text(tmp_path.name)
+    artifact = ln.Artifact(source, key=f"{tmp_path.name}/data.txt", storage=storage)
+    monkeypatch.setattr(setup_settings.instance, "_keep_artifacts_local", True)
+    allow_copy = _fail_copy_of(monkeypatch, source.name, PermissionError("unreadable"))
+    with pytest.raises(PermissionError, match="unreadable"):
+        artifact.save(upload=True)
+    allow_copy()
+    artifact.save(upload=True)
+    assert artifact.path.read_text() == tmp_path.name
+    assert source.exists()
+
+
+@pytest.mark.parametrize("kind", ["denied", "stored", "stale listing", "write-only"])
+def test_failed_cloud_upload_restores_only_an_unchanged_object(
+    tmp_path, monkeypatch, kind
+):
+    root = UPath(f"memory://{tmp_path.name}")
+    monkeypatch.setattr(ln.settings.storage, "_root", root)
+    monkeypatch.setattr(
+        ln.settings.storage,
+        "cloud_to_local_no_update",
+        lambda path, **kwargs: tmp_path / "cache" / path.name,
+    )
+    source = tmp_path / "data.txt"
+    source.write_text(f"original {tmp_path.name}")
+    artifact = ln.Artifact(source, key=f"{tmp_path.name}/data.txt").save()
+    path = artifact.path
+    published = _columns(artifact)
+    replacement = tmp_path / "replacement.txt"
+    replacement.write_text(f"replacement {tmp_path.name}")
+    artifact.replace(replacement)
+    put_file, info, invalidate_cache = (
+        getattr(root.fs, name) for name in ("put_file", "info", "invalidate_cache")
+    )
+    is_stale = kind == "stale listing"
+
+    def refresh(*args):
+        nonlocal is_stale
+        is_stale = False
+        invalidate_cache(*args)
+
+    def limited_info(remote_path, **kwargs):
+        if kind == "write-only":
+            raise PermissionError("read denied")
+        if is_stale:
+            raise FileNotFoundError(remote_path)
+        return info(remote_path, **kwargs)
+
+    def fail_upload(local_path, remote_path, **kwargs):
+        refresh(remote_path)
+        if kind == "stored":
+            put_file(local_path, remote_path, **kwargs)
+        raise PermissionError("upload denied")
+
+    with monkeypatch.context() as limited:
+        limited.setattr(root.fs, "invalidate_cache", refresh)
+        limited.setattr(root.fs, "info", limited_info)
+        limited.setattr(root.fs, "put_file", fail_upload)
+        with pytest.raises(PermissionError, match="upload denied"):
+            artifact.save()
+    stored = replacement if kind == "stored" else source
+    assert path.read_bytes() == stored.read_bytes()
+    if kind in {"denied", "stale listing"}:
+        assert _columns(artifact) == published
+    else:
+        assert _columns(artifact)["_aux"] is not None
+
+    with monkeypatch.context() as limited:
+        limited.setattr(root.fs, "info", limited_info)
+        artifact.save()
+    assert _columns(artifact)["_aux"] is None
+    assert path.read_bytes() == replacement.read_bytes()
 
 
 @pytest.mark.parametrize("shared", [False, True])

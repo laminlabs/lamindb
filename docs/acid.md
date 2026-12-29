@@ -25,9 +25,9 @@ To prevent dangling metadata or orphaned files, LaminDB executes a save operatio
 
 If an upload process is externally killed during Phase 2, `so` stays set and `_storage_ongoing` remains true. This is visible in the UI, and the system knows the data is incomplete. You can then re-run `lamin save` or `artifact.save()` to attempt uploading the artifact a second time.
 
-`artifact.replace()` followed by `artifact.save()` goes through the same phases. Phase 1 writes the new metadata, so a database error leaves the published file untouched. If the upload raises an error, LaminDB puts back the previous metadata, and the previous file or folder stays in place. If the process is killed, the artifact stays marked as incomplete because its file may be the previous or the new one.
+`artifact.replace()` followed by `artifact.save()` goes through the same phases. If the database refuses the new metadata in Phase 1, the published file is not touched. If the upload fails in Phase 2, LaminDB puts back the previous metadata and the previous content. The artifact stays marked as incomplete if LaminDB cannot confirm that the previous content is in place, for example because the process was killed, or because cloud storage returned an error although it may have stored the new file. It also stays incomplete if the database fails in Phase 3, after the new file is stored. In each case, save the artifact again.
 
-An overwritten folder or local file is first kept next to the original as `.<name>.<id>.backup` and deleted after the upload. A killed process can leave this backup behind. Pressing Ctrl+C during an upload to cloud storage also leaves the artifact incomplete, because the transfer can continue in the background.
+When LaminDB overwrites a local file or any folder, it keeps the previous content next to it as `.<name>.<id>.backup` until the upload is done. Appending to a Lance dataset needs no backup, and a folder that the credentials cannot read is overwritten without one. A killed process can leave a backup behind. Pressing Ctrl+C during an upload to cloud storage leaves the artifact incomplete because the transfer can continue in the background.
 
 ### ACID guarantees for collections
 

@@ -545,24 +545,34 @@ def upload_artifact(
         )
     if getattr(artifact, "_to_store", False):
         logger.save(f"storing artifact '{artifact.uid}' at '{storage_path}'")
-        artifact._owns_storage = artifact._owns_storage or not storage_path.exists()
+        previous = None
+        try:
+            previous = paths.stat_uncached(storage_path)
+            artifact._owns_storage = previous is None
+        except PermissionError:
+            logger.debug(f"no permission to check whether {storage_path} exists")
+        is_recovery = artifact._storage_changed
         artifact._storage_changed = True
         try:
             backup = paths.store_file_or_folder(
                 artifact._local_filepath,
                 storage_path,
                 print_progress=print_progress,
-                preserve_existing=not artifact._owns_storage,
+                preserve_existing=previous is not None,
                 **kwargs,
             )
         except BaseException as error:
-            # fsspec finishes an interrupted cloud upload in a background thread
-            still_uploading = cache_path is not None and not isinstance(
-                error, Exception
-            )
-            artifact._storage_changed = still_uploading or isinstance(
-                error, paths.PreviousContentNotRestored
-            )
+            if isinstance(error, Exception):
+                artifact._storage_changed = is_recovery or (
+                    not artifact._owns_storage
+                    and paths.content_may_have_changed(
+                        artifact._local_filepath, storage_path, previous, error
+                    )
+                    and artifact._has_published_storage(using)
+                )
+            else:
+                # fsspec finishes an interrupted cloud upload in a background thread
+                artifact._storage_changed = is_recovery or cache_path is not None
             raise
         if backup is not None:
             paths.discard_backup(backup)

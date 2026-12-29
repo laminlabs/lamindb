@@ -1780,9 +1780,9 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
     _upload_token: str | None = None
     # Column values of the published row that the pending row replaced.
     _published_values: dict[str, Any] | None = None
-    # No published artifact has content at the storage path.
+    # This upload found nothing at the storage path, so it may delete what is there.
     _owns_storage: bool = False
-    # The storage path no longer holds, or may still lose, its earlier content.
+    # The storage path may not hold its published content, so the row stays pending.
     _storage_changed: bool = False
 
     @property
@@ -2644,13 +2644,10 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             published_values = committed
         elif token == self._upload_token and not self._storage_changed:
             published_values = self._published_values
+        self._owns_storage = False
         # Without published values, a pending row was left by a stopped upload.
-        self._owns_storage = (
-            token is not None
-            and published_values is None
-            and self._has_exclusive_storage(using)
-        )
-        self._storage_changed = False
+        self._storage_changed = token is not None and published_values is None
+        self._published_values = published_values
         self._assign_storage_ongoing()
         super().save(**kwargs)
         self._check_upload_owner()
@@ -2658,12 +2655,14 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             # save() returned a published artifact that already has this content
             self._to_store = False
             self._clear_storagekey = None
-            published_values = None
-        self._published_values = published_values
+            self._published_values = None
 
-    def _has_exclusive_storage(self, using: str | None) -> bool:
+    def _has_published_storage(self, using: str | None) -> bool:
+        """Whether a published row may describe the content at the storage path."""
         from ..core.storage import paths
 
+        if self._published_values is not None:
+            return True
         storage_key = paths.auto_storage_key_from_artifact(self)
         others = (
             self.__class__.objects.using(using)
@@ -2675,8 +2674,8 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             )
             .exclude(pk=self.pk)
         )
-        return all(
-            paths.auto_storage_key_from_artifact(other) != storage_key
+        return any(
+            paths.auto_storage_key_from_artifact(other) == storage_key
             for other in others
         )
 
@@ -2703,21 +2702,34 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         elif (row := reservation.first()) is not None:
             row._delete_skip_storage()
             self.pk = row.pk
+            self._state.adding = True
 
     def _abort_upload(self, *, using: str | None = None) -> None:
         """Delete this upload's bytes, then undo its pending row.
 
-        The row stays pending if its published content is already overwritten, or if
-        the bytes of a new artifact cannot be deleted.
+        The row stays pending if published content at its path may have changed, or
+        if the bytes of a new artifact cannot be deleted.
         """
-        from django.db import transaction
+        from django.db import connections, transaction
 
         from ..core.storage import paths
 
         token = self._owned_upload_token()
-        if token is None or self._storage_changed:
+        if token is None:
+            return
+        if self._storage_changed:
+            storage_key = paths.auto_storage_key_from_artifact(self)
+            name = storage_key.rsplit("/", 1)[-1]
+            logger.warning(
+                f"artifact {self.uid} stays incomplete because {storage_key} may not"
+                " hold its content, save it again. If its previous content was backed"
+                f" up, it is next to it as .{name}.*.backup"
+            )
             return
         using = using or self._state.db
+        if connections[using or "default"].needs_rollback:
+            # the rollback of the caller's transaction restores the row
+            return
         with transaction.atomic(using=using):
             row = (
                 self.__class__.objects.using(using)
@@ -2728,9 +2740,6 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             if row is None:
                 return
             is_published = self._published_values is not None
-            if row.is_latest and not is_published:
-                # A stopped replacement. Its published content may be lost.
-                return
             if self._owns_storage:
                 storage_key = paths.auto_storage_key_from_artifact(self)
                 try:
@@ -2961,6 +2970,8 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
     @classmethod
     def _reserve_streaming(cls, suffix: str, **kwargs) -> Artifact:
         """Insert a pending artifact and return it. No file and no hash yet."""
+        from ..core.storage import paths
+
         overwrite_versions = kwargs.pop("overwrite_versions")
         key = kwargs.pop("key", None)
         description = kwargs.pop("description", None)
@@ -3013,7 +3024,9 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         )
         artifact._reserve()
         try:
-            artifact._owns_storage = not artifact.path.exists()
+            artifact._owns_storage = paths.stat_uncached(artifact.path) is None
+        except PermissionError:
+            logger.debug(f"no permission to check whether {artifact.path} exists")
         except Exception:
             artifact._release_reservation()
             raise
@@ -4475,19 +4488,15 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         # The same object can publish after the upload returned and finish failed.
         # A new object does not have this flag, so a file on the path is not enough.
         resume_publish = self._storage_changed and self._storage_ongoing
+        using = kwargs.get("using", None)
         if flag_complete:
             if is_not_artifact_storage_managed_by_current_instance:
                 raise ValueError(
                     "Cannot save an artifact to a storage location that is not managed by the current instance."
                 )
-            # The row, uid, and storage path are fixed before the upload.
-            self._reserve(**kwargs)
-        elif not resume_publish:
-            super().save(**kwargs)
-
-        using = kwargs.get("using", None)
-        if flag_complete:
             try:
+                # The row, uid, and storage path are fixed before the upload.
+                self._reserve(**kwargs)
                 exception_upload = check_and_attempt_upload(
                     self,
                     using,
@@ -4504,6 +4513,8 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             # pass kwargs below because it can contain `using`.
             # A new version becomes latest here.
             self._finish_artifact_storage(**kwargs)
+        else:
+            super().save(**kwargs)
         # this is triggered by replace(), and by a retry after the upload returned
         exception_clear = check_and_attempt_clearing(
             self,
