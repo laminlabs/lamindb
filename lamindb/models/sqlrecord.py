@@ -613,7 +613,12 @@ def init_self_from_db(
     self._state.adding = False  # mimic from_db
     self._state.db = db
     # if run was not set on the existing record, set it to the current_run
-    if hasattr(self, "run_id") and self.run_id is None and current_run() is not None:
+    if (
+        db in {None, "default"}  # the current run is not on another database
+        and hasattr(self, "run_id")
+        and self.run_id is None
+        and current_run() is not None
+    ):
         logger.warning(f"run was not set on {self}, setting to current run")
         self.run = current_run()
 
@@ -1752,6 +1757,8 @@ class BaseSQLRecord(models.Model, metaclass=Registry):
                 ) == "Artifact" and self._reassign_colliding_artifact_uid(e):
                     return self.save(*args, **kwargs)
                 error_msg = str(e)
+                # the database that refused the row
+                target_db = using or self._state.db or "default"
                 # error for hash/uid duplication
                 registry = get_registry_name(self)
                 if (
@@ -1772,7 +1779,9 @@ class BaseSQLRecord(models.Model, metaclass=Registry):
                         query_fields["storage"] = self.storage
                     # the get here is Django's get and not aware of the trash or other branches
                     # but generally we bypass branch_id in queries for hash also in LaminDB's get()
-                    pre_existing_record = self.__class__.get(**query_fields)
+                    pre_existing_record = self.__class__.objects.using(target_db).get(
+                        **query_fields
+                    )
                     from_trash = (
                         "from trash" if pre_existing_record.branch_id == -1 else ""
                     )
@@ -1780,7 +1789,7 @@ class BaseSQLRecord(models.Model, metaclass=Registry):
                     logger.warning(
                         f"returning {self.__class__.__name__.lower()} {from_trash} with same hash & key: {pre_existing_record}"
                     )
-                    init_self_from_db(self, pre_existing_record)
+                    init_self_from_db(self, pre_existing_record, target_db)
                     if registry in {"Artifact", "Collection"}:
                         from ._lineage import populate_recreating_run
 
@@ -1801,7 +1810,7 @@ class BaseSQLRecord(models.Model, metaclass=Registry):
                 ):
                     unique_fields = parse_violated_field_from_error_message(error_msg)
                     # here we query against the all branches with .objects
-                    pre_existing_record = self.__class__.objects.get(
+                    pre_existing_record = self.__class__.objects.using(target_db).get(
                         **{field: getattr(self, field) for field in unique_fields}
                     )
                     # if the existing record is in the default branch, we just return it
@@ -1818,7 +1827,7 @@ class BaseSQLRecord(models.Model, metaclass=Registry):
                             {f: getattr(self, f) for f in field_names},
                         )
                         pre_existing_record.save()
-                    init_self_from_db(self, pre_existing_record)
+                    init_self_from_db(self, pre_existing_record, target_db)
                 elif (
                     isinstance(e, ProgrammingError)
                     and "new row violates row-level security policy" in error_msg

@@ -595,3 +595,34 @@ def test_from_dataframe_bulk_save_using_type_not_on_target_raises():
         assert ln.DB(using).Record.filter(name__in=rec_names).count() == 0
     finally:
         _clean()
+
+
+def test_save_duplicate_artifact_to_another_db(tmp_path):
+    # connecting to an instance reloads django
+    from django.db.transaction import TransactionManagementError
+
+    using = f"{ln.setup.settings.user.handle}/testdb1"
+    remote = ln.Artifact.objects.using(using)
+    source = tmp_path / "data.txt"
+    source.write_text(tmp_path.name)
+    key = f"{tmp_path.name}/data.txt"
+    ln.Artifact(source, key=key).save()
+
+    def duplicate():
+        return ln.Artifact(source, key=key, skip_hash_lookup=True)
+
+    existing = duplicate().save(using=using)
+    single = duplicate()
+    single.save(using=using)
+    assert (single.uid, single._state.db) == (existing.uid, using)
+
+    # The refused row rolls back the batch, so the save must not report success.
+    edited = remote.get(uid=existing.uid)
+    edited.description = "edited"
+    other = tmp_path / "other.txt"
+    other.write_text(f"other {tmp_path.name}")
+    new = ln.Artifact(other, key=f"{tmp_path.name}/other.txt")
+    with pytest.raises(TransactionManagementError):
+        ln.save([edited, new, duplicate()], using=using)
+    assert remote.get(uid=existing.uid).description is None
+    assert not remote.filter(key=new.key).exists()
