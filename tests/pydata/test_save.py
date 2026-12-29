@@ -622,6 +622,40 @@ def test_abort_requires_live_reservation_token(tmp_path):
     assert not ln.Artifact.objects.filter(uid=writer.uid).exists()
 
 
+@pytest.mark.parametrize("is_published", [False, True])
+def test_upload_can_be_retried_if_its_undo_fails(tmp_path, monkeypatch, is_published):
+    from django.db import OperationalError, connection
+
+    source = tmp_path / "data.txt"
+    source.write_text(f"original {tmp_path.name}")
+    artifact = ln.Artifact(source, key=f"{tmp_path.name}/data.txt")
+    if is_published:
+        artifact.save()
+        source.write_text(f"replacement {tmp_path.name}")
+        artifact.replace(source)
+    abort = ln.Artifact._abort_upload
+
+    def lock():
+        raise OperationalError("database is locked")
+
+    def fail_to_commit(self, **kwargs):
+        with monkeypatch.context() as locked:
+            locked.setattr(connection, "commit", lock)
+            abort(self, **kwargs)
+
+    allow_copy = _fail_copy_of(monkeypatch, source.name, PermissionError("unreadable"))
+    with monkeypatch.context() as locked:
+        locked.setattr(ln.Artifact, "_abort_upload", fail_to_commit)
+        with pytest.raises(OperationalError, match="database is locked"):
+            artifact.save()
+    assert ln.Artifact.objects.get(uid=artifact.uid)._storage_ongoing
+    allow_copy()
+    artifact.save()
+    current = ln.Artifact.objects.get(uid=artifact.uid)
+    assert not current._storage_ongoing
+    assert current.path.read_bytes() == source.read_bytes()
+
+
 def test_failed_lazy_save_preserves_preexisting_store(tmp_path, monkeypatch):
     import lamindb.models.artifact as artifact_module
     import numpy as np
