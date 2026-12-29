@@ -76,6 +76,7 @@ class RecordSet(Iterable):
         qs = cast(BasicQuerySet, self)
         qs._record_export_type = None
         qs._record_export_run = None
+        qs._record_export_ids = None
 
         include_features = include == "features" or (
             isinstance(include, list) and "features" in include
@@ -145,6 +146,7 @@ class RecordSet(Iterable):
             _index_by_id=True,
         )
         record_ids = df.index
+        qs._record_export_ids = record_ids.tolist()
         if len(df) == 0 and not include_record_metadata:
             df = df.drop(columns=[record_type._meta.pk.name])
         encoded_id = encode_lamindb_fields_as_columns(record_type.__class__, "id")
@@ -305,4 +307,5 @@ class RecordSet(Iterable):
             csv_kwargs={"index": schema is not None and schema.index is not None},
             run=export_run,
             space=record_type.space if record_type is not None else None,
+            _source_record_ids=getattr(qs, "_record_export_ids", None),
         ).save()

@@ -385,49 +385,36 @@ def _resolve_record_categorical_from_sheet_export(
     named `poolsample1`), that lookup is ambiguous and raises
     :class:`~lamindb.errors.ValidationError`.
 
-    This helper avoids global name matching when the dataframe still carries enough
-    information to identify **which data record** each value came from. It resolves
-    linked records through existing :class:`~lamindb.models.record.RecordRecord` rows
-    in the database instead.
+    This helper avoids global name matching when the **data records that the
+    dataframe was exported from** are known. It resolves linked records through
+    existing :class:`~lamindb.models.record.RecordRecord` rows in the database instead.
 
-    Row keys (two export shapes)
-    ----------------------------
-    Record frames **without** :attr:`~lamindb.Schema.index` include encoded metadata columns
-    on export::
+    Source rows
+    -----------
+    - `Record.to_artifact()` and `RecordSet.to_artifact()` pass the ids of the exported
+      data records as `source_record_ids`. This works with and without
+      :attr:`~lamindb.Schema.index`. An empty list means that no rows were exported.
+    - Any other dataframe identifies its source rows only through an
+      `__lamindb_record_uid__` column, which `Record.to_dataframe()` writes for
+      record frames without `Schema.index`.
 
-        sample,fastq_1,...,__lamindb_record_uid__
-        poolsample1,read_a,...,L2iXQt4UoivWTSut
-
-    Record frames **with** `Schema.index` omit `__lamindb_record_*` columns; the index
-    feature becomes `df.index` (values are stored on `Record.name`)::
-
-        name,treatment,cell_line
-        Sample 1,treatment1,HEK293T
-
-    This function detects which shape applies and queries `RecordRecord` with the
-    matching row key:
-
-    - **No index**: `record__uid__in` from `__lamindb_record_uid__`.
-    - **With index**: `record__name__in` from `df.index` (or the index column),
-      scoped to sheet types registered on the validating schema
-      (`Record.filter(is_type=True, schema_id=...)`). Index names are only unique
-      within a sheet, so the type filter is required.
+    Index values never identify a source row. They are unique only within one record
+    frame, and other frames with the same schema can contain the same values.
 
     What this does *not* do
     -----------------------
-    - Does not add uid columns to exports; row keys come from the existing export
-      layout.
+    - Does not add uid columns to exports.
     - Does not replace dtype-based validation — dtype still defines *what* to validate.
-    - Returns `None` for external dataframes without row keys, so normal global name
-      lookup proceeds unchanged.
+    - Returns `None` for dataframes without source rows, so normal name lookup
+      resolves their values.
 
     Args:
         cat_vector: Categorical being validated; must be a `Record` registry feature.
         str_values: Distinct string values observed in the dataframe column.
 
     Returns:
-        `(validated_values, linked_records, non_validated_values)` when row keys are
-        present and matching DB links exist; otherwise `None` (fall back to default
+        `(validated_values, linked_records, non_validated_values)` when the source rows
+        are known and have matching DB links; otherwise `None` (fall back to default
         validation).
     """
     if cat_vector.feature is None or cat_vector._cat_manager is None:
@@ -448,45 +435,20 @@ def _resolve_record_categorical_from_sheet_export(
     from lamindb.models.record import Record as RecordModel
     from lamindb.models.record import RecordRecord
 
-    row_record_filter: dict[str, Any] = {}
+    source_record_ids = cat_vector._cat_manager._source_record_ids
     uid_col = encode_lamindb_fields_as_columns(RecordModel, "uid")
-    if isinstance(uid_col, str) and uid_col in dataset.columns:
+    row_filter: dict[str, Any]
+    if source_record_ids is not None:
+        row_filter = {"record_id__in": source_record_ids}
+    elif uid_col in dataset.columns:
         row_uids = dataset[uid_col].dropna().astype(str).unique().tolist()
-        if not row_uids:
-            return None
-        row_record_filter["record__uid__in"] = row_uids
+        row_filter = {"record__uid__in": row_uids}
     else:
-        cat_manager = cat_vector._cat_manager
-        index_feature = cat_manager._index
-        schema = cat_manager._schema
-        if index_feature is None or schema is None or schema.id is None:
-            return None
-
-        index_name = feature_identifier(index_feature, schema)
-        if dataset.index.name == index_name and not isinstance(
-            dataset.index, pd.RangeIndex
-        ):
-            index_values = dataset.index.dropna().astype(str).unique().tolist()
-        elif index_name in dataset.columns:
-            index_values = dataset[index_name].dropna().astype(str).unique().tolist()
-        else:
-            return None
-        if not index_values:
-            return None
-
-        sheet_type_ids = list(
-            RecordModel.objects.filter(is_type=True, schema_id=schema.id).values_list(
-                "id", flat=True
-            )
-        )
-        if not sheet_type_ids:
-            return None
-        row_record_filter["record__name__in"] = index_values
-        row_record_filter["record__type_id__in"] = sheet_type_ids
+        return None
 
     branch_ids = get_default_branch_ids(db=cat_vector._using)
     links = RecordRecord.objects.filter(
-        **row_record_filter,
+        **row_filter,
         record__branch_id__in=branch_ids,
         feature_id=cat_vector.feature.id,
         value__branch_id__in=branch_ids,
@@ -1026,6 +988,7 @@ class ComponentCurator(Curator):
         using: str | None = None,
         members: list[Feature] | None = None,
         index: Feature | None | _UnsetIndex = _UNSET_INDEX,
+        source_record_ids: list[int] | None = None,
     ) -> None:
         super().__init__(
             dataset=dataset, schema=schema, require_saved_schema=require_saved_schema
@@ -1354,6 +1317,7 @@ class ComponentCurator(Curator):
             schema=schema,
             dataset_setter=self._set_dataset if self._is_polars else None,
             member_key=self._feature_key,
+            source_record_ids=source_record_ids,
         )
 
     def _set_dataset(self, dataset) -> None:
@@ -1562,6 +1526,7 @@ class DataFrameCurator(SlotsCurator):
         members: list[Feature] | None = None,
         index: Feature | None | _UnsetIndex = _UNSET_INDEX,
         external_members: list[Feature] | None = None,
+        source_record_ids: list[int] | None = None,
     ) -> None:
         # loads or opens dataset, dataset may be an artifact
         super().__init__(
@@ -1581,6 +1546,7 @@ class DataFrameCurator(SlotsCurator):
             using=using,
             members=members,
             index=index,
+            source_record_ids=source_record_ids,
         )
         self._dataset = self._atomic_curator._dataset
         # Handle (nested) attrs
@@ -2882,8 +2848,10 @@ class DataFrameCatManager:
         validate_columns: bool = True,
         dataset_setter: Callable | None = None,
         member_key: str = "name",
+        source_record_ids: list[int] | None = None,
     ) -> None:
         self._non_validated = None
+        self._source_record_ids = source_record_ids
         self._index = index
         self._schema = schema
         self._using = using

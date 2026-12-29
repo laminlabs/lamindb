@@ -2953,6 +2953,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         features: dict[str, Any] | None = None,
         parquet_kwargs: dict[str, Any] | None = None,
         csv_kwargs: dict[str, Any] | None = None,
+        _source_record_ids: list[int] | None = None,
         **kwargs,
     ) -> Artifact:
         """Create from `DataFrame`, optionally validate & annotate.
@@ -3036,7 +3037,12 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             from lamindb.curators.core import DataFrameCurator
 
             # the artifact must be created from the coerced values
-            coerced = DataFrameCurator(df, schema, features=features)
+            coerced = DataFrameCurator(
+                df,
+                schema,
+                features=features,
+                source_record_ids=_source_record_ids,
+            )
             coerced.validate()
             df = coerced.dataset
         # df is a local or remote .parquet, .csv, or .tsv path
@@ -3113,7 +3119,12 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
                 curator = polars_curator
                 curator._artifact = artifact
             else:
-                curator = DataFrameCurator(artifact, schema, features=features)
+                curator = DataFrameCurator(
+                    artifact,
+                    schema,
+                    features=features,
+                    source_record_ids=_source_record_ids,
+                )
                 curator.validate()
             artifact.schema = schema
             artifact._curator = curator

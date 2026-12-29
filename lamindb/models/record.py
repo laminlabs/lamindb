@@ -2073,6 +2073,7 @@ class Record(SQLRecord, HasType, HasParents, CanCurate, TracksRun, TracksUpdates
             **kwargs,
         )
         self._export_run = getattr(qs, "_record_export_run", None)
+        self._export_ids = getattr(qs, "_record_export_ids", None)
         return df
 
     def to_artifact(
@@ -2129,6 +2130,7 @@ class Record(SQLRecord, HasType, HasParents, CanCurate, TracksRun, TracksUpdates
             },
             run=self._export_run,
             space=self.space,
+            _source_record_ids=self._export_ids,
         ).save()
 
 
