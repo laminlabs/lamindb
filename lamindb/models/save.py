@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import os
 import shutil
-import traceback
 from collections import defaultdict
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -27,10 +26,22 @@ if TYPE_CHECKING:
     from .artifact import Artifact
 
 
+ROLLBACK_NOTE = (
+    "Rolling back a transaction that you opened undoes database writes "
+    "but not files written to storage.\n"
+)
+
+
 def _ensure_using_connection(registry: type[SQLRecord], using: str | None) -> None:
     if using is None or using == "default" or using in connections:
         return
     registry.connect(using)
+
+
+def _has_upload(artifact: Artifact) -> bool:
+    return getattr(artifact, "_local_filepath", None) is not None and getattr(
+        artifact, "_to_store", False
+    )
 
 
 def _prepare_cross_instance_create(record: SQLRecord, using: str | None) -> None:
@@ -64,8 +75,11 @@ def save(
 
     Warning:
 
-        Bulk saving neither automatically creates related objects nor updates
-        existing records! Use `record.save()` for these use cases.
+        Save related objects before calling `save()`. Non-artifact records,
+        metadata-only edits to existing artifacts, and files registered in place
+        are saved before uploads begin and remain saved if an upload fails.
+        An upload error reports what was saved. Rolling back a transaction that
+        you opened undoes database writes but not files written to storage.
 
     Args:
         records: Multiple :class:`~lamindb.models.SQLRecord` objects.
@@ -107,6 +121,7 @@ def save(
     # we distinguish between artifacts and non-artifacts
     # for artifacts, we want to bulk-upload rather than upload one-by-one
     non_artifacts, artifacts = partition(lambda r: isinstance(r, Artifact), records)
+    saved_records = ""
     if non_artifacts:
         for record in non_artifacts:
             _prepare_cross_instance_create(record, using)
@@ -139,19 +154,48 @@ def save(
             from ._feature_manager import bulk_set_features_in_records
 
             bulk_set_features_in_records(records_with_lazy_features, using=using)
+        saved_records = "Database writes for the non-artifact records completed.\n"
+        if ignore_conflicts:
+            saved_records += "New records with conflicts may have been skipped.\n"
 
     if artifacts:
-        for record in artifacts:
-            _prepare_cross_instance_create(record, using)
-        _ensure_using_connection(Artifact, using)
-        with transaction.atomic():
+        try:
             for record in artifacts:
-                if getattr(record, "_local_filepath", None) is not None and getattr(
-                    record, "_to_store", False
-                ):
-                    record._assign_storage_ongoing()
-                super(Artifact, record).save(using=using)
-        store_artifacts(artifacts, using=using)
+                _prepare_cross_instance_create(record, using)
+            _ensure_using_connection(Artifact, using)
+            in_transaction = connections[using or "default"].in_atomic_block
+            upload_uids = {
+                r.uid for r in artifacts if _has_upload(r) or r._storage_ongoing
+            }
+
+            def is_older_copy(r: Artifact) -> bool:
+                return r.uid in upload_uids and not (
+                    _has_upload(r) or r._storage_ongoing
+                )
+
+            with transaction.atomic(using=using):
+                # An older copy would overwrite the reservation of the same artifact.
+                for record in sorted(artifacts, key=is_older_copy, reverse=True):
+                    if _has_upload(record):
+                        record._reserve(using=using)
+                        # `_reserve()` counts the block above as the caller's transaction
+                        record._is_reserved_in_transaction = in_transaction
+                    else:
+                        record._check_upload_owner()
+                        token = None
+                        if is_older_copy(record):
+                            row = Artifact.objects.using(using).filter(uid=record.uid)
+                            aux = row.select_for_update().values_list("_aux", flat=True)
+                            token = (aux.first() or {}).get("so")
+                        super(Artifact, record).save(using=using)
+                        if token is not None:
+                            # `_reserve()` has to see that an earlier upload stopped
+                            row.update(_aux={**(record._aux or {}), "so": token})
+        except Exception as error:
+            if saved_records:
+                error.add_note(saved_records + ROLLBACK_NOTE)
+            raise
+        store_artifacts(artifacts, using=using, saved_records=saved_records)
 
     # this function returns None as potentially 10k records might be saved
     # refreshing all of them from the DB would mean a severe performance penalty
@@ -347,14 +391,6 @@ def check_and_attempt_upload(
             )
         except Exception as exception:
             logger.warning(f"could not upload artifact: {artifact}")
-            # clear dangling storages if we were actually uploading or saving
-            if getattr(artifact, "_to_store", False):
-                # avoid root-level import of core.storage module
-                from ..core.storage import paths
-
-                artifact._clear_storagekey = paths.auto_storage_key_from_artifact(
-                    artifact
-                )  # type: ignore
             return exception
         # copies (if on-disk) or moves the temporary file (if in-memory) to the cache
         if os.getenv("LAMINDB_MULTI_INSTANCE") is None:
@@ -463,68 +499,90 @@ def check_and_attempt_clearing(
     return None
 
 
-def store_artifacts(artifacts: Iterable[Artifact], using: str | None = None) -> None:
-    """Upload artifacts in a list of database-committed artifacts to storage.
+def store_artifacts(
+    artifacts: Iterable[Artifact], using: str | None = None, saved_records: str = ""
+) -> None:
+    """Upload artifacts after saving their database rows.
 
-    If any upload fails, subsequent artifacts are cleaned up from the DB.
+    If an upload or its publication fails, artifacts that were not uploaded return
+    to their state before the save.
+    `saved_records` describes earlier writes in the error message.
     """
     exception: Exception | None = None
-    # because uploads might fail, we need to maintain a new list of the succeeded uploads
-    stored_artifacts = []
 
-    # upload new local artifacts
-    for artifact in artifacts:
-        # failure here sets ._clear_storagekey
-        # for cleanup below
-        exception = check_and_attempt_upload(artifact, using)
-        if exception is not None:
-            break
+    try:
+        for artifact in artifacts:
+            exception = check_and_attempt_upload(artifact, using)
+            if exception is not None:
+                break
 
-        stored_artifacts += [artifact]
-        # Publish only after this artifact's upload has returned.
-        if artifact._storage_ongoing:
-            # each publish is its own transaction, after the upload has returned
-            artifact._finish_artifact_storage(using=using)
-        # if check_and_attempt_upload was successful
-        # then this can have only ._clear_storagekey from .replace
-        exception = check_and_attempt_clearing(
-            artifact, raise_file_not_found_error=True, using=using
-        )
-        if exception is not None:
-            logger.warning(f"clean up of {artifact._clear_storagekey} failed")  # type: ignore
-            break
-        artifact.__dict__.pop("_check_run", None)
+            # Publish only after this artifact's upload has returned.
+            if artifact._storage_ongoing:
+                # each publish is its own transaction, after the upload has returned
+                try:
+                    artifact._finish_artifact_storage(using=using)
+                except Exception as error:
+                    exception = error
+                    break
+            # if check_and_attempt_upload was successful
+            # then this can have only ._clear_storagekey from .replace
+            exception = check_and_attempt_clearing(
+                artifact, raise_file_not_found_error=True, using=using
+            )
+            if exception is not None:
+                logger.warning(f"clean up of {artifact._clear_storagekey} failed")  # type: ignore
+                break
+            artifact.__dict__.pop("_check_run", None)
+    finally:
+        # two objects in `artifacts` can stand for the same row
+        unfinished_uids = {a.uid for a in artifacts if a._storage_ongoing}
+        finished_artifacts = [a for a in artifacts if a.uid not in unfinished_uids]
+        try:
+            for artifact in artifacts:
+                artifact._abort_upload(using=using)
+        except Exception as error:
+            logger.warning(f"clean up after the failed upload stopped: {error}")
 
     if exception is not None:
-        # Clear storage before dropping the row. A failed cleanup keeps the uid.
-        for artifact in artifacts:
-            if artifact not in stored_artifacts:
-                artifact._abort_upload(using=using)
-        error_message = prepare_error_message(artifacts, stored_artifacts, exception)
-        # this is bad because we're losing the original traceback
-        # needs to be refactored - also, the orginal error should be raised
-        raise RuntimeError(error_message)
-    return None
-
-
-def prepare_error_message(records, stored_artifacts, exception) -> str:
-    if len(stored_artifacts) == 0:
-        error_message = (
-            "No entries were uploaded or committed"
-            " to the database. See error message:\n\n"
-        )
-    else:
-        error_message = (
-            "The following entries have been"
-            " successfully uploaded and committed to the database:\n"
-        )
-        for record in stored_artifacts:
-            error_message += (
-                f"- {', '.join(record.__repr__().split(', ')[:3]) + ', ...)'}\n"
+        raise RuntimeError(
+            prepare_error_message(
+                artifacts, finished_artifacts, exception, saved_records
             )
-        error_message += "\nSee error message:\n\n"
-    error_message += f"{str(exception)}\n\n{traceback.format_exc()}"
-    return error_message
+        ) from exception
+
+
+def prepare_error_message(
+    artifacts: Iterable[Artifact],
+    finished_artifacts: list[Artifact],
+    exception: Exception,
+    saved_records: str,
+) -> str:
+    # undoing a pending row clears its token or its pk
+    unfinished_artifacts = [
+        artifact
+        for artifact in artifacts
+        if artifact._storage_ongoing and artifact.pk is not None
+    ]
+    error_message = saved_records
+    if finished_artifacts:
+        error_message += "These artifacts finished saving:\n"
+        error_message += _list_artifacts(finished_artifacts)
+    else:
+        error_message += "No artifacts finished saving.\n"
+    if unfinished_artifacts:
+        error_message += (
+            "These artifacts did not finish saving and may be marked as incomplete:\n"
+        )
+        error_message += _list_artifacts(unfinished_artifacts)
+    return f"{error_message}{ROLLBACK_NOTE}\n{exception}"
+
+
+def _list_artifacts(artifacts: Iterable[Artifact]) -> str:
+    # Reading a deferred key would query, which fails if the connection was lost.
+    return "".join(
+        f"- {artifact.uid} {vars(artifact).get('key') or ''}".rstrip() + "\n"
+        for artifact in artifacts
+    )
 
 
 def upload_artifact(
@@ -544,15 +602,6 @@ def upload_artifact(
     storage_path, storage_settings = paths.attempt_accessing_path(
         artifact, storage_key, using=using, access_token=access_token
     )
-    if getattr(artifact, "_to_store", False):
-        logger.save(f"storing artifact '{artifact.uid}' at '{storage_path}'")
-        paths.store_file_or_folder(
-            artifact._local_filepath,
-            storage_path,
-            print_progress=print_progress,
-            **kwargs,
-        )
-
     if isinstance(storage_path, LocalPathClasses):
         cache_path = None
     else:
@@ -560,5 +609,50 @@ def upload_artifact(
         cache_path = storage_settings.cloud_to_local_no_update(
             storage_path, cache_key=cache_key
         )
+    if getattr(artifact, "_to_store", False):
+        logger.save(f"storing artifact '{artifact.uid}' at '{storage_path}'")
+        previous = None
+        # nothing published can be at the path of a new uid
+        is_new_path = artifact.uid in storage_key and not (
+            artifact._published_values or artifact._storage_changed
+        )
+        try:
+            if not is_new_path:
+                previous = paths.stat_uncached(storage_path)
+            artifact._owns_storage = artifact._owns_storage or previous is None
+        except PermissionError:
+            logger.debug(f"no permission to check whether {storage_path} exists")
+        is_recovery = artifact._storage_changed
+        artifact._storage_changed = True
+        try:
+            backup = paths.store_file_or_folder(
+                artifact._local_filepath,
+                storage_path,
+                print_progress=print_progress,
+                preserve_existing=previous is not None,
+                **kwargs,
+            )
+        except BaseException as error:
+            if is_new_path:
+                try:
+                    paths.stat_uncached(storage_path)
+                except PermissionError:
+                    # it is unknown whether this upload stored anything
+                    artifact._owns_storage = False
+            is_uncertain = is_recovery or artifact._mark_if_taken_over(using)
+            if isinstance(error, Exception):
+                artifact._storage_changed = is_uncertain or (
+                    not artifact._owns_storage
+                    and paths.content_may_have_changed(
+                        artifact._local_filepath, storage_path, previous, error
+                    )
+                    and artifact._has_published_storage(using)
+                )
+            else:
+                # fsspec finishes an interrupted cloud upload in a background thread
+                artifact._storage_changed = is_uncertain or cache_path is not None
+            raise
+        if backup is not None:
+            paths.discard_backup(backup)
 
     return storage_path, cache_path

@@ -595,3 +595,55 @@ def test_from_dataframe_bulk_save_using_type_not_on_target_raises():
         assert ln.DB(using).Record.filter(name__in=rec_names).count() == 0
     finally:
         _clean()
+
+
+def test_save_duplicate_artifact_to_another_db(tmp_path):
+    # connecting to an instance reloads django
+    from django.db import connections
+    from django.db.transaction import TransactionManagementError
+
+    using = f"{ln.setup.settings.user.handle}/testdb1"
+    if using in connections:
+        connections[using].close()
+        del connections[using], connections.settings[using]
+    source = tmp_path / "data.txt"
+    source.write_text(tmp_path.name)
+    key = f"{tmp_path.name}/data.txt"
+    ln.Artifact(source, key=key).save()
+
+    def duplicate():
+        return ln.Artifact(source, key=key, skip_hash_lookup=True)
+
+    # the first save connects to the other database
+    existing = duplicate().save(using=using)
+    remote = ln.Artifact.objects.using(using)
+    single = duplicate()
+    single.save(using=using)
+    assert (single.uid, single._state.db) == (existing.uid, using)
+
+    # The refused row rolls back the batch, so the save must not report success.
+    edited = remote.get(uid=existing.uid)
+    edited.description = "edited"
+    other = tmp_path / "other.txt"
+    other.write_text(f"other {tmp_path.name}")
+    new = ln.Artifact(other, key=f"{tmp_path.name}/other.txt")
+    with pytest.raises(TransactionManagementError):
+        ln.save([edited, new, duplicate()], using=using)
+    assert remote.get(uid=existing.uid).description is None
+    assert not remote.filter(key=new.key).exists()
+
+
+def test_save_duplicate_label_from_another_branch_to_another_db():
+    using = f"{ln.setup.settings.user.handle}/testdb1"
+    existing = ln.ULabel(name="save-using-duplicate").save(using=using)
+    remote = ln.ULabel.objects.using(using).filter(pk=existing.pk)
+    remote.update(branch_id=-1)
+    duplicate = ln.ULabel(name=existing.name, description="updated")
+    duplicate.uid = existing.uid
+    duplicate.branch_id = 0
+    duplicate.save(using=using)
+    assert (duplicate.pk, duplicate._state.db) == (existing.pk, using)
+    row = remote.get()
+    assert (row.branch_id, row.description) == (0, "updated")
+    assert not ln.ULabel.objects.filter(uid=existing.uid).exists()
+    row.delete(permanent=True)

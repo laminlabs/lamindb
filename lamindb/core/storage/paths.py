@@ -4,8 +4,10 @@ import os
 import shutil
 from datetime import datetime
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 import fsspec
+from lamindb_setup import logger
 from lamindb_setup.core import StorageSettings
 from lamindb_setup.core.upath import (
     LocalPathClasses,
@@ -141,9 +143,20 @@ def filepath_cache_key_from_artifact(
 
 
 def store_file_or_folder(
-    local_path: AnyPathStr, storage_path: UPath, print_progress: bool = True, **kwargs
-) -> None:
-    """Store file or folder (localpath) at storagepath."""
+    local_path: AnyPathStr,
+    storage_path: UPath,
+    print_progress: bool = True,
+    *,
+    preserve_existing: bool = False,
+    **kwargs,
+) -> UPath | None:
+    """Store file or folder (localpath) at storagepath.
+
+    With `preserve_existing`, a failed write puts the previous content back at
+    `storage_path`, except for a single cloud object, see
+    `content_may_have_changed()`. Returns the backup of that content if the write
+    made one, for the caller to pass to `discard_backup()`.
+    """
     local_path = UPath(local_path)
     # A `.lance` directory is an append-only version store. Copying it by
     # replacing the destination would drop fragments written only there.
@@ -160,6 +173,132 @@ def store_file_or_folder(
                 **kwargs,
             )
             return None
+    if (
+        isinstance(storage_path, LocalPathClasses)
+        and local_path.resolve() == storage_path.resolve()
+    ):
+        return None
+    if preserve_existing and isinstance(storage_path, LocalPathClasses):
+        return _overwrite_local(local_path, storage_path, print_progress, **kwargs)
+    if preserve_existing and local_path.is_dir():
+        return _overwrite_cloud_folder(
+            local_path, storage_path, print_progress, **kwargs
+        )
+    _store_file_or_folder(local_path, storage_path, print_progress, **kwargs)
+    return None
+
+
+def stat_uncached(path: UPath) -> os.stat_result | None:
+    """Stat `path` without a cached listing. Returns `None` if nothing is there."""
+    path.fs.invalidate_cache(path.path)
+    try:
+        return path.stat()
+    except FileNotFoundError:
+        return None
+
+
+def content_may_have_changed(
+    local_path: AnyPathStr,
+    storage_path: UPath,
+    previous: os.stat_result | None,
+    error: Exception,
+) -> bool:
+    """Whether a failed `store_file_or_folder()` may have changed `storage_path`.
+
+    `previous` is the result of `stat_uncached()` before the write.
+    """
+    if isinstance(error, PreviousContentNotRestored):
+        return True
+    if isinstance(storage_path, LocalPathClasses):
+        return False
+    if previous is not None and UPath(local_path).is_dir():
+        # the write restored the folder from its backup
+        return False
+    # a server can store an object and still answer with an error
+    try:
+        return stat_uncached(storage_path) != previous
+    except Exception:
+        return True
+
+
+class PreviousContentNotRestored(RuntimeError):
+    """An overwrite failed and its path does not hold the previous content again."""
+
+    def __init__(self, storage_path: UPath, backup: UPath):
+        super().__init__(
+            f"could not restore {storage_path}, its previous content is at {backup}"
+        )
+
+
+def _backup_path(storage_path: UPath) -> UPath:
+    return storage_path.with_name(f".{uuid4().hex}.backup")
+
+
+def discard_backup(backup: UPath) -> None:
+    try:
+        delete_storage(backup, raise_file_not_found_error=False)
+    except Exception as error:
+        logger.warning(f"could not remove obsolete backup {backup}: {error}")
+
+
+def _overwrite_local(
+    local_path: UPath, storage_path: UPath, print_progress: bool, **kwargs
+) -> UPath:
+    storage_path = storage_path.resolve()
+    backup = _backup_path(storage_path)
+    try:
+        storage_path.replace(backup)
+        _store_file_or_folder(local_path, storage_path, print_progress, **kwargs)
+        if local_path.is_file():
+            shutil.copymode(backup, storage_path)
+    except BaseException:
+        if backup.exists():
+            try:
+                delete_storage(storage_path, raise_file_not_found_error=False)
+                backup.replace(storage_path)
+            except BaseException as error:
+                raise PreviousContentNotRestored(storage_path, backup) from error
+        raise
+    return backup
+
+
+def _overwrite_cloud_folder(
+    local_path: UPath, storage_path: UPath, print_progress: bool, **kwargs
+) -> UPath:
+    backup = _backup_path(storage_path)
+    fs = storage_path.fs
+    files = fs.find(storage_path.path)
+    backup_files = [
+        backup.path + file.removeprefix(storage_path.path) for file in files
+    ]
+    try:
+        fs.copy(files, backup_files, on_error="raise")
+    except Exception:
+        discard_backup(backup)
+        raise
+    try:
+        _store_file_or_folder(local_path, storage_path, print_progress, **kwargs)
+    except Exception:
+        try:
+            delete_storage(storage_path, raise_file_not_found_error=False)
+            fs.copy(backup_files, files, on_error="raise")
+            if fs.find(storage_path.path) != files:
+                raise OSError(f"{storage_path} has other files than before")
+        except BaseException as error:
+            raise PreviousContentNotRestored(storage_path, backup) from error
+        discard_backup(backup)
+        raise
+    except KeyboardInterrupt as error:
+        # fsspec keeps uploading in its background thread, which would mix with a restore
+        raise KeyboardInterrupt(
+            f"{storage_path} is partly overwritten, its previous content is at {backup}"
+        ) from error
+    return backup
+
+
+def _store_file_or_folder(
+    local_path: UPath, storage_path: UPath, print_progress: bool, **kwargs
+) -> None:
     if not isinstance(storage_path, LocalPathClasses):
         # this uploads files and directories
         if local_path.is_dir():
@@ -183,8 +322,6 @@ def store_file_or_folder(
             **kwargs,
         )
     else:  # storage path is local
-        if local_path.resolve().as_posix() == storage_path.resolve().as_posix():
-            return None
         storage_path.parent.mkdir(parents=True, exist_ok=True)
         if local_path.is_file():
             shutil.copyfile(local_path, storage_path)
