@@ -1,4 +1,7 @@
+import subprocess
+import sys
 from pathlib import Path
+from textwrap import dedent
 
 import bionty as bt
 import lamindb as ln
@@ -410,3 +413,66 @@ def test_add_from_collection(get_test_artifacts):
     target.delete(permanent=True)
     for sqlrecord in [steps, project, run, transform, *records]:
         sqlrecord.delete(permanent=True)
+
+
+def test_add_from_custom_module(tmp_path):
+    """Runs in its own process because Django cannot unregister a model."""
+    module = tmp_path / "custom_module"
+    module.mkdir()
+    (module / "__init__.py").touch()
+    (module / "models.py").write_text(
+        dedent(
+            """
+            from django.db import models
+            from lamindb.base.fields import CharField, ForeignKey
+            from lamindb.models import Artifact, BaseSQLRecord
+
+
+            class Biosample(BaseSQLRecord):
+                uid = CharField(unique=True, max_length=12)
+                artifacts = models.ManyToManyField(Artifact, related_name="biosamples")
+
+
+            class Scan(BaseSQLRecord):
+                uid = CharField(unique=True, max_length=12)
+                artifact = ForeignKey(Artifact, models.CASCADE, related_name="scans")
+            """
+        )
+    )
+    script = tmp_path / "copy_labels.py"
+    script.write_text(
+        dedent(
+            """
+            import lamindb_setup as ln_setup
+
+            ln_setup.init(storage="./storage", name="custom", modules="custom_module")
+
+            import lamindb as ln
+            from custom_module.models import Biosample, Scan
+            from django.db import connection
+
+            with connection.schema_editor() as editor:
+                editor.create_model(Biosample)
+                editor.create_model(Scan)
+
+            source, target = [
+                ln.Artifact(__file__, key=key, skip_hash_lookup=True).save()
+                for key in ["source.py", "target.py"]
+            ]
+            biosample = Biosample(uid="biosample")
+            biosample.save()
+            source.biosamples.add(biosample)
+            scan = Scan(uid="scan", artifact=source)
+            scan.save()
+
+            ln.models.LabelManager(target).add_from(source)
+            assert target.biosamples.get() == biosample
+            scan.refresh_from_db()
+            assert scan.artifact == source
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, script], cwd=tmp_path, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr

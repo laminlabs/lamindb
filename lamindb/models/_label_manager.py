@@ -16,7 +16,7 @@ from lamindb.models._transfer import (
     transfer_to_default_db,
 )
 from lamindb.models.save import save
-from lamindb.models.sqlrecord import IsLink, get_name_field
+from lamindb.models.sqlrecord import get_name_field
 
 from ._describe import (
     NAME_WIDTH,
@@ -269,7 +269,9 @@ class LabelManager:
             source = getattr(data, related_name)
             if (
                 related_name not in host_relations
-                or not issubclass(source.through, IsLink)
+                or related_name == "recreating_runs"
+                # the rows of a reverse foreign key belong to the source
+                or not hasattr(source, "through")
                 or not labels.exists()
             ):
                 continue
