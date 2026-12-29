@@ -1797,6 +1797,10 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
 
     # State of the upload that this object reserved, see `_reserve()`.
     _upload_token: str | None = None
+    # Token, hash and suffix of the row that the reservation replaced.
+    _content_before_upload: tuple[str | None, str | None, str | None] | None = None
+    # A rollback of the caller's transaction undoes the reservation.
+    _is_reserved_in_transaction: bool = False
     # Column values of the published row that the pending row replaced.
     _published_values: dict[str, Any] | None = None
     # This upload found nothing at the storage path, so it may delete what is there.
@@ -2651,6 +2655,8 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         A published row keeps its earlier values on this object, so that a failed
         upload can put them back.
         """
+        from django.db import connections
+
         using = kwargs.get("using") or self._state.db
         committed = (
             None
@@ -2660,6 +2666,14 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         token = None if committed is None else (committed["_aux"] or {}).get("so")
         if token is not None and not self._storage_ongoing:
             _raise_upload_in_progress()
+        self._content_before_upload = (
+            None
+            if committed is None
+            else (token, committed["hash"], committed["suffix"])
+        )
+        self._is_reserved_in_transaction = connections[
+            using or "default"
+        ].in_atomic_block
         if token is None:
             self._published_values = committed
             self._owns_storage = False
@@ -2826,39 +2840,55 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         pending = {
             name: getattr(self, name) for name in ("_aux", "_revises", "is_latest")
         }
+        using = kwargs.get("using")
         try:
             self._publish(**kwargs)
         except BaseException as error:
             for name, value in pending.items():
                 setattr(self, name, value)
             if isinstance(error, _UploadTakenOver):
-                self._mark_if_taken_over(kwargs.get("using"), stored_hash=self.hash)
+                self._mark_if_taken_over(using, is_stored=True)
             raise
         if self.is_latest:
-            self._install_virtual_key_cache(kwargs.get("using"))
+            self._install_virtual_key_cache(using)
+
+    def _is_taken_over(self, row: Artifact | None) -> bool:
+        """Whether another writer changed `row` after this upload started."""
+        token = None if row is None else (row._aux or {}).get("so")
+        content = None if row is None else (token, row.hash, row.suffix)
+        if self._is_reserved_in_transaction and content == self._content_before_upload:
+            # the caller's transaction was rolled back
+            return False
+        if row is None:
+            return True
+        # without a token, an earlier attempt may have published this content
+        return token != self._upload_token and (
+            token is not None or row.hash != self.hash
+        )
 
     def _mark_if_taken_over(
-        self, using: str | None, *, stored_hash: str | None = None
+        self, using: str | None, *, is_stored: bool = False
     ) -> bool:
         """Mark the row as in progress if another writer took this upload over.
 
         Both writers wrote to the same path, so the row of the other writer may not
-        describe the content there, unless this writer stored content with the same
-        hash. This writer gives up its token, because it cannot publish anymore.
+        describe the content there, unless this writer stored (`is_stored`) content
+        with the same hash. This writer gives up its token, because it cannot publish
+        anymore.
         """
         from django.db import transaction
 
         from ..base.uids import base62_8
 
         with transaction.atomic(using=using):
-            rows = self.__class__.objects.using(using).filter(pk=self.pk)
+            rows = self.__class__.objects.using(using).filter(uid=self.uid)
             row = rows.select_for_update().first()
             if row is None:
                 return False
             aux = row._aux or {}
             if aux.get("so") == self._upload_token:
                 return False
-            if stored_hash is None or row.hash != stored_hash:
+            if not is_stored or row.hash != self.hash:
                 rows.update(_aux={**aux, "so": base62_8()})
                 logger.warning(
                     f"artifact {self.uid} is incomplete because another process changed"
@@ -2886,19 +2916,18 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             members = list(
                 self.__class__.objects.using(using).filter(
                     Q(uid__startswith=self.stem_uid, branch_id=self.branch_id)
-                    | Q(pk=self.pk)
+                    | Q(uid=self.uid)
                 )
             )
-            row = next((member for member in members if member.pk == self.pk), None)
-            token = None if row is None else (row._aux or {}).get("so")
-            # without a token, an earlier attempt may have published this content
-            if row is None or (
-                token != self._upload_token and (token or row.hash != self.hash)
-            ):
+            row = next((member for member in members if member.uid == self.uid), None)
+            if self._is_taken_over(row):
                 raise _UploadTakenOver(
                     f"Another process changed artifact {self.uid} during its upload. "
                     "To store this content, load the artifact again and call replace()."
                 )
+            if row is None:
+                # after a rollback, SQLite can give this id to another artifact
+                self.pk = None
             suffix = self.uid[-4:]
             # Fixed-width base62 is ASCII-sorted, so suffix order is version order.
             # A row still uploading does not count.

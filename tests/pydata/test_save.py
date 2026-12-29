@@ -320,6 +320,45 @@ def test_failed_publication_can_be_retried(tmp_path, monkeypatch):
     assert not ln.Artifact.objects.get(uid=previous.uid).is_latest
 
 
+@pytest.mark.parametrize("kind", ["new", "version", "replacement", "stopped upload"])
+def test_publication_can_be_retried_after_a_rollback(tmp_path, monkeypatch, kind):
+    from django.db import OperationalError, transaction
+
+    sources = [tmp_path / f"{name}.txt" for name in ("original", "data", "other")]
+    for source in sources:
+        source.write_text(f"{source.name} {tmp_path.name}")
+    original, data, other = sources
+    key = f"{tmp_path.name}/data.txt"
+    if kind != "new":
+        artifact = ln.Artifact(original, key=key).save()
+    if kind == "stopped upload":
+        ln.Artifact.objects.filter(uid=artifact.uid).update(_aux={"so": "stopped0"})
+    if kind in {"new", "version"}:
+        artifact = ln.Artifact(data, key=key)
+    else:
+        artifact = ln.Artifact.objects.get(uid=artifact.uid)
+        artifact.replace(data)
+
+    def fail(*args, **kwargs):
+        raise OperationalError("database unavailable")
+
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(ln.Artifact, "_lock_version_family", fail)
+        with (
+            pytest.raises(OperationalError, match="database unavailable"),
+            transaction.atomic(),
+        ):
+            artifact.save()
+    # On SQLite, this artifact gets the id of a new row that was rolled back.
+    unrelated = ln.Artifact(other, key=f"{tmp_path.name}/other.txt").save()
+    with transaction.atomic():
+        artifact.save()
+    for saved, source in ((artifact, data), (unrelated, other)):
+        current = ln.Artifact.objects.get(uid=saved.uid)
+        assert current.is_latest and not current._storage_ongoing
+        assert current.path.read_bytes() == source.read_bytes()
+
+
 def test_replacement_is_undone_if_a_link_is_denied(tmp_path, monkeypatch):
     from django.db.models.query import QuerySet
 
