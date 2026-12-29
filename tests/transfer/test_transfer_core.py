@@ -452,6 +452,50 @@ def test_record_transfer_links_same_name_feature_by_uid():
     assert links[0].value == "kept-on-uid"
 
 
+def test_connected_export_reads_reverse_links_of_its_own_instance():
+    """Feature IDs differ between instances, so only the source instance's ID counts."""
+    ln.connect("testdb1")
+    decoy = ln.Feature(name="connected_export_control_of", dtype=ln.Record).save()
+    ln.Feature.objects.filter(id=decoy.id).update(id=100_000)
+    decoy = ln.Feature.get(100_000)
+    source = ln.Feature(name="connected_export_source", dtype=ln.Record).save()
+    assays = ln.Feature(
+        name="connected_export_assays", dtype=list[ln.Record], values_through=source
+    ).save()
+    index = ln.Feature(name="connected_export_sample_id", dtype=str).save()
+    schema = ln.Schema(
+        features=[assays.with_config(optional=True)],
+        index=index,
+        name="connected_export_schema",
+    ).save()
+    sheet = ln.Record(name="connected_export_sheet", is_type=True, schema=schema).save()
+    sample = ln.Record(name="sample-1", type=sheet).save()
+    ln.Record(name="connected_export_assay", features={source: sample}).save()
+    ln.Record(name="connected_export_control", features={decoy: sample}).save()
+    expected = {"sample-1": ["connected_export_assay"]}
+    assert sheet.to_dataframe()[assays.name].to_dict() == expected
+
+    ln.connect("testdb2")
+    remote = ln.DB(f"{ln.setup.settings.user.handle}/testdb1").Record.filter(
+        type__uid=sheet.uid
+    )
+
+    def exported():
+        df = remote.to_dataframe(include="features", is_run_input=False)
+        return df[assays.name].to_dict()
+
+    assert exported() == expected
+    local = ln.Feature(name=source.name, dtype=ln.Record)
+    local.uid = source.uid
+    local.save()
+    try:
+        for local_id in (decoy.id, 200_000):
+            ln.Feature.objects.filter(uid=source.uid).update(id=local_id)
+            assert exported() == expected
+    finally:
+        ln.Feature.get(uid=source.uid).delete(permanent=True)
+
+
 def _named_record(registry_name: str, name: str):
     registry = getattr(ln, registry_name)
     record = registry.filter(name=name).one_or_none()
