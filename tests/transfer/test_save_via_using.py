@@ -599,10 +599,13 @@ def test_from_dataframe_bulk_save_using_type_not_on_target_raises():
 
 def test_save_duplicate_artifact_to_another_db(tmp_path):
     # connecting to an instance reloads django
+    from django.db import connections
     from django.db.transaction import TransactionManagementError
 
     using = f"{ln.setup.settings.user.handle}/testdb1"
-    remote = ln.Artifact.objects.using(using)
+    if using in connections:
+        connections[using].close()
+        del connections[using], connections.settings[using]
     source = tmp_path / "data.txt"
     source.write_text(tmp_path.name)
     key = f"{tmp_path.name}/data.txt"
@@ -611,7 +614,9 @@ def test_save_duplicate_artifact_to_another_db(tmp_path):
     def duplicate():
         return ln.Artifact(source, key=key, skip_hash_lookup=True)
 
+    # the first save connects to the other database
     existing = duplicate().save(using=using)
+    remote = ln.Artifact.objects.using(using)
     single = duplicate()
     single.save(using=using)
     assert (single.uid, single._state.db) == (existing.uid, using)

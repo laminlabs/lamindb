@@ -2657,6 +2657,9 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         """
         from django.db import connections
 
+        from .save import _ensure_using_connection
+
+        _ensure_using_connection(self.__class__, kwargs.get("using"))
         using = kwargs.get("using") or self._state.db
         committed = (
             None
