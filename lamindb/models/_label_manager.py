@@ -357,10 +357,13 @@ class LabelManager:
             has_feature = hasattr(manager.through, "feature_id")
             source_field = manager.source_field_name
             label_field = manager.target_field_name
+            meta = manager.through._meta
+            unique_fields = [
+                *meta.unique_together,
+                *(constraint.fields for constraint in meta.total_unique_constraints),
+            ]
             # a collection stores one link per ulabel, whatever its feature
-            one_per_label = {source_field, label_field} in map(
-                set, manager.through._meta.unique_together
-            )
+            one_per_label = {source_field, label_field} in map(set, unique_fields)
             stored = {
                 label_id if one_per_label else (label_id, feature_id)
                 for label_id, feature_id in _read_links(manager)

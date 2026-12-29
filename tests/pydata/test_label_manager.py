@@ -477,7 +477,7 @@ def test_add_from_custom_module(tmp_path):
             """
             from django.db import models
             from lamindb.base.fields import CharField, ForeignKey
-            from lamindb.models import Artifact, BaseSQLRecord, Collection
+            from lamindb.models import Artifact, BaseSQLRecord, Collection, Feature
 
 
             class Biosample(BaseSQLRecord):
@@ -503,7 +503,15 @@ def test_add_from_custom_module(tmp_path):
                 number = models.BigAutoField(primary_key=True)
                 artifact = ForeignKey(Artifact, models.CASCADE, related_name="links_site")
                 site = ForeignKey(Site, models.PROTECT, related_name="links_artifact")
+                feature = ForeignKey(Feature, models.PROTECT, null=True, default=None)
                 depth = models.IntegerField()
+
+                class Meta:
+                    constraints = [
+                        models.UniqueConstraint(
+                            fields=["artifact", "site"], name="one_link_per_site"
+                        )
+                    ]
 
 
             class Scan(BaseSQLRecord):
@@ -554,7 +562,14 @@ def test_add_from_custom_module(tmp_path):
 
             site = Site(uid="site")
             site.save()
-            ArtifactSite(artifact=source, site=site, depth=3).save()
+            feature = ln.Feature(name="site", dtype=str).save()
+            ArtifactSite(artifact=source, site=site, feature=feature, depth=3).save()
+            link = ArtifactSite(artifact=target, site=site, depth=4)
+            link.save()
+            ln.models.LabelManager(target).add_from(source)
+            assert target.links_site.get() == link
+
+            link.delete()
             try:
                 ln.models.LabelManager(target).add_from(source)
             except IntegrityError as error:
