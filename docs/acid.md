@@ -83,9 +83,9 @@ assert not ln.Artifact.filter(key="acid.fasta").exists()
 
 ### Atomicity during bulk creation
 
-Atomicity is guaranteed at the _individual artifact_ level. If a list of data objects is passed to `ln.save()` and the upload of one of these data objects fails, the successful uploads up to that point are maintained, and a `RuntimeError` is raised.
+Atomicity is guaranteed at the _individual artifact_ level. If a list of data objects is passed to `ln.save()` and the upload of one of these data objects fails, the successful uploads up to that point are maintained, and a `RuntimeError` reports them. Writes that need no upload are completed before the first upload and are also maintained: records other than artifacts, metadata edits to existing artifacts, and files registered in place.
 
-If the failure happens before any uploads begin (e.g., due to a validation error), nothing is saved:
+If the failure happens before any uploads begin (e.g., due to a validation error), no artifact is saved:
 
 ```python
 artifacts = [artifact, "this is not a record"]
