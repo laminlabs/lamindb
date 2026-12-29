@@ -506,6 +506,8 @@ def get_exported_dtypes(registry: Registry, feature: Feature) -> list[dict[str, 
     from lamindb.models import Artifact, Run
     from lamindb.models.feature import parse_dtype
 
+    if not feature._dtype_str.startswith(("cat[", "list[cat[")):
+        return []
     dtypes = parse_dtype(feature._dtype_str)
     registries = [dtype["registry"] for dtype in dtypes]
     if Artifact in registries and Run in registries:
@@ -585,10 +587,9 @@ def get_feature_annotate_kwargs(
                 feature.id
                 for feature in Feature.connect(qs.db)
                 .filter(
-                    _dtype_str__contains=linked_registry.__name__,
                     **{
                         f"links_artifactrun__{registry.__name__.lower()}_id__in": ids_list
-                    },
+                    }
                 )
                 .distinct()
                 if any(
@@ -661,11 +662,11 @@ def get_feature_annotate_kwargs(
         feature_qs = feature_qs.filter(id__in=unique_feature_ids)
     # Get the categorical features and the fields to annotate
     cat_feature_fields = defaultdict(set)
+    cat_feature_ids = defaultdict(list)
     for feature in feature_qs:
-        dtype_str = feature._dtype_str
-        if dtype_str.startswith("cat[") or dtype_str.startswith("list[cat["):
-            for dtype in get_exported_dtypes(registry, feature):
-                cat_feature_fields[dtype["registry_str"]].add(dtype["field_str"])
+        for dtype in get_exported_dtypes(registry, feature):
+            cat_feature_fields[dtype["registry_str"]].add(dtype["field_str"])
+            cat_feature_ids[dtype["registry_str"]].append(feature.id)
     # Get relationships of labels and features
     link_models_on_models = {
         getattr(
@@ -724,8 +725,16 @@ def get_feature_annotate_kwargs(
         # Skip user relations (RecordUser, ArtifactUser don't have branch)
         should_filter_branch = link_attr not in {"values_user", "links_user"}
 
+        filtered_link_name = f"filtered_{link_attr}"
+        filtered_relations[filtered_link_name] = FilteredRelation(
+            link_attr,
+            condition=Q(
+                **{f"{link_attr}__feature_id__in": cat_feature_ids[feature_type]}
+            ),
+        )
+
         # Create filtered relation for the value model
-        value_relation_path = f"{link_attr}__{field_name}"
+        value_relation_path = f"{filtered_link_name}__{field_name}"
         filtered_value_relation_name = f"filtered_{link_attr}_{field_name}"
 
         if should_filter_branch:
@@ -745,8 +754,10 @@ def get_feature_annotate_kwargs(
                 value_relation_path
             )
 
-        annotate_kwargs[f"{link_attr}__feature_id"] = F(f"{link_attr}__feature_id")
-        annotate_kwargs[f"{link_attr}__id"] = F(f"{link_attr}__id")
+        annotate_kwargs[f"{link_attr}__feature_id"] = F(
+            f"{filtered_link_name}__feature_id"
+        )
+        annotate_kwargs[f"{link_attr}__id"] = F(f"{filtered_link_name}__id")
 
         # Add annotations for categorical feature fields using the filtered relation
         for field in cat_feature_fields[feature_type]:

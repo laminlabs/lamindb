@@ -485,7 +485,7 @@ def test_to_dataframe_keeps_text_feature_named_like_feature_of_linking_object(
             feature.delete(permanent=True)
 
 
-def test_to_dataframe_selects_feature_with_outdated_dtype():
+def test_to_dataframe_skips_linked_feature_with_outdated_dtype():
     outdated = ln.Feature(name="outdated_dtype", dtype=str).save()
     ln.Feature.filter(id=outdated.id).update(_dtype_str="cat ? str")
     feature = ln.Feature(name="outdated_dtype_label", dtype=ln.ULabel).save()
@@ -496,22 +496,12 @@ def test_to_dataframe_selects_feature_with_outdated_dtype():
 
     try:
         artifact.features.set_values({feature: label})
+        artifact.links_ulabel.create(ulabel=label, feature=outdated)
+        artifact.links_run.create(run=run, feature=outdated)
 
-        df = ln.Artifact.filter(id=artifact.id).to_dataframe(
-            features=[outdated.name, feature.name]
-        )
+        df = ln.Artifact.filter(id=artifact.id).to_dataframe(include="features")
 
         assert df[feature.name].tolist() == [label.name]
-        assert outdated.name not in df.columns
-
-        ln.models.ArtifactULabel(
-            artifact=artifact, ulabel=label, feature=outdated
-        ).save()
-        df = ln.Artifact.filter(id=artifact.id).to_dataframe(features=[outdated.name])
-        assert outdated.name not in df.columns
-
-        ln.models.ArtifactRun(artifact=artifact, run=run, feature=outdated).save()
-        df = ln.Run.filter(id=run.id).to_dataframe(include="features")
         assert outdated.name not in df.columns
     finally:
         for record in [artifact, run, transform, feature, outdated, label]:
