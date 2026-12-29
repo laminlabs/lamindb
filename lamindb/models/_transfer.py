@@ -365,9 +365,13 @@ def _blocked_annotation_message(record, gaps: list[AnnotationGap]) -> str:
         partial = ""
         if gap.n_hidden != gap.n_total:
             partial = f" ({gap.n_hidden} of {gap.n_total} values)"
+        subject = (
+            "It"
+            if gap.feature_id is None
+            else f"Feature {gap.feature_name!r} (uid={gap.feature_uid})"
+        )
         lines.append(
-            f"Feature {gap.feature_name!r} (uid={gap.feature_uid}) links a "
-            f"{gap.value_model} ({id_label}={hidden_ids}){partial} that this "
+            f"{subject} links a {gap.value_model} ({id_label}={hidden_ids}){partial} that this "
             "account cannot read."
         )
     lines.append("The annotation set would be incomplete.")

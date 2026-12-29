@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from collections import defaultdict
 from typing import TYPE_CHECKING
 
 from django.db import connections
+from lamindb_setup.errors import NoReadAccess
 from rich.table import Column, Table
 from rich.text import Text
 from rich.tree import Tree
@@ -12,6 +14,8 @@ from lamindb.models import CanCurate, Feature
 from lamindb.models._from_values import _format_values
 from lamindb.models._transfer import (
     REGISTRY_UNIQUE_FIELD,
+    AnnotationGap,
+    _blocked_annotation_message,
     transfer_fk_to_default_db_bulk,
     transfer_to_default_db,
 )
@@ -186,6 +190,41 @@ def _read_links(labels) -> list[tuple[int, int | None]]:
     )
 
 
+def _check_links_readable(
+    host: Artifact | Collection,
+    links: list[tuple[int, int | None]],
+    labels: QuerySet,
+    features: list[Feature],
+) -> None:
+    """Raise `NoReadAccess` if this account cannot read a linked label or feature."""
+    readable_label_ids = {label.id for label in labels}
+    readable_features = {feature.id: feature for feature in features}
+    label_ids_by_feature = defaultdict(list)
+    for label_id, feature_id in links:
+        label_ids_by_feature[feature_id].append(label_id)
+    gaps = []
+    for feature_id, label_ids in label_ids_by_feature.items():
+        feature = readable_features.get(feature_id)
+        if feature is None and feature_id is not None:
+            hidden_ids = label_ids
+        else:
+            hidden_ids = [id for id in label_ids if id not in readable_label_ids]
+        if hidden_ids:
+            gaps.append(
+                AnnotationGap(
+                    feature_id=feature_id,
+                    feature_name=feature.name if feature is not None else None,
+                    feature_uid=feature.uid if feature is not None else None,
+                    value_model=labels.model.__name__,
+                    hidden_value_ids=hidden_ids,
+                    n_total=len(label_ids),
+                    n_hidden=len(hidden_ids),
+                )
+            )
+    if gaps:
+        raise NoReadAccess(_blocked_annotation_message(host, gaps))
+
+
 class LabelManager:
     """Label manager.
 
@@ -265,22 +304,24 @@ class LabelManager:
             self._host.__class__
         ).values()
         for related_name, labels in _get_labels(data, instance=data._state.db).items():
-            labels = labels.distinct()
             source = getattr(data, related_name)
             if (
                 related_name not in host_relations
                 or related_name == "recreating_runs"
                 # the rows of a reverse foreign key belong to the source
                 or not hasattr(source, "through")
-                or not labels.exists()
             ):
                 continue
             source_links = _read_links(source)
+            if not source_links:
+                continue
+            labels = labels.distinct()
             features = list(
                 Feature.objects.using(data._state.db).filter(
                     id__in={id for _, id in source_links if id is not None}
                 )
             )
+            _check_links_readable(data, source_links, labels, features)
             feature_uids = {feature.id: feature.uid for feature in features}
             label_ids = {}
             new_labels = save_validated_records(labels)
@@ -315,11 +356,12 @@ class LabelManager:
                         transfer_fk=False,
                     )
                 save(new_features)  # type: ignore
-            feature_ids = {id: Feature.get(uid).id for id, uid in feature_uids.items()}
+            feature_ids: dict[int | None, int | None] = {None: None}
+            for id, uid in feature_uids.items():
+                feature_ids[id] = Feature.get(uid).id
             links = [
-                (label_ids[label_id], feature_ids.get(feature_id))
+                (label_ids[label_id], feature_ids[feature_id])
                 for label_id, feature_id in source_links
-                if label_id in label_ids
             ]
             manager = getattr(self._host, related_name)
             if not hasattr(manager.through, "feature_id"):

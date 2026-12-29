@@ -9,12 +9,14 @@ import pytest
 from _dataset_fixtures import (  # noqa
     get_mini_csv,
 )
+from django.db import transaction
 from django.db.models import prefetch_related_objects
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from lamindb.errors import ValidationError
 from lamindb.models import LabelManager
 from lamindb.models.artifact import add_labels
+from lamindb_setup.errors import NoReadAccess
 
 
 @pytest.fixture(scope="module")
@@ -412,6 +414,29 @@ def test_add_from_collection(get_test_artifacts):
     source.delete(permanent=True)
     target.delete(permanent=True)
     for sqlrecord in [steps, project, run, transform, *records]:
+        sqlrecord.delete(permanent=True)
+
+
+@pytest.mark.parametrize("unreadable", ["feature", "label", "label without feature"])
+def test_add_from_unreadable_link(get_test_artifacts, unreadable):
+    target, source = get_test_artifacts
+    record = ln.Record(name="add-from-unreadable").save()
+    feature = ln.Feature(name="add-from-unreadable", dtype=ln.Record).save()
+    source.links_record.create(
+        record=record,
+        feature=None if unreadable == "label without feature" else feature,
+    )
+    hidden = feature if unreadable == "feature" else record
+    with transaction.atomic():
+        # the foreign key of the link is only checked on commit
+        type(hidden).objects.filter(id=hidden.id)._raw_delete("default")
+        with pytest.raises(NoReadAccess, match=rf"links a Record \(id={record.id}\)"):
+            LabelManager(target).add_from(source)
+        transaction.set_rollback(True)
+    assert not target.links_record.exists()
+
+    source.links_record.all().delete()
+    for sqlrecord in [feature, record]:
         sqlrecord.delete(permanent=True)
 
 
