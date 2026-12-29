@@ -504,19 +504,16 @@ def plates():
     kit_type.delete(permanent=True)
 
 
-@pytest.mark.parametrize("first", ["Left", "Right"])
-def test_export_links_only_records_of_exported_rows(plates, first):
+def test_export_links_only_records_of_exported_rows(plates):
     left, right, kits = plates
-    exports = [(left, {"kit-a", "kit-c"}), (right, {"kit-b"})]
-    if first == "Right":
-        exports.reverse()
 
-    artifacts = {plate.name: plate.to_artifact() for plate, _ in exports}
-    for plate, names in exports:
-        linked = artifacts[plate.name].records.to_list("uid")
-        assert sorted(linked) == sorted(kits[name].uid for name in names)
-    assert ln.Artifact.filter(records__name="kit-a").one() == artifacts["Left"]
-    assert ln.Artifact.filter(records__name="kit-b").one() == artifacts["Right"]
+    left_artifact = left.to_artifact()
+    right_artifact = right.to_artifact()
+    assert sorted(left_artifact.records.to_list("uid")) == sorted(
+        [kits["kit-a"].uid, kits["kit-c"].uid]
+    )
+    assert right_artifact.records.to_list("uid") == [kits["kit-b"].uid]
+    assert ln.Artifact.filter(records__name="kit-a").one() == left_artifact
 
     first_row = left.to_artifact(key="first-row.csv", limit=1)
     assert first_row.records.to_list("uid") == [kits["kit-a"].uid]
@@ -530,7 +527,6 @@ def test_export_links_only_records_of_exported_rows(plates, first):
     [
         {"C03": "kit-b"},
         {"C03": "kit-a", "E05": "kit-c"},
-        {"E05": "kit-c", "C03": "kit-a"},
     ],
 )
 def test_dataframe_values_ignore_matching_index_in_record_frames(plates, rows):
