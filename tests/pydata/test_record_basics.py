@@ -1485,6 +1485,9 @@ def test_record_export_uses_schema_feature_over_replaced_one(
         if is_exported_with_new_value:
             new_values |= old_values
         assert exported() == new_values
+
+        old.delete()
+        assert exported() == {"new_row": values[new_dtype]}
     finally:
         for obj in [*rows, sheet, *schemas, old, new, other, *feature_types]:
             obj.delete(permanent=True)

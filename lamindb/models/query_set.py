@@ -1003,7 +1003,7 @@ def reshape_annotate_result(
             selected_ids = {feature.id for feature in selected_features.values()}
             same_dtype_ids = {
                 id
-                for id, name, dtype_str in Feature.objects.using(feature_qs.db)
+                for id, name, dtype_str in Feature.connect(feature_qs.db)
                 .filter(name__in=selected_features)
                 .values_list("id", "name", "_dtype_str")
                 if dtype_str == selected_features[name]._dtype_str
