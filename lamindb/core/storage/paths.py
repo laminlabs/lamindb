@@ -4,8 +4,10 @@ import os
 import shutil
 from datetime import datetime
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 import fsspec
+from lamindb_setup import logger
 from lamindb_setup.core import StorageSettings
 from lamindb_setup.core.upath import (
     LocalPathClasses,
@@ -141,7 +143,12 @@ def filepath_cache_key_from_artifact(
 
 
 def store_file_or_folder(
-    local_path: AnyPathStr, storage_path: UPath, print_progress: bool = True, **kwargs
+    local_path: AnyPathStr,
+    storage_path: UPath,
+    print_progress: bool = True,
+    *,
+    preserve_existing: bool = False,
+    **kwargs,
 ) -> None:
     """Store file or folder (localpath) at storagepath."""
     local_path = UPath(local_path)
@@ -160,6 +167,73 @@ def store_file_or_folder(
                 **kwargs,
             )
             return None
+    if (
+        isinstance(storage_path, LocalPathClasses)
+        and local_path.resolve() == storage_path.resolve()
+    ):
+        return
+    if preserve_existing:
+        _store_preserving_existing(local_path, storage_path, print_progress, **kwargs)
+        return
+    _store_file_or_folder(local_path, storage_path, print_progress, **kwargs)
+
+
+def _discard_upload_backup(backup: UPath) -> None:
+    try:
+        delete_storage(backup, raise_file_not_found_error=False)
+    except OSError as error:
+        logger.warning(f"Could not remove obsolete upload backup {backup}: {error}")
+
+
+def _store_preserving_existing(
+    local_path: UPath, storage_path: UPath, print_progress: bool, **kwargs
+) -> None:
+    token = uuid4().hex
+    backup = storage_path.with_name(f".{token}.backup")
+    if isinstance(storage_path, LocalPathClasses):
+        staged = storage_path.with_name(f".{token}.pending")
+        try:
+            _store_file_or_folder(local_path, staged, print_progress, **kwargs)
+            if staged.is_file():
+                staged.replace(storage_path)
+                return
+            storage_path.replace(backup)
+            try:
+                staged.replace(storage_path)
+            except Exception:
+                backup.replace(storage_path)
+                raise
+            _discard_upload_backup(backup)
+        finally:
+            delete_storage(staged, raise_file_not_found_error=False)
+        return
+    fs = storage_path.fs
+    files = (
+        [storage_path.path] if storage_path.is_file() else fs.find(storage_path.path)
+    )
+    if not files:
+        raise FileNotFoundError(f"Cannot back up an empty storage path {storage_path}")
+    backup_files = [
+        backup.path + path.removeprefix(storage_path.path) for path in files
+    ]
+    try:
+        fs.copy(files, backup_files, on_error="raise")
+    except Exception:
+        _discard_upload_backup(backup)
+        raise
+    try:
+        _store_file_or_folder(local_path, storage_path, print_progress, **kwargs)
+    except Exception:
+        delete_storage(storage_path, raise_file_not_found_error=False)
+        fs.copy(backup_files, files, on_error="raise")
+        _discard_upload_backup(backup)
+        raise
+    _discard_upload_backup(backup)
+
+
+def _store_file_or_folder(
+    local_path: UPath, storage_path: UPath, print_progress: bool, **kwargs
+) -> None:
     if not isinstance(storage_path, LocalPathClasses):
         # this uploads files and directories
         if local_path.is_dir():
@@ -183,8 +257,6 @@ def store_file_or_folder(
             **kwargs,
         )
     else:  # storage path is local
-        if local_path.resolve().as_posix() == storage_path.resolve().as_posix():
-            return None
         storage_path.parent.mkdir(parents=True, exist_ok=True)
         if local_path.is_file():
             shutil.copyfile(local_path, storage_path)

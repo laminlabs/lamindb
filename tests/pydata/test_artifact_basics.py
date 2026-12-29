@@ -591,6 +591,7 @@ def test_revise_recreate_artifact(
 
     def fail_upload(uploading, *args, **kwargs):
         _assert_unpublished_upload(uploading)
+        original_upload(uploading, *args, **kwargs)
         raise RuntimeError("upload failed")
 
     original_clear = save_module.check_and_attempt_clearing

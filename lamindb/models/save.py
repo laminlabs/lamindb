@@ -144,12 +144,18 @@ def save(
         for record in artifacts:
             _prepare_cross_instance_create(record, using)
         _ensure_using_connection(Artifact, using)
-        with transaction.atomic():
+        with transaction.atomic(using=using):
             for record in artifacts:
-                if getattr(record, "_local_filepath", None) is not None and getattr(
-                    record, "_to_store", False
+                if (
+                    record._state.adding
+                    or record._storage_ongoing
+                    or (
+                        getattr(record, "_local_filepath", None) is not None
+                        and getattr(record, "_to_store", False)
+                    )
                 ):
-                    record._assign_storage_ongoing()
+                    record._reserve(using=using)
+                    continue
                 super(Artifact, record).save(using=using)
         store_artifacts(artifacts, using=using)
 
@@ -347,14 +353,6 @@ def check_and_attempt_upload(
             )
         except Exception as exception:
             logger.warning(f"could not upload artifact: {artifact}")
-            # clear dangling storages if we were actually uploading or saving
-            if getattr(artifact, "_to_store", False):
-                # avoid root-level import of core.storage module
-                from ..core.storage import paths
-
-                artifact._clear_storagekey = paths.auto_storage_key_from_artifact(
-                    artifact
-                )  # type: ignore
             return exception
         # copies (if on-disk) or moves the temporary file (if in-memory) to the cache
         if os.getenv("LAMINDB_MULTI_INSTANCE") is None:
@@ -466,27 +464,23 @@ def check_and_attempt_clearing(
 def store_artifacts(artifacts: Iterable[Artifact], using: str | None = None) -> None:
     """Upload artifacts in a list of database-committed artifacts to storage.
 
-    If any upload fails, subsequent artifacts are cleaned up from the DB.
+    Only the attempted upload can have new bytes to remove. Release later
+    reservations without touching their files.
     """
     exception: Exception | None = None
     # because uploads might fail, we need to maintain a new list of the succeeded uploads
     stored_artifacts = []
 
-    # upload new local artifacts
-    for artifact in artifacts:
-        # failure here sets ._clear_storagekey
-        # for cleanup below
+    remaining = iter(artifacts)
+    for artifact in remaining:
         exception = check_and_attempt_upload(artifact, using)
         if exception is not None:
+            artifact._abort_upload(using=using)
             break
 
-        stored_artifacts += [artifact]
-        # Publish only after this artifact's upload has returned.
-        if artifact._storage_ongoing:
-            # each publish is its own transaction, after the upload has returned
+        if artifact._storage_ongoing or getattr(artifact, "_write_finished", False):
             artifact._finish_artifact_storage(using=using)
-        # if check_and_attempt_upload was successful
-        # then this can have only ._clear_storagekey from .replace
+        stored_artifacts.append(artifact)
         exception = check_and_attempt_clearing(
             artifact, raise_file_not_found_error=True, using=using
         )
@@ -496,10 +490,8 @@ def store_artifacts(artifacts: Iterable[Artifact], using: str | None = None) -> 
         artifact.__dict__.pop("_check_run", None)
 
     if exception is not None:
-        # Clear storage before dropping the row. A failed cleanup keeps the uid.
-        for artifact in artifacts:
-            if artifact not in stored_artifacts:
-                artifact._abort_upload(using=using)
+        for pending in remaining:
+            pending._release_reservation(using=using)
         error_message = prepare_error_message(artifacts, stored_artifacts, exception)
         # this is bad because we're losing the original traceback
         # needs to be refactored - also, the orginal error should be raised
@@ -546,12 +538,17 @@ def upload_artifact(
     )
     if getattr(artifact, "_to_store", False):
         logger.save(f"storing artifact '{artifact.uid}' at '{storage_path}'")
+        artifact._owns_storage = (
+            getattr(artifact, "_owns_storage", False) or not storage_path.exists()
+        )
         paths.store_file_or_folder(
             artifact._local_filepath,
             storage_path,
             print_progress=print_progress,
+            preserve_existing=not artifact._owns_storage,
             **kwargs,
         )
+        artifact._write_finished = True
 
     if isinstance(storage_path, LocalPathClasses):
         cache_path = None
