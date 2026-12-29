@@ -1407,6 +1407,39 @@ def test_reverse_artifact_feature_export_uses_one_identifier(tmp_path, missing_k
         description.delete(permanent=True)
 
 
+def test_scalar_reverse_artifact_export_checks_only_exported_link(tmp_path):
+    tag = ln.Feature(name="scalar-report-sample", dtype=ln.Record).save()
+    report = ln.Feature(
+        name="scalar-report", dtype=ln.Artifact, values_through=tag
+    ).save()
+    schema = ln.Schema(features=[report.with_config(optional=True)]).save()
+    sheet = ln.Record(name="scalar-report-sheet", is_type=True, schema=schema).save()
+    row = ln.Record(name="sample", type=sheet).save()
+    artifacts = []
+    for name, options in (
+        ("keyed", {"key": "scalar/keyed.txt"}),
+        ("keyless", {"description": "keyless scalar report"}),
+    ):
+        path = tmp_path / f"{name}.txt"
+        path.write_text(f"scalar report {name}")
+        artifacts.append(ln.Artifact(path, **options).save())
+        artifacts[-1].features.set_values({tag: row})
+    keyed, keyless = artifacts
+    try:
+        assert sheet.to_dataframe()[report.name].tolist() == [keyed.key]
+        ln.Artifact.objects.filter(id=keyed.id).update(branch_id=-1)
+        with pytest.raises(ln.errors.ValidationError, match=f"ID {keyless.id} on row"):
+            sheet.to_dataframe()
+    finally:
+        for artifact in artifacts:
+            artifact.delete(permanent=True)
+        row.delete(permanent=True)
+        sheet.delete(permanent=True)
+        schema.delete(permanent=True)
+        report.delete(permanent=True)
+        tag.delete(permanent=True)
+
+
 def test_set_values_ignores_artifact_label_links(ccaplog):
     labeled = ln.Record(name="artifact-label-type", is_type=True).save()
     label_feature = ln.Feature(name="artifact-label-feature", dtype=labeled).save()

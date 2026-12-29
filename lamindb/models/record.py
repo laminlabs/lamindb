@@ -639,6 +639,8 @@ def _feature_value_from_backward_record_links(
     dtype_str = feature.dtype_as_str or ""
     if not related_objects:
         return [] if dtype_str.startswith("list[cat") else None
+    if not dtype_str.startswith("list[cat"):
+        related_objects = related_objects[:1]
     field_name = parse_dtype(feature._dtype_str)[0]["field_str"]
     if for_export and field_name == "key":
         for related in related_objects:
