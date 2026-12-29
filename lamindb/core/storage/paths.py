@@ -241,15 +241,6 @@ def discard_backup(backup: UPath) -> None:
         logger.warning(f"could not remove obsolete backup {backup}: {error}")
 
 
-def _copy_cloud_folder(source: UPath, target: UPath) -> None:
-    files = source.fs.find(source.path)
-    source.fs.copy(
-        files,
-        [target.path + file.removeprefix(source.path) for file in files],
-        on_error="raise",
-    )
-
-
 def _overwrite_local(
     local_path: UPath, storage_path: UPath, print_progress: bool, **kwargs
 ) -> UPath:
@@ -275,8 +266,13 @@ def _overwrite_cloud_folder(
     local_path: UPath, storage_path: UPath, print_progress: bool, **kwargs
 ) -> UPath:
     backup = _backup_path(storage_path)
+    fs = storage_path.fs
+    files = fs.find(storage_path.path)
+    backup_files = [
+        backup.path + file.removeprefix(storage_path.path) for file in files
+    ]
     try:
-        _copy_cloud_folder(storage_path, backup)
+        fs.copy(files, backup_files, on_error="raise")
     except Exception:
         discard_backup(backup)
         raise
@@ -285,7 +281,9 @@ def _overwrite_cloud_folder(
     except Exception:
         try:
             delete_storage(storage_path, raise_file_not_found_error=False)
-            _copy_cloud_folder(backup, storage_path)
+            fs.copy(backup_files, files, on_error="raise")
+            if fs.find(storage_path.path) != files:
+                raise OSError(f"{storage_path} has other files than before")
         except BaseException as error:
             raise PreviousContentNotRestored(storage_path, backup) from error
         discard_backup(backup)

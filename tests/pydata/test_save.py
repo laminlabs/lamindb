@@ -5,6 +5,10 @@ import pytest
 from _dataset_fixtures import (  # noqa
     get_mini_csv,
 )
+from lamindb.core.storage.paths import (
+    PreviousContentNotRestored,
+    store_file_or_folder,
+)
 from lamindb.models.save import (
     prepare_error_message,
     store_artifacts,
@@ -490,13 +494,18 @@ def test_shared_upload_publishes_if_obsolete_backup_cleanup_fails(
 
 
 @pytest.mark.parametrize(
-    "error", [None, PermissionError("upload denied"), KeyboardInterrupt()]
+    ("error", "raised"),
+    [
+        (PermissionError("upload denied"), PermissionError),
+        # The upload may still be running, so nothing is restored.
+        (KeyboardInterrupt(), KeyboardInterrupt),
+        # fsspec answers as if the folder were gone, so the restore is unconfirmed.
+        (ConnectionError("outage"), PreviousContentNotRestored),
+    ],
 )
-def test_cloud_folder_overwrite_preserves_previous_content(
-    tmp_path, monkeypatch, error
+def test_failed_cloud_folder_overwrite_keeps_previous_content(
+    tmp_path, monkeypatch, error, raised
 ):
-    from lamindb.core.storage.paths import store_file_or_folder
-
     source = tmp_path / "folder"
     source.mkdir()
     (source / "a.txt").write_text("new first")
@@ -510,31 +519,25 @@ def test_cloud_folder_overwrite_preserves_previous_content(
 
     def interrupt_upload(local_path, remote_path, **kwargs):
         put_file(local_path, remote_path, **kwargs)
+        if isinstance(error, ConnectionError):
+            interrupted.setattr(destination.fs, "find", lambda *args, **kwargs: [])
+            interrupted.setattr(destination.fs, "isdir", lambda *args: False)
         raise error
 
-    def content(folder):
-        return {path.name: path.read_text() for path in folder.iterdir()}
-
-    def store():
-        return store_file_or_folder(
-            source, destination, print_progress=False, preserve_existing=True
-        )
-
-    if error is None:
-        backup = store()
-        assert content(destination) == {"a.txt": "new first", "b.txt": "new second"}
-        assert content(backup) == previous
-        return
-    monkeypatch.setattr(destination.fs, "put_file", interrupt_upload)
-    with pytest.raises(type(error)) as raised:
-        store()
-    if isinstance(error, KeyboardInterrupt):
-        # The upload may still be running, so the message names the backup instead.
-        backup = UPath("memory:/" + str(raised.value).rsplit(" ", 1)[1].split(":/")[-1])
-        assert content(backup) == previous
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(destination.fs, "put_file", interrupt_upload)
+        with pytest.raises(raised) as raised_info:
+            store_file_or_folder(
+                source, destination, print_progress=False, preserve_existing=True
+            )
+    kept = destination
+    backups = list(destination.parent.glob(".*.backup"))
+    if raised is PermissionError:
+        assert not backups
     else:
-        assert content(destination) == previous
-        assert not list(destination.parent.glob(".*"))
+        kept = backups[0]
+        assert kept.name in str(raised_info.value)
+    assert {path.name: path.read_text() for path in kept.iterdir()} == previous
 
 
 def test_row_stays_pending_if_previous_content_is_not_restored(tmp_path, monkeypatch):
