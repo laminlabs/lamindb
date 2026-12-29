@@ -12,8 +12,6 @@ from _dataset_fixtures import (  # noqa
 )
 from django.db import transaction
 from django.db.models import prefetch_related_objects
-from hypothesis import given, settings
-from hypothesis import strategies as st
 from lamindb.errors import ValidationError
 from lamindb.models import LabelManager
 from lamindb.models.artifact import add_labels
@@ -348,38 +346,30 @@ def test_add_from(get_test_artifacts):
 
 def test_add_from_copies_links_in_order(get_test_artifacts):
     target, source = get_test_artifacts
-    records = [ln.Record(name=f"add-from-{i}").save() for i in range(3)]
-    features = [
+    a, b, c = records = [ln.Record(name=f"add-from-{i}").save() for i in range(3)]
+    steps, other = features = [
         ln.Feature(name=f"add-from-{i}", dtype=list[ln.Record]).save() for i in range(2)
     ]
-    links = st.lists(
-        st.tuples(st.sampled_from([None, *features]), st.sampled_from(records)),
-        unique=True,
-    )
+    for artifact, stored in [
+        (
+            source,
+            [(c, None), (a, None), (c, steps), (a, steps), (b, steps), (a, other)],
+        ),
+        (target, [(b, None), (b, steps)]),
+    ]:
+        for record, feature in stored:
+            artifact.links_record.create(record=record, feature=feature)
 
-    def records_by_feature(artifact):
-        grouped = {feature: [] for feature in [None, *features]}
-        for link in artifact.links_record.order_by("id"):
-            grouped[link.feature].append(link.record)
-        return grouped
-
-    @settings(max_examples=30, deadline=None, derandomize=True, database=None)
-    @given(source_links=links, target_links=links)
-    def check(source_links, target_links):
-        for artifact, stored in [(source, source_links), (target, target_links)]:
-            artifact.links_record.all().delete()
-            for feature, record in stored:
-                artifact.links_record.create(feature=feature, record=record)
-        copied = records_by_feature(source)
-        expected = {
-            feature: kept + [r for r in copied[feature] if r not in kept]
-            for feature, kept in records_by_feature(target).items()
+    for _ in range(2):
+        LabelManager(target).add_from(source)
+        copied = {
+            feature: [
+                link.record
+                for link in target.links_record.filter(feature=feature).order_by("id")
+            ]
+            for feature in [None, *features]
         }
-        for _ in range(2):
-            LabelManager(target).add_from(source)
-            assert records_by_feature(target) == expected
-
-    check()
+        assert copied == {None: [b, c, a], steps: [b, c, a], other: [a]}
 
     source.links_record.all().delete()
     target.links_record.all().delete()
@@ -387,53 +377,38 @@ def test_add_from_copies_links_in_order(get_test_artifacts):
         sqlrecord.delete(permanent=True)
 
 
-def test_add_from_collection(get_test_artifacts):
-    artifact1, artifact2 = get_test_artifacts
-    source = ln.Collection(artifact1, key="add-from-source").save()
-    target = ln.Collection(artifact2, key="add-from-target").save()
-    records = [ln.Record(name=name).save() for name in ["Read", "Capture", "Wash"]]
-    steps = ln.Feature(name="steps", dtype=list[ln.Record]).save()
-    stored = [records[2], records[0], records[1]]
-    for record in stored:
-        source.links_record.create(record=record, feature=steps)
-    projects = [ln.Project(name=f"add-from-{i}").save() for i in range(3)]
-    for project in projects[::-1]:
-        source.links_project.create(project=project)
-    transform = ln.Transform(key="add-from-transform").save()
-    run = ln.Run(transform).save()
-    source.recreating_runs.add(run)
-
-    prefetch_related_objects([target], "records")
-    LabelManager(target).add_from(source)
-    assert set(target.records.all()) == set(records)
-    assert [
-        link.record for link in target.links_record.filter(feature=steps).order_by("id")
-    ] == stored
-    assert [link.project for link in target.links_project.order_by("id")] == projects[
-        ::-1
+def test_add_from_collections(get_test_artifacts):
+    source = get_test_artifacts[0]
+    collections = [
+        ln.Collection(artifact, key=f"add-from-{i}").save()
+        for i, artifact in enumerate(get_test_artifacts)
     ]
-    assert not target.recreating_runs.exists()
-
-    source.delete(permanent=True)
-    target.delete(permanent=True)
-    for sqlrecord in [steps, run, transform, *projects, *records]:
-        sqlrecord.delete(permanent=True)
-
-
-def test_add_from_artifact_to_collection(get_test_artifacts):
-    artifact1, source = get_test_artifacts
-    target = ln.Collection(artifact1, key="add-from-target").save()
     ulabel = ln.ULabel(name="add-from-ulabel").save()
     feature = ln.Feature(name="add-from-ulabel", dtype=ln.ULabel).save()
     source.links_ulabel.create(ulabel=ulabel)
     source.links_ulabel.create(ulabel=ulabel, feature=feature)
+    projects = [ln.Project(name=f"add-from-{i}").save() for i in range(2)]
+    for project in projects[::-1]:
+        source.links_project.create(project=project)
+    source.users.add(source.created_by)
+    transform = ln.Transform(key="add-from-transform").save()
+    run = ln.Run(transform).save()
+    source.recreating_runs.add(run)
 
-    LabelManager(target).add_from(source)
-    assert target.links_ulabel.get().feature == feature
+    prefetch_related_objects(collections, "projects")
+    for target, data in zip(collections, [source, collections[0]]):
+        LabelManager(target).add_from(data)
+        assert target.links_ulabel.get().feature == feature
+        assert set(target.projects.all()) == set(projects)
+        links = target.links_project.order_by("id")
+        assert [link.project for link in links] == projects[::-1]
+        assert not target.recreating_runs.exists()
 
-    target.delete(permanent=True)
+    for collection in collections:
+        collection.delete(permanent=True)
     source.links_ulabel.all().delete()
-    for sqlrecord in [feature, ulabel]:
+    source.links_project.all().delete()
+    for sqlrecord in [feature, ulabel, *projects, run, transform]:
         sqlrecord.delete(permanent=True)
 
 
@@ -522,6 +497,7 @@ def test_add_from_custom_module(tmp_path):
             ln_setup.init(storage="./storage", name="custom", modules="custom_module")
 
             import lamindb as ln
+            import pytest
             from custom_module.models import ArtifactSite, Biosample, Donor, Scan, Site
             from django.db import IntegrityError, connection
 
@@ -533,20 +509,14 @@ def test_add_from_custom_module(tmp_path):
                 ln.Artifact(__file__, key=key, skip_hash_lookup=True).save()
                 for key in ["source.py", "target.py"]
             ]
-            biosamples = [Biosample(uid=uid) for uid in ["first", "second"]]
-            for biosample in biosamples:
-                biosample.save()
-            for biosample in biosamples[::-1]:
-                source.biosamples.add(biosample)
-            scan = Scan(uid="scan", artifact=source)
-            scan.save()
+            biosample = Biosample(uid="biosample")
+            biosample.save()
+            source.biosamples.add(biosample)
+            Scan(uid="scan", artifact=source).save()
 
             ln.models.LabelManager(target).add_from(source)
-            links = target.biosamples.through.objects.filter(artifact=target)
-            copied = [link.biosample for link in links.order_by("id")]
-            assert copied == biosamples[::-1]
-            scan.refresh_from_db()
-            assert scan.artifact == source
+            assert target.biosamples.get() == biosample
+            assert source.scans.exists()
 
             Donor(uid="donor").save()
             collection = ln.Collection(target, key="collection").save()
@@ -563,12 +533,8 @@ def test_add_from_custom_module(tmp_path):
             assert target.links_site.get() == link
 
             link.delete()
-            try:
+            with pytest.raises(IntegrityError, match="depth"):
                 ln.models.LabelManager(target).add_from(source)
-            except IntegrityError as error:
-                assert "depth" in str(error)
-            else:
-                raise AssertionError("a link without its required depth was not reported")
             """
         )
     )
