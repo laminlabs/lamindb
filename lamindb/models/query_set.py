@@ -505,6 +505,8 @@ class FeatureLinks(NamedTuple):
     """Prefix of the annotations `feature_id`, `id` and `value_id` of the link."""
     value_col: str
     feature_ids: set[int]
+    is_schema_feature: bool
+    """Whether the sheet's schema has the feature, whose links then replace the others."""
 
 
 def get_exported_fields(registry: Registry, feature: Feature) -> dict[str, str]:
@@ -838,6 +840,7 @@ def get_feature_annotate_kwargs(
                         for feature in linking_features
                         if feature.name == name
                     },
+                    is_schema_feature=name in schema_names,
                 )
             )
 
@@ -1195,11 +1198,24 @@ def process_links_features(
     for feature in feature_qs:
         if feature.name in result.columns:
             continue
+        name_links = feature_links.get(feature.name, [])
+        schema_feature_rows: set[int] = set()
+        for link in name_links:
+            if link.is_schema_feature:
+                is_linked = df[f"{link.prefix}__feature_id"] == feature.id
+                schema_feature_rows |= set(df[pk_name][is_linked])
         linked_values = []
         # a feature can link values from several registries
-        for prefix, value_col, feature_ids in feature_links.get(feature.name, []):
+        for prefix, value_col, feature_ids, _ in name_links:
             # public SQLite clones store nullable foreign keys as text
-            links = df[pd.to_numeric(df[f"{prefix}__feature_id"]).isin(feature_ids)]
+            link_feature_ids = pd.to_numeric(df[f"{prefix}__feature_id"])
+            links = df[
+                link_feature_ids.isin(feature_ids)
+                & (
+                    (link_feature_ids == feature.id)
+                    | ~df[pk_name].isin(schema_feature_rows)
+                )
+            ]
             if links.empty:
                 continue
             links = links.sort_values(f"{prefix}__id").drop_duplicates(

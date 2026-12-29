@@ -1383,8 +1383,10 @@ def test_record_export_keeps_links_of_replaced_feature_with_same_name():
         ln.Feature(name=f"replaced_type_{i}", is_type=True).save() for i in range(2)
     ]
     old, new = [
-        ln.Feature(name="replaced", dtype=ln.ULabel, type=feature_type).save()
-        for feature_type in feature_types
+        ln.Feature(name="replaced", dtype=dtype, type=feature_type).save()
+        for dtype, feature_type in zip(
+            [ln.ULabel, "list[cat[ULabel|Record]]"], feature_types
+        )
     ]
     schemas = [ln.Schema([feature]).save() for feature in [old, new]]
     parent = ln.Record(name="replaced_parent", is_type=True).save()
@@ -1393,9 +1395,14 @@ def test_record_export_keeps_links_of_replaced_feature_with_same_name():
         for name, schema in zip(["replaced_sheet", "replaced_other_sheet"], schemas)
     ]
     labels = [ln.ULabel(name=f"replaced_label_{i}").save() for i in range(3)]
+    linked_record = ln.Record(name="replaced_record").save()
     rows = [
         ln.Record(name="old_row", type=sheet, features={old: labels[0]}).save(),
-        ln.Record(name="other_row", type=other_sheet, features={new: labels[1]}).save(),
+        ln.Record(name="edited_row", type=sheet, features={old: labels[0]}).save(),
+        ln.Record(name="moved_row", type=sheet, features={old: labels[0]}).save(),
+        ln.Record(
+            name="other_row", type=other_sheet, features={new: [labels[1]]}
+        ).save(),
     ]
     artifact = None
 
@@ -1406,18 +1413,27 @@ def test_record_export_keeps_links_of_replaced_feature_with_same_name():
     try:
         assert exported(parent, recurse=True) == {
             "old_row": labels[0].name,
+            "edited_row": labels[0].name,
+            "moved_row": labels[0].name,
             "other_row": labels[1].name,
         }
 
         sheet.schema = schemas[1]
         sheet.save()
         rows.append(
-            ln.Record(name="new_row", type=sheet, features={new: labels[2]}).save()
+            ln.Record(name="new_row", type=sheet, features={new: [labels[2]]}).save()
         )
-        expected = {"old_row": labels[0].name, "new_row": labels[2].name}
+        rows[1].features.add_values({new: [labels[2], labels[0], labels[1]]})
+        rows[2].features.add_values({new: [linked_record]})
+        expected = {
+            "old_row": [labels[0].name],
+            "edited_row": [labels[2].name, labels[0].name, labels[1].name],
+            "moved_row": [linked_record.name],
+            "new_row": [labels[2].name],
+        }
         artifact = sheet.to_artifact()
         csv = pd.read_csv(artifact.cache(), index_col="__lamindb_record_name__")
-        assert csv[new.name].to_dict() == expected
+        assert csv[new.name].map(ast.literal_eval).to_dict() == expected
 
         old.delete()
         assert exported(sheet) == expected
@@ -1426,7 +1442,7 @@ def test_record_export_keeps_links_of_replaced_feature_with_same_name():
             artifact.delete(permanent=True)
         for record in [*rows, sheet, other_sheet, parent, *schemas]:
             record.delete(permanent=True)
-        for record in [old, new, *feature_types, *labels]:
+        for record in [old, new, *feature_types, *labels, linked_record]:
             record.delete(permanent=True)
 
 
