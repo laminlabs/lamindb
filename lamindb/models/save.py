@@ -569,6 +569,12 @@ def upload_artifact(
                 **kwargs,
             )
         except BaseException as error:
+            if is_new_path:
+                try:
+                    paths.stat_uncached(storage_path)
+                except PermissionError:
+                    # it is unknown whether this upload stored anything
+                    artifact._owns_storage = False
             is_uncertain = is_recovery or artifact._mark_if_taken_over(using)
             if isinstance(error, Exception):
                 artifact._storage_changed = is_uncertain or (
