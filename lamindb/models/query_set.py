@@ -745,15 +745,18 @@ def get_feature_annotate_kwargs(
         should_filter_branch = link_attr not in {"values_user", "links_user"}
 
         filtered_link_name = f"filtered_{link_attr}"
-        filtered_relations[filtered_link_name] = FilteredRelation(
-            link_attr,
-            condition=Q(
-                **{f"{link_attr}__feature_id__in": linked_feature_ids[feature_type]}
-            ),
-        )
+        link_path = link_attr
+        if {registry, feature_type_model} == {Artifact, Run}:
+            link_path = filtered_link_name
+            filtered_relations[link_path] = FilteredRelation(
+                link_attr,
+                condition=Q(
+                    **{f"{link_attr}__feature_id__in": linked_feature_ids[feature_type]}
+                ),
+            )
 
         # Create filtered relation for the value model
-        value_relation_path = f"{filtered_link_name}__{field_name}"
+        value_relation_path = f"{link_path}__{field_name}"
         filtered_value_relation_name = f"filtered_{link_attr}_{field_name}"
 
         if should_filter_branch:
@@ -778,9 +781,7 @@ def get_feature_annotate_kwargs(
             ("id", "id"),
             ("value_id", f"{field_name}_id"),
         ]:
-            annotate_kwargs[f"{filtered_link_name}__{col}"] = F(
-                f"{filtered_link_name}__{field}"
-            )
+            annotate_kwargs[f"{filtered_link_name}__{col}"] = F(f"{link_path}__{field}")
 
         # Add annotations for categorical feature fields using the filtered relation
         for field in cat_feature_fields[feature_type]:

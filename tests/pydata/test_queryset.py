@@ -13,6 +13,7 @@ import pytest
 from django.core.exceptions import FieldError
 from django.db import connections, transaction
 from django.db.models import JSONField, Value
+from django.test.utils import CaptureQueriesContext
 from lamindb.base.users import current_user_id
 from lamindb.errors import InvalidArgument
 from lamindb.models import ArtifactSet, BasicQuerySet, QuerySet
@@ -356,6 +357,26 @@ def test_to_dataframe_from_public_clone():
         assert df[[linked.name, text.name]].values.tolist() == [[label.name, "note"]]
     finally:
         for record in [artifact, linked, text, label]:
+            record.delete(permanent=True)
+
+
+def test_to_dataframe_joins_included_links_once():
+    feature = ln.Feature(name="joined_once", dtype=ln.ULabel).save()
+    labels = [ln.ULabel(name=f"joined_once_{i}").save() for i in range(2)]
+    artifact = ln.Artifact(".gitignore", key="joined_once").save()
+
+    try:
+        artifact.features.set_values({feature: labels})
+        with CaptureQueriesContext(connections["default"]) as queries:
+            df = ln.Artifact.filter(id=artifact.id).to_dataframe(
+                include=["features", "ulabels__name"]
+            )
+        expected = {label.name for label in labels}
+        assert df[[feature.name, "ulabels__name"]].values.tolist() == [[expected] * 2]
+        [export_sql] = [q["sql"] for q in queries if "ulabels__name" in q["sql"]]
+        assert export_sql.count('JOIN "lamindb_artifactulabel"') == 1
+    finally:
+        for record in [artifact, feature, *labels]:
             record.delete(permanent=True)
 
 
