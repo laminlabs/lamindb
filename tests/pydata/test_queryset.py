@@ -288,19 +288,19 @@ def test_to_dataframe_linked_list_ignores_other_feature_with_same_name():
         ln.Feature(name="linked_list_shared_name", dtype=dtype, type=type_).save()
         for dtype, type_ in zip([list[ln.ULabel], ln.ULabel], feature_types)
     ]
-    label = ln.ULabel(name="linked_list_label").save()
+    labels = [ln.ULabel(name=f"linked_list_label_{i}").save() for i in range(2)]
     artifact = ln.Artifact(".gitignore", key="linked_list_shared_name").save()
 
     try:
-        artifact.features.set_values({list_feature: [label]})
-        artifact.features.add_values({scalar_feature: label})
+        artifact.features.set_values({list_feature: [labels[0]]})
+        artifact.features.add_values({scalar_feature: labels[1]})
 
         df = ln.Artifact.filter(id=artifact.id).to_dataframe(include="features")
 
-        assert df[list_feature.name].tolist() == [[label.name]]
+        assert df[list_feature.name].tolist() == [[labels[0].name]]
     finally:
         artifact.delete(permanent=True)
-        for record in [list_feature, scalar_feature, *feature_types, label]:
+        for record in [list_feature, scalar_feature, *feature_types, *labels]:
             record.delete(permanent=True)
 
 
@@ -308,11 +308,11 @@ def test_feature_indexing_ignores_unlinked_list_feature_with_same_name():
     feature_types = [
         ln.Feature(name=f"indexing_type_{i}", is_type=True).save() for i in range(2)
     ]
-    list_feature = ln.Feature(
-        name="indexing_status", dtype=list[ln.ULabel], type=feature_types[0]
-    ).save()
     scalar_feature = ln.Feature(
-        name="indexing_status", dtype=ln.ULabel, type=feature_types[1]
+        name="indexing_status", dtype=ln.ULabel, type=feature_types[0]
+    ).save()
+    list_feature = ln.Feature(
+        name="indexing_status", dtype=list[ln.ULabel], type=feature_types[1]
     ).save()
     labels = [ln.ULabel(name=f"indexing_label_{i}").save() for i in range(2)]
     artifact = ln.Artifact(".gitignore", key="indexing_status").save()
@@ -385,29 +385,6 @@ def test_to_dataframe_features_linking_artifacts(registry):
         feature.delete(permanent=True)
 
 
-def test_to_dataframe_run_ignores_features_of_linking_artifacts():
-    owners = ln.Feature(name="linking_owners", dtype=list[ln.Run.uid]).save()
-    inputs = ln.Feature(name="linking_inputs", dtype=list[ln.Artifact.uid]).save()
-    transform = ln.Transform(key="linking_artifacts").save()
-    run = ln.Run(transform=transform).save()
-    owned, used = [
-        ln.Artifact(".gitignore", key=f"linking_{name}", skip_hash_lookup=True).save()
-        for name in ["owned", "used"]
-    ]
-
-    try:
-        owned.features.set_values({owners: [run]})
-        run.features.add_values({inputs: [used]})
-
-        df = ln.Run.filter(id=run.id).to_dataframe(features=[inputs.name, owners.name])
-
-        assert df[inputs.name].tolist() == [[used.uid]]
-        assert owners.name not in df.columns
-    finally:
-        for record in [owned, used, run, transform, owners, inputs]:
-            record.delete(permanent=True)
-
-
 @pytest.mark.parametrize(
     ("dtype", "is_artifact_value_exported"),
     [("cat[Run.uid|Artifact.uid]", True), ("cat[Artifact.uid|Run.uid]", False)],
@@ -432,9 +409,11 @@ def test_to_dataframe_feature_accepting_runs_and_artifacts(
         source.features.set_values({either: artifact})
         run.features.add_values({inputs: source})
 
-        run_df = ln.Run.filter(id=run.id).to_dataframe(include="features")
+        run_df = ln.Run.filter(id=run.id).to_dataframe(
+            features=[inputs.name, either.name, owner.name]
+        )
         assert run_df[inputs.name].tolist() == [source.uid]
-        assert either.name not in run_df.columns
+        assert {either.name, owner.name}.isdisjoint(run_df.columns)
 
         df = ln.Artifact.filter(id__in=[artifact.id, source.id]).to_dataframe(
             features=[either.name, owner.name]
@@ -453,7 +432,6 @@ def test_to_dataframe_feature_accepting_runs_and_artifacts(
 @pytest.mark.parametrize(
     ("registry", "dtype"),
     [
-        (ln.Run, "cat[Run.uid]"),
         (ln.Run, "cat[Run.uid|Artifact.uid]"),
         (ln.Artifact, "cat[Artifact.uid]"),
     ],

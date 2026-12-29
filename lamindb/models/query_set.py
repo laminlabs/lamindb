@@ -754,14 +754,13 @@ def get_feature_annotate_kwargs(
                 value_relation_path
             )
 
-        annotate_kwargs[f"{link_attr}__feature_id"] = F(
-            f"{filtered_link_name}__feature_id"
-        )
-        annotate_kwargs[f"{link_attr}__id"] = F(f"{filtered_link_name}__id")
+        for field in ["feature_id", "id"]:
+            link_col = f"{filtered_link_name}__{field}"
+            annotate_kwargs[link_col] = F(link_col)
 
         # Add annotations for categorical feature fields using the filtered relation
         for field in cat_feature_fields[feature_type]:
-            value_col = feature_value_column(link_attr, feature_type, field)
+            value_col = feature_value_column(filtered_link_name, feature_type, field)
             annotate_kwargs[value_col] = F(f"{filtered_value_relation_name}__{field}")
 
     # Handle JSON values (no branch filtering needed)
@@ -870,7 +869,6 @@ def reshape_annotate_result(
     field_names: list[str],
     cols_from_include: dict[str, str] | None,
     feature_qs: QuerySet | None,
-    feature_columns: Iterable[str],
     record_metadata: bool = True,
 ) -> pd.DataFrame:
     """Reshapes tidy table to wide format.
@@ -882,7 +880,6 @@ def reshape_annotate_result(
         cols_from_include: Dict specifying additional columns to process with types
             ('one' or 'many'), e.g., {'ulabels__name': 'many', 'created_by__name': 'one'}
         feature_qs: QuerySet of features
-        feature_columns: Columns annotated for the features, without included fields
     """
     import pandas as pd
 
@@ -963,14 +960,12 @@ def reshape_annotate_result(
     # --- Process categorical/linked features ---
     links_features = [
         col
-        for col in feature_columns
-        if col.endswith("__feature_id")
-        and col != f"{json_values_attribute}__feature_id"
+        for col in df_encoded.columns
+        if col.startswith("filtered_") and col.endswith("__feature_id")
     ]
 
     if links_features:
         result_encoded = process_links_features(
-            registry,
             df_encoded,
             result_encoded,
             links_features,
@@ -1105,7 +1100,6 @@ def reshape_annotate_result(
 
 
 def process_links_features(
-    registry: Registry,
     df: pd.DataFrame,
     result: pd.DataFrame,
     feature_id_cols: list[str],
@@ -1114,6 +1108,8 @@ def process_links_features(
 ) -> pd.DataFrame:
     """Process links_XXX feature columns."""
     import pandas as pd
+
+    from lamindb.models.feature import parse_dtype
 
     for feature in feature_qs:
         if feature.name in result.columns:
@@ -1128,7 +1124,7 @@ def process_links_features(
                 continue
             value_cols = [
                 value_col
-                for dtype in get_exported_dtypes(registry, feature)
+                for dtype in parse_dtype(feature._dtype_str)
                 if (
                     value_col := feature_value_column(
                         link_attr, dtype["registry_str"], dtype["field_str"]
@@ -1136,8 +1132,6 @@ def process_links_features(
                 )
                 in df.columns
             ]
-            if not value_cols:
-                continue
             links = links.drop_duplicates(link_id_col).sort_values(link_id_col)
             linked_values.append(links.set_index(pk_name)[value_cols[0]].dropna())
         if not linked_values:
@@ -1307,14 +1301,12 @@ class BasicQuerySet(models.QuerySet):
         )
 
         annotate_kwargs = {}
-        feature_annotate_kwargs = {}  # type: ignore
         filtered_relations = {}  # type: ignore
         feature_qs = None
         if features:
-            feature_annotate_kwargs, feature_qs, filtered_relations = (
+            annotate_kwargs, feature_qs, filtered_relations = (
                 get_feature_annotate_kwargs(subset.model, features, subset)
             )
-            annotate_kwargs.update(feature_annotate_kwargs)
         if include_input:
             include_input = include_input.copy()[::-1]  # type: ignore
             include_kwargs = {s: F(s) for s in include_input if s not in field_names}
@@ -1354,13 +1346,7 @@ class BasicQuerySet(models.QuerySet):
             return df
         cols_from_include = analyze_lookup_cardinality(self.model, include_input)  # type: ignore
         df_reshaped = reshape_annotate_result(
-            self.model,
-            df,
-            field_names,
-            cols_from_include,
-            feature_qs,
-            feature_annotate_kwargs,
-            record_metadata,
+            self.model, df, field_names, cols_from_include, feature_qs, record_metadata
         )
         pk_name = self.model._meta.pk.name
         if record_metadata:
