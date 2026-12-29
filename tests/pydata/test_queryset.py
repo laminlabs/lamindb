@@ -454,6 +454,7 @@ def test_to_dataframe_feature_accepting_runs_and_artifacts(
     [
         (ln.Run, "cat[Run.uid]"),
         (ln.Run, "cat[Run.uid|Artifact.uid]"),
+        (ln.Artifact, "cat[Artifact.uid]"),
     ],
 )
 def test_to_dataframe_keeps_text_feature_named_like_feature_of_linking_object(

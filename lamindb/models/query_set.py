@@ -546,10 +546,10 @@ def get_feature_annotate_kwargs(
             if related_name_attr is None or not hasattr(related_name_attr, "through"):
                 continue
             link_model = related_name_attr.through
-            if (
-                not hasattr(link_model, "feature")
-                or link_model.__name__ == "Record_parents"
-            ):
+            if not hasattr(link_model, "feature") or link_model.__name__ in {
+                "Record_parents",
+                "ArtifactRun",
+            }:
                 continue
             filter_field = get_registry_name(registry).lower()
             if not hasattr(link_model, filter_field):
@@ -571,19 +571,6 @@ def get_feature_annotate_kwargs(
                 .filter(run_id__in=ids_list)
                 .values_list("jsonvalue__feature_id", flat=True)
             )
-            feature_ids += [
-                feature.id
-                for feature in Feature.connect(qs.db)
-                .filter(
-                    links_artifactrun__run_id__in=ids_list,
-                    _dtype_str__contains="Artifact",
-                )
-                .distinct()
-                if any(
-                    dtype["registry"] is Artifact
-                    for dtype in get_exported_dtypes(registry, feature)
-                )
-            ]
         elif registry is Record:
             # this request is not strictly necessary, but it makes the resulting reshaped
             # dataframe consistent
@@ -592,6 +579,23 @@ def get_feature_annotate_kwargs(
                 .filter(record_id__in=ids_list)
                 .values_list("feature__id", flat=True)
             )
+        if registry is not Record:
+            linked_registry = Run if registry is Artifact else Artifact
+            feature_ids += [
+                feature.id
+                for feature in Feature.connect(qs.db)
+                .filter(
+                    _dtype_str__contains=linked_registry.__name__,
+                    **{
+                        f"links_artifactrun__{registry.__name__.lower()}_id__in": ids_list
+                    },
+                )
+                .distinct()
+                if any(
+                    dtype["registry"] is linked_registry
+                    for dtype in get_exported_dtypes(registry, feature)
+                )
+            ]
         feature_ids = list(set(feature_ids))  # remove duplicates
 
     feature_qs = Feature.connect(qs.db).filter(_dtype_str__isnull=False)
