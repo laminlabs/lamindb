@@ -546,8 +546,15 @@ def upload_artifact(
     if getattr(artifact, "_to_store", False):
         logger.save(f"storing artifact '{artifact.uid}' at '{storage_path}'")
         previous = None
+        # no other row or earlier attempt can have content at the path of a new uid
+        is_new_path = artifact.uid in storage_key and not (
+            artifact._published_values
+            or artifact._storage_changed
+            or artifact._owns_storage
+        )
         try:
-            previous = paths.stat_uncached(storage_path)
+            if not is_new_path:
+                previous = paths.stat_uncached(storage_path)
             artifact._owns_storage = artifact._owns_storage or previous is None
         except PermissionError:
             logger.debug(f"no permission to check whether {storage_path} exists")
