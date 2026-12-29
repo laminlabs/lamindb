@@ -4445,7 +4445,6 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             # switch local storage location to cloud
             local_path = self.path
             self.storage_id = setup_settings.instance.storage._id
-            self._original_values["storage_id"] = self.storage_id
             self._local_filepath = local_path
             # switch to virtual storage key upon upload
             # the local filepath is already cached at that point
