@@ -705,6 +705,8 @@ def get_feature_annotate_kwargs(
 
     for link_attr, feature_type_model in link_attributes_on_models.items():
         feature_type = feature_type_model.__get_name_with_module__()
+        if feature_type not in cat_feature_fields:
+            continue
 
         # Determine field name
         if registry in {Artifact, Run} and feature_type_model is not registry:
@@ -1101,16 +1103,17 @@ def process_links_features(
     for feature in feature_qs:
         if feature.name in result.columns:
             continue
-        dtypes = get_exported_dtypes(registry, feature)
         linked_values = []
         # a feature can link values from several registries
         for feature_id_col in feature_id_cols:
             link_attr = feature_id_col.removesuffix("__feature_id")
             link_id_col = f"{link_attr}__id"
             links = df[df[feature_id_col] == feature.id]
+            if links.empty:
+                continue
             value_cols = [
                 value_col
-                for dtype in dtypes
+                for dtype in get_exported_dtypes(registry, feature)
                 if (
                     value_col := feature_value_column(
                         link_attr, dtype["registry_str"], dtype["field_str"]
@@ -1118,7 +1121,7 @@ def process_links_features(
                 )
                 in df.columns
             ]
-            if links.empty or not value_cols:
+            if not value_cols:
                 continue
             links = links.drop_duplicates(link_id_col).sort_values(link_id_col)
             linked_values.append(links.set_index(pk_name)[value_cols[0]].dropna())
