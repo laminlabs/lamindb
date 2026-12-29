@@ -1,4 +1,5 @@
 import itertools
+import os
 import re
 import textwrap
 from contextlib import contextmanager
@@ -10,7 +11,7 @@ import lamindb as ln
 import pandas as pd
 import pytest
 from django.core.exceptions import FieldError
-from django.db import connections
+from django.db import connections, transaction
 from django.db.models import JSONField, Value
 from lamindb.base.users import current_user_id
 from lamindb.errors import InvalidArgument
@@ -322,6 +323,39 @@ def test_to_dataframe_exports_links_of_features_with_same_name():
         for record in [first, second, chosen, replacement, unrelated]:
             record.delete(permanent=True)
         for record in [record_feature, *feature_types, *labels, linked_record]:
+            record.delete(permanent=True)
+
+
+@pytest.mark.skipif(
+    os.getenv("LAMINDB_TEST_DB_VENDOR") == "postgresql",
+    reason="public clones are SQLite databases",
+)
+def test_to_dataframe_from_public_clone():
+    linked, text = [
+        ln.Feature(name=f"public_clone_{name}", dtype=dtype).save()
+        for name, dtype in [("linked", ln.ULabel), ("text", str)]
+    ]
+    label = ln.ULabel(name="public_clone_label").save()
+    artifact = ln.Artifact(".gitignore", key="public_clone").save()
+
+    try:
+        artifact.features.set_values({linked: label, text: "note"})
+        with transaction.atomic():
+            # `import_db()` builds a clone with nullable foreign keys stored as text
+            with connections["default"].cursor() as cursor:
+                for table in ["lamindb_artifactulabel", "lamindb_jsonvalue"]:
+                    for statement in [
+                        f"ALTER TABLE {table} RENAME COLUMN feature_id TO integer_id",
+                        f"ALTER TABLE {table} ADD COLUMN feature_id TEXT",
+                        f"UPDATE {table} SET feature_id = integer_id",
+                    ]:
+                        cursor.execute(statement)
+            df = ln.Artifact.filter(id=artifact.id).to_dataframe(include="features")
+            transaction.set_rollback(True)
+
+        assert df[[linked.name, text.name]].values.tolist() == [[label.name, "note"]]
+    finally:
+        for record in [artifact, linked, text, label]:
             record.delete(permanent=True)
 
 

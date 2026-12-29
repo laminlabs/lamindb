@@ -540,7 +540,7 @@ def get_feature_annotate_kwargs(
         f'include="features" is only applicable for Artifact, Record, and Run, not {registry.__name__}'
     )
 
-    feature_ids = []
+    feature_ids: Any = []
     if features == "queryset":
         ids_list = qs.values_list("id", flat=True)
         for obj in registry._meta.related_objects:
@@ -597,7 +597,8 @@ def get_feature_annotate_kwargs(
                     for dtype in get_exported_dtypes(registry, feature)
                 )
             ]
-        feature_ids = list(set(feature_ids))  # remove duplicates
+        # public SQLite clones store nullable foreign keys as text
+        feature_ids = {int(id) for id in feature_ids if id is not None}
 
     feature_qs = Feature.connect(qs.db).filter(_dtype_str__isnull=False)
     explicit_feature_names = None
@@ -947,8 +948,9 @@ def reshape_annotate_result(
             # was not requested (explicit `features=[...]` still surfaces other
             # measured JSON columns). Drop JSON for a requested name whose
             # feature_id lost implicit duplicate-name resolution.
-            has_feature_id = df_encoded[json_feature_id_col].notna()
-            keep_selected = df_encoded[json_feature_id_col].isin(selected_feature_ids)
+            json_feature_ids = pd.to_numeric(df_encoded[json_feature_id_col])
+            has_feature_id = json_feature_ids.notna()
+            keep_selected = json_feature_ids.isin(selected_feature_ids)
             keep_unrequested = ~df_encoded[feature_name_col].isin(selected_names)
             df_json = df_encoded[has_feature_id & (keep_selected | keep_unrequested)]
         if not df_json.empty:
@@ -1147,7 +1149,9 @@ def process_links_features(
         # a feature can link values from several registries
         for feature_id_col in feature_id_cols:
             link_attr = feature_id_col.removesuffix("__feature_id")
-            links = df[df[feature_id_col].map(feature_names) == feature.name]
+            # public SQLite clones store nullable foreign keys as text
+            feature_ids = pd.to_numeric(df[feature_id_col])
+            links = df[feature_ids.map(feature_names) == feature.name]
             if links.empty:
                 continue
             value_cols = [
