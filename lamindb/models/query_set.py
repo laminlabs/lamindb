@@ -669,13 +669,23 @@ def get_feature_annotate_kwargs(
             cat_feature_names[dtype["registry_str"]].add(feature.name)
     # Links of any feature with the same name fill the column. A sheet can have rows
     # from before its schema feature was replaced, and that feature can be in the trash.
-    linked_feature_ids = defaultdict(list)
-    for feature in Feature.objects.using(qs.db).filter(
-        name__in=set().union(*cat_feature_names.values()), _dtype_str__isnull=False
-    ):
-        for dtype in get_exported_dtypes(registry, feature):
-            if feature.name in cat_feature_names[dtype["registry_str"]]:
-                linked_feature_ids[dtype["registry_str"]].append(feature.id)
+    linked_feature_ids = {}
+    for registry_str, names in cat_feature_names.items():
+        same_name_features = Feature.objects.using(qs.db).filter(name__in=names)
+        if registry is not Record and registry_str in {"Artifact", "Run"}:
+            # `ArtifactRun` also has the links set on the other side
+            linked_feature_ids[registry_str] = [
+                feature.id
+                for feature in same_name_features.filter(
+                    _dtype_str__contains=registry_str
+                )
+                if any(
+                    dtype["registry_str"] == registry_str
+                    for dtype in get_exported_dtypes(registry, feature)
+                )
+            ]
+        else:
+            linked_feature_ids[registry_str] = same_name_features.to_list("id")
     # Get relationships of labels and features
     link_models_on_models = {
         getattr(

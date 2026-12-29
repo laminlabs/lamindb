@@ -306,14 +306,18 @@ def test_to_dataframe_exports_links_of_features_with_same_name():
             {replacement: [labels[2], labels[0]], record_feature: linked_record}
         )
 
-        df = ln.Artifact.filter(id__in=[first.id, second.id]).to_dataframe(
-            include="features"
-        )
-
-        assert df[chosen.name].to_dict() == {
+        artifacts = ln.Artifact.filter(id__in=[first.id, second.id])
+        expected = {
             first.id: [labels[1].name, labels[0].name, labels[2].name],
             second.id: [labels[2].name, labels[0].name],
         }
+        df = artifacts.to_dataframe(include="features")
+        assert df[chosen.name].to_dict() == expected
+
+        for feature, dtype in [(replacement, "cat"), (unrelated, "cat[removed.Type]")]:
+            ln.Feature.filter(id=feature.id).update(_dtype_str=dtype)
+        df = artifacts.to_dataframe(include="features")
+        assert df[chosen.name].to_dict() == expected
     finally:
         for record in [first, second, chosen, replacement, unrelated]:
             record.delete(permanent=True)
