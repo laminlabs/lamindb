@@ -299,6 +299,26 @@ def test_slow_upload_keeps_the_suffix_of_another_writer(tmp_path, monkeypatch):
     assert current.path.read_bytes() == source.read_bytes()
 
 
+def test_deleted_artifact_is_not_restored_by_its_upload(tmp_path, monkeypatch):
+    import shutil
+
+    source = tmp_path / "data.txt"
+    source.write_text(tmp_path.name)
+    artifact = ln.Artifact(source, key=f"{tmp_path.name}/data.txt")
+    copyfile = shutil.copyfile
+
+    def copy_after_deletion(src, dst):
+        monkeypatch.setattr(shutil, "copyfile", copyfile)
+        row = ln.Artifact.objects.get(uid=artifact.uid)
+        row.delete(permanent=True, storage=False)
+        return copyfile(src, dst)
+
+    monkeypatch.setattr(shutil, "copyfile", copy_after_deletion)
+    with pytest.raises(RuntimeError, match="Another process changed"):
+        ln.save([artifact])
+    assert not ln.Artifact.objects.filter(uid=artifact.uid).exists()
+
+
 def test_failed_publication_can_be_retried(tmp_path, monkeypatch):
     from django.db import OperationalError, connection
 
