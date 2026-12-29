@@ -372,7 +372,38 @@ def test_retried_upload_keeps_the_source_file(tmp_path, monkeypatch):
     assert source.exists()
 
 
-@pytest.mark.parametrize("kind", ["denied", "stored", "stale listing", "write-only"])
+@pytest.mark.parametrize("is_published", [False, True])
+def test_failed_retry_deletes_only_its_own_content(tmp_path, monkeypatch, is_published):
+    from lamindb.core.storage import paths
+
+    source, other = tmp_path / "data.txt", tmp_path / "other.txt"
+    for file in (source, other):
+        file.write_text(f"{file.name} {tmp_path.name}")
+    location = {"key": f"{tmp_path.name}/data.txt", "key_is_virtual": False}
+    artifact, published = (ln.Artifact(file, **location) for file in (source, other))
+    _fail_copy_of(monkeypatch, source.name, PermissionError("unreadable"))
+
+    def deny_cleanup(*args, **kwargs):
+        raise PermissionError("cleanup denied")
+
+    with monkeypatch.context() as denied:
+        denied.setattr(paths, "delete_storage_using", deny_cleanup)
+        with pytest.raises(PermissionError, match="unreadable"):
+            artifact.save()
+    path = ln.Artifact.objects.get(uid=artifact.uid).path
+    assert path.read_text() == "partial"
+    if is_published:
+        published.save()
+    with pytest.raises(PermissionError, match="unreadable"):
+        artifact.save()
+    assert path.exists() == is_published
+    if is_published:
+        assert path.read_bytes() == other.read_bytes()
+
+
+@pytest.mark.parametrize(
+    "kind", ["interrupted", "stored", "stale listing", "write-only"]
+)
 def test_failed_cloud_upload_restores_only_an_unchanged_object(
     tmp_path, monkeypatch, kind
 ):
@@ -395,6 +426,12 @@ def test_failed_cloud_upload_restores_only_an_unchanged_object(
         getattr(root.fs, name) for name in ("put_file", "info", "invalidate_cache")
     )
     is_stale = kind == "stale listing"
+    # an interrupted transfer can still finish in the background
+    error = (
+        KeyboardInterrupt()
+        if kind == "interrupted"
+        else PermissionError("upload denied")
+    )
 
     def refresh(*args):
         nonlocal is_stale
@@ -412,17 +449,17 @@ def test_failed_cloud_upload_restores_only_an_unchanged_object(
         refresh(remote_path)
         if kind == "stored":
             put_file(local_path, remote_path, **kwargs)
-        raise PermissionError("upload denied")
+        raise error
 
     with monkeypatch.context() as limited:
         limited.setattr(root.fs, "invalidate_cache", refresh)
         limited.setattr(root.fs, "info", limited_info)
         limited.setattr(root.fs, "put_file", fail_upload)
-        with pytest.raises(PermissionError, match="upload denied"):
+        with pytest.raises(type(error)):
             artifact.save()
     stored = replacement if kind == "stored" else source
     assert path.read_bytes() == stored.read_bytes()
-    if kind in {"denied", "stale listing"}:
+    if kind == "stale listing":
         assert _columns(artifact) == published
     else:
         assert _columns(artifact)["_aux"] is not None
@@ -584,6 +621,8 @@ def test_failed_cloud_folder_overwrite_keeps_previous_content(
 
     def interrupt_upload(local_path, remote_path, **kwargs):
         put_file(local_path, remote_path, **kwargs)
+        if not remote_path.endswith("b.txt"):
+            return
         if isinstance(error, ConnectionError):
             interrupted.setattr(destination.fs, "find", lambda *args, **kwargs: [])
             interrupted.setattr(destination.fs, "isdir", lambda *args: False)
@@ -608,11 +647,12 @@ def test_failed_cloud_folder_overwrite_keeps_previous_content(
 def test_row_stays_pending_if_previous_content_is_not_restored(tmp_path, monkeypatch):
     from lamindb.core.storage import paths
 
-    source = tmp_path / "data.txt"
-    source.write_text(f"original {tmp_path.name}")
-    artifact = ln.Artifact(source, key=f"{tmp_path.name}/data.txt").save()
-    source.write_text(f"replacement {tmp_path.name}")
-    artifact.replace(source)
+    source = tmp_path / "folder"
+    source.mkdir()
+    (source / "data.txt").write_text(f"original {tmp_path.name}")
+    previous = ln.Artifact(source, key=f"{tmp_path.name}/folder").save()
+    (source / "data.txt").write_text(f"new {tmp_path.name}")
+    artifact = ln.Artifact(source, key=previous.key)
     _fail_copy_of(monkeypatch, "data.txt", PermissionError("unreadable"))
     delete_storage = paths.delete_storage
 
@@ -623,7 +663,7 @@ def test_row_stays_pending_if_previous_content_is_not_restored(tmp_path, monkeyp
     with pytest.raises(paths.PreviousContentNotRestored) as raised:
         artifact.save()
     backup = UPath(str(raised.value).rsplit(" ", 1)[1])
-    assert backup.read_text() == f"original {tmp_path.name}"
+    assert (backup / "data.txt").read_text() == f"original {tmp_path.name}"
     assert ln.Artifact.objects.get(uid=artifact.uid)._storage_ongoing
     delete_storage(backup)
 
