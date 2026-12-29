@@ -19,7 +19,7 @@ import lamindb_setup as ln_setup
 import numpy as np
 import pandas as pd
 import pandera.pandas as pandera
-from django.db.models import Q
+from django.db.models import F, Q
 from lamindb_setup import logger
 from lamindb_setup.core import colors
 from lamindb_setup.core._docs import doc_args
@@ -369,7 +369,7 @@ LAMINDB_COLUMN_PREFIX_REGEX = r"^__lamindb_.*$"
 def _resolve_record_categorical_from_sheet_export(
     cat_vector: CatVector,
     str_values: list[str],
-) -> tuple[list[str], SQLRecordList, list[str]] | None:
+) -> tuple[list[str], list[SQLRecord], list[str]] | None:
     """Resolve linked `Record` categoricals during record frame export round-trips.
 
     Background
@@ -385,50 +385,41 @@ def _resolve_record_categorical_from_sheet_export(
     named `poolsample1`), that lookup is ambiguous and raises
     :class:`~lamindb.errors.ValidationError`.
 
-    This helper avoids global name matching when the dataframe still carries enough
-    information to identify **which data record** each value came from. It resolves
-    linked records through existing :class:`~lamindb.models.record.RecordRecord` rows
-    in the database instead.
+    This helper avoids global name matching when the **data records that the
+    dataframe was exported from** are known. It resolves linked records through
+    existing :class:`~lamindb.models.record.RecordRecord` rows in the database instead.
 
-    Row keys (two export shapes)
-    ----------------------------
-    Record frames **without** :attr:`~lamindb.Schema.index` include encoded metadata columns
-    on export::
+    Source rows
+    -----------
+    - `Record.to_artifact()` and `RecordSet.to_artifact()` pass the ids of the exported
+      data records as `source_record_ids`. This works with and without
+      :attr:`~lamindb.Schema.index`. An empty list means that no rows were exported.
+    - Any other dataframe identifies its source rows only through an
+      `__lamindb_record_uid__` column, which `Record.to_dataframe()` writes for
+      record frames without `Schema.index`.
 
-        sample,fastq_1,...,__lamindb_record_uid__
-        poolsample1,read_a,...,L2iXQt4UoivWTSut
-
-    Record frames **with** `Schema.index` omit `__lamindb_record_*` columns; the index
-    feature becomes `df.index` (values are stored on `Record.name`)::
-
-        name,treatment,cell_line
-        Sample 1,treatment1,HEK293T
-
-    This function detects which shape applies and queries `RecordRecord` with the
-    matching row key:
-
-    - **No index**: `record__uid__in` from `__lamindb_record_uid__`.
-    - **With index**: `record__name__in` from `df.index` (or the index column),
-      scoped to sheet types registered on the validating schema
-      (`Record.filter(is_type=True, schema_id=...)`). Index names are only unique
-      within a sheet, so the type filter is required.
+    Index values never identify a source row. They are unique only within one record
+    frame, and other frames with the same schema can contain the same values.
 
     What this does *not* do
     -----------------------
-    - Does not add uid columns to exports; row keys come from the existing export
-      layout.
+    - Does not add uid columns to exports.
     - Does not replace dtype-based validation — dtype still defines *what* to validate.
-    - Returns `None` for external dataframes without row keys, so normal global name
-      lookup proceeds unchanged.
+    - Returns `None` for dataframes without source rows, so normal name lookup
+      resolves their values. Values that the source rows do not link to, such as a
+      value edited after the export, are resolved the same way. So are the values of
+      rows whose uid is missing or matches no record. If other rows link to a
+      different record with that value, validation fails.
+    - Does not keep a link whose row no longer holds the value, if the dataframe
+      carries row uids.
 
     Args:
         cat_vector: Categorical being validated; must be a `Record` registry feature.
         str_values: Distinct string values observed in the dataframe column.
 
     Returns:
-        `(validated_values, linked_records, non_validated_values)` when row keys are
-        present and matching DB links exist; otherwise `None` (fall back to default
-        validation).
+        `(validated_values, linked_records, remaining_values)` when the source rows are
+        known; otherwise `None`.
     """
     if cat_vector.feature is None or cat_vector._cat_manager is None:
         return None
@@ -448,49 +439,40 @@ def _resolve_record_categorical_from_sheet_export(
     from lamindb.models.record import Record as RecordModel
     from lamindb.models.record import RecordRecord
 
-    row_record_filter: dict[str, Any] = {}
+    source_record_ids = cat_vector._cat_manager._source_record_ids
     uid_col = encode_lamindb_fields_as_columns(RecordModel, "uid")
-    if isinstance(uid_col, str) and uid_col in dataset.columns:
+    row_filter: dict[str, Any]
+    row_values: set[tuple[str, str]] | None = None
+    values_of_unknown_rows: set[str] = set()
+    if source_record_ids is not None:
+        row_filter = {"record_id__in": source_record_ids}
+    elif uid_col in dataset.columns:
         row_uids = dataset[uid_col].dropna().astype(str).unique().tolist()
-        if not row_uids:
-            return None
-        row_record_filter["record__uid__in"] = row_uids
-    else:
-        cat_manager = cat_vector._cat_manager
-        index_feature = cat_manager._index
-        schema = cat_manager._schema
-        if index_feature is None or schema is None or schema.id is None:
-            return None
-
-        index_name = feature_identifier(index_feature, schema)
-        if dataset.index.name == index_name and not isinstance(
-            dataset.index, pd.RangeIndex
-        ):
-            index_values = dataset.index.dropna().astype(str).unique().tolist()
-        elif index_name in dataset.columns:
-            index_values = dataset[index_name].dropna().astype(str).unique().tolist()
-        else:
-            return None
-        if not index_values:
-            return None
-
-        sheet_type_ids = list(
-            RecordModel.objects.filter(is_type=True, schema_id=schema.id).values_list(
-                "id", flat=True
-            )
+        row_filter = {"record__uid__in": row_uids}
+        row_values = {
+            (row_uid, value)
+            for row_uid, cell in zip(dataset[uid_col].astype(str), cat_vector.values)
+            for value in _flatten_unique([cell])
+        }
+        known_uids = set(
+            RecordModel.objects.filter(uid__in=row_uids).values_list("uid", flat=True)
         )
-        if not sheet_type_ids:
-            return None
-        row_record_filter["record__name__in"] = index_values
-        row_record_filter["record__type_id__in"] = sheet_type_ids
+        values_of_unknown_rows = {
+            value for row_uid, value in row_values if row_uid not in known_uids
+        }
+    else:
+        return None
 
     branch_ids = get_default_branch_ids(db=cat_vector._using)
-    links = RecordRecord.objects.filter(
-        **row_record_filter,
-        record__branch_id__in=branch_ids,
-        feature_id=cat_vector.feature.id,
-        value__branch_id__in=branch_ids,
-    ).select_related("value", "value__type")
+    links = (
+        RecordRecord.objects.filter(
+            **row_filter,
+            feature_id=cat_vector.feature.id,
+            value__branch_id__in=branch_ids,
+        )
+        .annotate(record_uid=F("record__uid"))
+        .select_related("value", "value__type")
+    )
     if cat_vector._filter_kwargs:
         value_filters = {}
         for key, val in cat_vector._filter_kwargs.items():
@@ -502,21 +484,21 @@ def _resolve_record_categorical_from_sheet_export(
 
     records_by_id: dict[int, SQLRecord] = {}
     linked_field_values: set[str] = set()
+    observed_values = set(str_values)
     field_name = cat_vector._field_name
     for link in links:
         record = link.value
-        records_by_id[record.id] = record
         field_value = getattr(record, field_name, None)
-        if field_value is not None:
+        if field_value in observed_values and (
+            row_values is None or (link.record_uid, field_value) in row_values
+        ):
+            records_by_id[record.id] = record
             linked_field_values.add(field_value)
+    linked_field_values -= values_of_unknown_rows
 
-    if not records_by_id:
-        return None
-
-    records = SQLRecordList(records_by_id.values())
     validated_values = [v for v in str_values if v in linked_field_values]
-    non_validated_values = [v for v in str_values if v not in linked_field_values]
-    return validated_values, records, non_validated_values
+    remaining_values = [v for v in str_values if v not in linked_field_values]
+    return validated_values, list(records_by_id.values()), remaining_values
 
 
 class Curator:
@@ -1026,6 +1008,7 @@ class ComponentCurator(Curator):
         using: str | None = None,
         members: list[Feature] | None = None,
         index: Feature | None | _UnsetIndex = _UNSET_INDEX,
+        source_record_ids: list[int] | None = None,
     ) -> None:
         super().__init__(
             dataset=dataset, schema=schema, require_saved_schema=require_saved_schema
@@ -1354,6 +1337,7 @@ class ComponentCurator(Curator):
             schema=schema,
             dataset_setter=self._set_dataset if self._is_polars else None,
             member_key=self._feature_key,
+            source_record_ids=source_record_ids,
         )
 
     def _set_dataset(self, dataset) -> None:
@@ -1562,6 +1546,7 @@ class DataFrameCurator(SlotsCurator):
         members: list[Feature] | None = None,
         index: Feature | None | _UnsetIndex = _UNSET_INDEX,
         external_members: list[Feature] | None = None,
+        source_record_ids: list[int] | None = None,
     ) -> None:
         # loads or opens dataset, dataset may be an artifact
         super().__init__(
@@ -1581,6 +1566,7 @@ class DataFrameCurator(SlotsCurator):
             using=using,
             members=members,
             index=index,
+            source_record_ids=source_record_ids,
         )
         self._dataset = self._atomic_curator._dataset
         # Handle (nested) attrs
@@ -2503,13 +2489,14 @@ class CatVector:
             validated_values = str_values  # type: ignore
             return validated_values, []
 
-        sheet_export_result = _resolve_record_categorical_from_sheet_export(
-            self, str_values
+        all_validated, all_records, remaining_values = (
+            _resolve_record_categorical_from_sheet_export(self, str_values)
+            or ([], [], str_values)
         )
-        if sheet_export_result is not None:
-            validated_values, records, remaining_values = sheet_export_result
-            self.records = records
-            return validated_values, remaining_values
+        linked_records: dict[str, set[SQLRecord]] = {}
+        for record in all_records:
+            value = getattr(record, self._field_name)
+            linked_records.setdefault(value, set()).add(record)
 
         # get all field specs for union types
         if self.feature:
@@ -2517,13 +2504,9 @@ class CatVector:
         else:
             results = [None]
 
-        all_validated = []
-        all_records: list[SQLRecord] = []
-        remaining_values = str_values
-
         for result in results:
             if not remaining_values:
-                break  # pragma: no cover
+                break
 
             if result is not None:
                 field = result["field"]
@@ -2665,8 +2648,18 @@ class CatVector:
                 validated_values = existing_and_public_values
                 records = existing_and_public_records
 
+            for record in records:
+                value = getattr(record, field_name)
+                if value not in linked_records:
+                    all_records.append(record)
+                elif linked_records[value] != {record}:
+                    raise ValidationError(
+                        f"Ambiguous match for {registry.__name__} {value!r}: a row "
+                        "without a known uid matches a different record than the other "
+                        f"rows link to. For feature {self.feature.name!r}, pass the "
+                        "intended record object instead of a string."
+                    )
             all_validated.extend(validated_values)
-            all_records.extend(records)
             remaining_values = non_validated_values
 
         self.records = all_records
@@ -2882,8 +2875,10 @@ class DataFrameCatManager:
         validate_columns: bool = True,
         dataset_setter: Callable | None = None,
         member_key: str = "name",
+        source_record_ids: list[int] | None = None,
     ) -> None:
         self._non_validated = None
+        self._source_record_ids = source_record_ids
         self._index = index
         self._schema = schema
         self._using = using

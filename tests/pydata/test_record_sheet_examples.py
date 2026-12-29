@@ -4,6 +4,7 @@ from datetime import datetime
 import bionty as bt
 import lamindb as ln
 import pandas as pd
+import pytest
 from lamindb.examples.fixtures.sheets import (
     populate_nextflow_sheet_with_samples,  # noqa: F401
     populate_sheets_compound_treatment,  # noqa: F401
@@ -194,7 +195,7 @@ Sample 1,1,S1,treatment1,HEK293T,2025-06-01 05:00:00,Project 1""")
     )
 
     # Two linked Treatment records can share a display name; indexed export resolves
-    # by schema index (df.index), not __lamindb_record_uid__.
+    # by the exported rows, not __lamindb_record_uid__.
     hek293t = bt.CellLine.filter(name="HEK293T").one()
     project1 = ln.Project.get(name="Project 1")
     treatment_dup_a = ln.Record(name="shared_treatment", type=treatments_sheet).save()
@@ -462,6 +463,177 @@ def test_annotate_with_user_feature():
     schema.delete(permanent=True)
     user_feature.delete(permanent=True)
     user.delete(permanent=True)
+
+
+@pytest.fixture
+def plates():
+    """Two plates that share a schema and the well C03, which Left contains twice."""
+    kit_type = ln.Record(name="Kit", is_type=True).save()
+    kits = {
+        name: ln.Record(name=name, type=kit_type).save()
+        for name in ["kit-a", "kit-b", "kit-c"]
+    }
+    well = ln.Feature(name="plate_well", dtype=str).save()
+    reagent = ln.Feature(name="plate_reagent", dtype=kit_type).save()
+    schema = ln.Schema([reagent], index=well, name="plate_schema").save()
+    left = ln.Record(name="Left", is_type=True, schema=schema).save()
+    right = ln.Record(name="Right", is_type=True, schema=schema).save()
+    ln.Record.from_dataframe(
+        pd.DataFrame(
+            {"plate_well": ["C03", "C03"], "plate_reagent": ["kit-a", "kit-c"]}
+        ),
+        type=left,
+    ).save()
+    ln.Record(
+        name="C03",
+        type=right,
+        features={"plate_well": "C03", "plate_reagent": kits["kit-b"]},
+    ).save()
+
+    yield left, right, kits
+
+    ln.Artifact.filter(schema=schema).delete(permanent=True)
+    for plate in ln.Record.filter(is_type=True, schema=schema):
+        plate.records.all().delete(permanent=True)
+        plate.delete(permanent=True)
+    schema.delete(permanent=True)
+    reagent.delete(permanent=True)
+    well.delete(permanent=True)
+    for kit in kits.values():
+        kit.delete(permanent=True)
+    kit_type.delete(permanent=True)
+
+
+def test_export_links_only_records_of_exported_rows(plates):
+    left, right, kits = plates
+
+    left_artifact = left.to_artifact()
+    right_artifact = right.to_artifact()
+    assert sorted(left_artifact.records.to_list("uid")) == sorted(
+        [kits["kit-a"].uid, kits["kit-c"].uid]
+    )
+    assert right_artifact.records.to_list("uid") == [kits["kit-b"].uid]
+    assert ln.Artifact.filter(records__name="kit-a").one() == left_artifact
+
+    first_row = left.to_artifact(key="first-row.csv", limit=1)
+    assert first_row.records.to_list("uid") == [kits["kit-a"].uid]
+    last = ln.Record.filter(type=left).order_by("id").last()
+    filtered = ln.Record.filter(id=last.id).to_artifact(key="filtered.csv")
+    assert filtered.records.to_list("uid") == [kits["kit-c"].uid]
+
+
+def test_export_resolves_same_named_records_of_archived_rows(plates):
+    left, _, kits = plates
+    kits["kit-c"].name = "kit-a"
+    kits["kit-c"].save()
+    row = ln.Record.filter(type=left).order_by("id").last()
+    row.branch_id = 0
+    row.save()
+
+    artifact = ln.Record.filter(type=left, branch_id=0).to_artifact(key="archived.csv")
+    assert artifact.records.to_list("uid") == [kits["kit-c"].uid]
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        {"C03": "kit-b"},
+        {"C03": "kit-a", "E05": "kit-c"},
+    ],
+)
+def test_dataframe_values_ignore_matching_index_in_record_frames(plates, rows):
+    left, _, kits = plates
+    df = pd.DataFrame(
+        {"plate_reagent": pd.Categorical(rows.values())},
+        index=pd.Index(rows, name="plate_well"),
+    )
+
+    artifact = ln.Artifact.from_dataframe(
+        df, key="external.csv", schema=left.schema, csv_kwargs={"index": True}
+    ).save()
+    assert sorted(artifact.records.to_list("uid")) == sorted(
+        kits[name].uid for name in rows.values()
+    )
+
+    imported = ln.Record(name="Imported", is_type=True, schema=left.schema).save()
+    ln.Record.from_dataframe(df, type=imported).save()
+    links = ln.models.RecordRecord.filter(record__type=imported)
+    assert {link.record.name: link.value.name for link in links} == rows
+
+
+def test_edited_export_links_supplied_values(plates):
+    from django.db import transaction
+
+    left, _, kits = plates
+    kit_type = kits["kit-a"].type
+    kits["kit-c"].name = "kit-a"
+    kits["kit-c"].save()
+    subtype = ln.Record(name="Additive", is_type=True, type=kit_type).save()
+    kits["buffer"] = ln.Record(name="buffer", type=subtype).save()
+    kits["Additive"] = subtype
+    kits["unnamed"] = ln.Record(type=kit_type).save()
+    additives = ln.Feature(name="plate_additives", dtype=list[kit_type]).save()
+    reagent = left.schema.members.get(name="plate_reagent")
+    schema = ln.Schema([reagent, additives]).save()
+    source = ln.Record(name="Unindexed", is_type=True, schema=schema).save()
+    imported = ln.Record(name="Imported", is_type=True, schema=schema).save()
+    rows = [
+        ln.Record(
+            type=source,
+            features={"plate_reagent": kits[kit], "plate_additives": [kits[additive]]},
+        ).save()
+        for kit, additive in [("kit-a", "unnamed"), ("kit-c", "buffer")]
+    ]
+
+    def edited_export(reagents, additives):
+        df = source.to_dataframe().sort_index()
+        df["plate_reagent"] = pd.Categorical(reagents)
+        df["plate_additives"] = additives
+        df.attrs["plate_additives"] = "list_of_categories"
+        return df
+
+    def linked_kits(reagents, uid_dtype):
+        df = edited_export(reagents, [None, ["buffer"]])
+        artifact = ln.Artifact.from_dataframe(
+            df.astype({"__lamindb_record_uid__": uid_dtype}),
+            key="edited.parquet",
+            schema=schema,
+        ).save()
+        uids = artifact.records.to_list("uid")
+        artifact.delete(permanent=True)
+        return {name for name, kit in kits.items() if kit.uid in uids}
+
+    try:
+        assert linked_kits(["kit-a", "kit-b"], str) == {"kit-a", "kit-b", "buffer"}
+
+        for row, uid in zip(rows, ["1234567890123456", "2234567890123456"]):
+            row.uid = uid
+            row.save()
+        assert linked_kits(["kit-a", "kit-a"], int) == {"kit-a", "kit-c", "buffer"}
+
+        rows[0].uid = "0234567890123456"
+        rows[0].save()
+        with pytest.raises(ln.errors.ValidationError, match="Ambiguous match"):
+            linked_kits(["kit-a", "kit-a"], int)
+
+        df = edited_export(["kit-b", "kit-b"], [["buffer"], ["buffer"]])
+        df["__lamindb_record_uid__"] = [None, rows[1].uid]
+        with transaction.atomic():
+            ln.Record.from_dataframe(df, type=imported).save()
+        links = ln.models.RecordRecord.filter(record__type=imported, feature=additives)
+        assert links.to_list("value_id") == [kits["buffer"].id] * 2
+
+        kits["other buffer"] = ln.Record(name="other buffer", type=kit_type).save()
+        kits["other buffer"].name = "buffer"
+        kits["other buffer"].save()
+        with pytest.raises(ln.errors.ValidationError, match="Ambiguous match"):
+            ln.Record.from_dataframe(df, type=imported).save()
+    finally:
+        for sheet in [source, imported]:
+            sheet.records.all().delete(permanent=True)
+            sheet.delete(permanent=True)
+        schema.delete(permanent=True)
+        additives.delete(permanent=True)
 
 
 def test_to_artifact_exports_all_records():
