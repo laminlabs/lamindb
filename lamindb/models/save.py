@@ -144,12 +144,15 @@ def save(
         for record in artifacts:
             _prepare_cross_instance_create(record, using)
         _ensure_using_connection(Artifact, using)
+        in_transaction = connections[using or "default"].in_atomic_block
         with transaction.atomic(using=using):
             for record in artifacts:
                 if getattr(record, "_local_filepath", None) is not None and getattr(
                     record, "_to_store", False
                 ):
                     record._reserve(using=using)
+                    # `_reserve()` counts the block above as the caller's transaction
+                    record._is_reserved_in_transaction = in_transaction
                 else:
                     record._check_upload_owner()
                     super(Artifact, record).save(using=using)
