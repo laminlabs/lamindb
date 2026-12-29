@@ -878,3 +878,80 @@ def test_artifact_feature_export_uses_outgoing_values(tmp_path, host_kind, is_li
             artifact.delete(permanent=True)
         key_feature.delete(permanent=True)
         uid_feature.delete(permanent=True)
+
+
+def test_feature_export_leaves_out_incoming_run_links(tmp_path):
+    import pandas as pd
+
+    artifacts = []
+    for name, options in (
+        ("value", {"key": "incoming/value.txt"}),
+        ("host", {"key": "incoming/host.txt"}),
+        ("keyless", {"description": "keyless incoming host"}),
+    ):
+        path = tmp_path / f"{name}.txt"
+        path.write_text(f"incoming artifact {name}")
+        artifacts.append(ln.Artifact(path, **options).save())
+    value, host, keyless = artifacts
+    transform = ln.Transform(key="incoming-links").save()
+    run_with_value = ln.Run(transform).save()
+    run_as_value = ln.Run(transform).save()
+    source = ln.Feature(name="incoming_source", dtype=ln.Artifact).save()
+    made_by = ln.Feature(name="incoming_made_by", dtype=ln.Run.uid).save()
+    either = ln.Feature(name="incoming_either", dtype=[ln.Artifact, ln.Run]).save()
+    try:
+        run_with_value.features.set_values({source: value})
+        host.features.set_values({made_by: run_as_value})
+        keyless.features.set_values({either: run_as_value})
+        runs = ln.Run.filter(id__in=[run_with_value.id, run_as_value.id])
+        df = runs.to_dataframe(include="features")
+        assert df.loc[run_with_value.id, source.name] == value.key
+        assert pd.isna(df.loc[run_as_value.id, source.name])
+        assert not {made_by.name, either.name} & set(df.columns)
+        df = ln.Artifact.filter(id__in=[value.id, host.id]).to_dataframe(
+            include="features"
+        )
+        assert df.loc[host.id, made_by.name] == run_as_value.uid
+        assert pd.isna(df.loc[value.id, made_by.name])
+        assert source.name not in df.columns
+    finally:
+        for artifact in artifacts:
+            artifact.delete(permanent=True)
+        run_with_value.delete(permanent=True)
+        run_as_value.delete(permanent=True)
+        transform.delete(permanent=True)
+        for feature in (source, made_by, either):
+            feature.delete(permanent=True)
+
+
+def test_keyless_link_under_same_named_feature_does_not_block_export(tmp_path):
+    artifacts = []
+    for name, options in (
+        ("keyed", {"key": "same-name/keyed.txt"}),
+        ("keyless", {"description": "keyless same-named value"}),
+    ):
+        path = tmp_path / f"{name}.txt"
+        path.write_text(f"same-named value {name}")
+        artifacts.append(ln.Artifact(path, **options).save())
+    keyed, keyless = artifacts
+    feature_types = [
+        ln.Feature(name=name, is_type=True).save() for name in ("ByKey", "ByUid")
+    ]
+    by_key, by_uid = (
+        ln.Feature(name="same_name_file", dtype=dtype, type=feature_type).save()
+        for dtype, feature_type in zip(
+            (ln.Artifact.key, ln.Artifact.uid), feature_types, strict=True
+        )
+    )
+    records = [
+        ln.Record(name="by-key", features={by_key: keyed}).save(),
+        ln.Record(name="by-uid", features={by_uid: keyless}).save(),
+    ]
+    try:
+        df = ln.Record.filter(id__in=[record.id for record in records]).to_dataframe(
+            include="features"
+        )
+        assert df[by_key.name].dropna().tolist() == [keyed.key]
+    finally:
+        for item in (*records, *artifacts, by_key, by_uid, *feature_types):
+            item.delete(permanent=True)
