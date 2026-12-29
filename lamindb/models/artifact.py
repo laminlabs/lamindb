@@ -2724,11 +2724,10 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             return
         if self._storage_changed:
             storage_key = paths.auto_storage_key_from_artifact(self)
-            name = storage_key.rsplit("/", 1)[-1]
             logger.warning(
                 f"artifact {self.uid} stays incomplete because {storage_key} may not"
                 " hold its content, save it again. If its previous content was backed"
-                f" up, it is next to it as .{name}.*.backup"
+                " up, it is next to it as .*.backup"
             )
             return
         using = using or self._state.db

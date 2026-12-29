@@ -231,7 +231,7 @@ class PreviousContentNotRestored(RuntimeError):
 
 
 def _backup_path(storage_path: UPath) -> UPath:
-    return storage_path.with_name(f".{storage_path.name}.{uuid4().hex}.backup")
+    return storage_path.with_name(f".{uuid4().hex}.backup")
 
 
 def discard_backup(backup: UPath) -> None:

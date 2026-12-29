@@ -158,7 +158,9 @@ def test_failed_replacement_restores_the_published_artifact(
 ):
     source = tmp_path / "original.txt"
     source.write_text(f"original {tmp_path.name}")
-    artifact = ln.Artifact(source, key=f"{tmp_path.name}/original.txt").save()
+    artifact = ln.Artifact(
+        source, key=f"{tmp_path.name}/{'n' * 240}.txt", key_is_virtual=not bulk
+    ).save()
     published = _columns(artifact)
     old_path = artifact.path
     old_path.chmod(0o640)
