@@ -22,6 +22,13 @@ if TYPE_CHECKING:
 SCHEMA_MEMBER_PREVIEW_LIMIT = 50
 
 
+def cross_instance_label_error(source_db: str) -> ValueError:
+    return ValueError(
+        f"Cannot label a record from instance '{source_db}'. "
+        f"Please save the record first to your instance using '.save()'."
+    )
+
+
 def patch_many_to_many_descriptor() -> None:
     """Patches Django's `ManyToManyDescriptor.__get__` method to suggest better errors when saving relationships of an unsaved model.
 
@@ -52,11 +59,8 @@ def patch_many_to_many_descriptor() -> None:
                 return original_manager_add(*objs, **kwargs)
             except ValueError as e:
                 if "Cannot add" in str(e) and "database" in str(e):
-                    source_db = manager.instance._state.db
-
-                    raise ValueError(
-                        f"Cannot label a record from instance '{source_db}'. "
-                        f"Please save the record first to your instance using '.save()'."
+                    raise cross_instance_label_error(
+                        manager.instance._state.db
                     ) from None
                 raise
 

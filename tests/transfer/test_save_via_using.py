@@ -25,6 +25,21 @@ def test_cross_instance_m2m_add_still_blocked():
         new_label.delete(permanent=True)
 
 
+def test_add_from_rejects_target_on_other_instance():
+    target = ln.DB(f"{ln.setup.settings.user.handle}/testdb1").Artifact.get(
+        key="README.md"
+    )
+    source = ln.Artifact("README.md", key="add-from-source.md").save()
+    label = ln.ULabel(name="add-from-label").save()
+    source.ulabels.add(label)
+    with pytest.raises(ValueError, match="Cannot label a record from instance"):
+        ln.models.LabelManager(target).add_from(source)
+    assert label.links_artifact.get().artifact == source
+
+    source.delete(permanent=True, storage=False)
+    label.delete(permanent=True)
+
+
 def test_lamindb_router_registered_on_fresh_import():
     code = (
         "import lamindb as ln\n"

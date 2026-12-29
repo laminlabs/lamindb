@@ -26,7 +26,11 @@ from ._describe import (
     VALUES_WIDTH,
     format_rich_tree,
 )
-from ._django import get_artifact_or_run_with_related, get_related_model
+from ._django import (
+    cross_instance_label_error,
+    get_artifact_or_run_with_related,
+    get_related_model,
+)
 from ._relations import dict_related_model_to_related_name
 
 if TYPE_CHECKING:
@@ -259,18 +263,19 @@ class LabelManager:
                 artifact1.ulabels.set(labels)
                 LabelManager(artifact2).add_from(artifact1)
         """
+        if self._host._state.db not in (None, "default"):
+            raise cross_instance_label_error(self._host._state.db)
         if transfer_logs is None:
             transfer_logs = {"mapped": [], "transferred": [], "run": None}
         using = data._state.db if data._state.db not in (None, "default") else None
 
-        host_relations = dict_related_model_to_related_name(
-            self._host.__class__
-        ).values()
+        host_relations = dict_related_model_to_related_name(self._host.__class__)
         links_by_relation = {}
         for related_name in _get_labels(data, instance=data._state.db):
             source = getattr(data, related_name)
             if (
-                related_name not in host_relations
+                host_relations.get(source.model.__get_name_with_module__())
+                != related_name
                 or related_name == "recreating_runs"
                 # the rows of a reverse foreign key belong to the source
                 or not hasattr(source, "through")

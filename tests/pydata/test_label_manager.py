@@ -477,12 +477,19 @@ def test_add_from_custom_module(tmp_path):
             """
             from django.db import models
             from lamindb.base.fields import CharField, ForeignKey
-            from lamindb.models import Artifact, BaseSQLRecord
+            from lamindb.models import Artifact, BaseSQLRecord, Collection
 
 
             class Biosample(BaseSQLRecord):
                 uid = CharField(unique=True, max_length=12)
                 artifacts = models.ManyToManyField(Artifact, related_name="biosamples")
+
+
+            class Donor(BaseSQLRecord):
+                uid = CharField(unique=True, max_length=12)
+                collections = models.ManyToManyField(
+                    Collection, related_name="biosamples"
+                )
 
 
             class Site(BaseSQLRecord):
@@ -514,11 +521,11 @@ def test_add_from_custom_module(tmp_path):
             ln_setup.init(storage="./storage", name="custom", modules="custom_module")
 
             import lamindb as ln
-            from custom_module.models import ArtifactSite, Biosample, Scan, Site
+            from custom_module.models import ArtifactSite, Biosample, Donor, Scan, Site
             from django.db import IntegrityError, connection
 
             with connection.schema_editor() as editor:
-                for model in [Biosample, Site, ArtifactSite, Scan]:
+                for model in [Biosample, Donor, Site, ArtifactSite, Scan]:
                     editor.create_model(model)
 
             source, target = [
@@ -539,6 +546,11 @@ def test_add_from_custom_module(tmp_path):
             assert copied == biosamples[::-1]
             scan.refresh_from_db()
             assert scan.artifact == source
+
+            Donor(uid="donor").save()
+            collection = ln.Collection(target, key="collection").save()
+            ln.models.LabelManager(collection).add_from(source)
+            assert not collection.biosamples.exists()
 
             site = Site(uid="site")
             site.save()
