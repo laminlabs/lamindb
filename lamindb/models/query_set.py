@@ -667,8 +667,7 @@ def get_feature_annotate_kwargs(
         for dtype in get_exported_dtypes(registry, feature):
             cat_feature_fields[dtype["registry_str"]].add(dtype["field_str"])
             cat_feature_names[dtype["registry_str"]].add(feature.name)
-    # Links of any feature with the same name fill the column. A sheet can have rows
-    # from before its schema feature was replaced, and that feature can be in the trash.
+    # `objects` includes the trash: rows can link a feature that was replaced and deleted
     linked_feature_ids = {}
     for registry_str, names in cat_feature_names.items():
         same_name_features = Feature.objects.using(qs.db).filter(name__in=names)
