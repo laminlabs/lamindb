@@ -1,4 +1,5 @@
 import itertools
+import os
 import re
 import textwrap
 from contextlib import contextmanager
@@ -10,8 +11,9 @@ import lamindb as ln
 import pandas as pd
 import pytest
 from django.core.exceptions import FieldError
-from django.db import connections
+from django.db import connections, transaction
 from django.db.models import JSONField, Value
+from django.test.utils import CaptureQueriesContext
 from lamindb.base.users import current_user_id
 from lamindb.errors import InvalidArgument, ValidationError
 from lamindb.models import ArtifactSet, BasicQuerySet, QuerySet
@@ -284,7 +286,7 @@ def test_to_dataframe_exports_links_of_features_with_same_name():
     feature_types = [
         ln.Feature(name=f"same_name_type_{i}", is_type=True).save() for i in range(3)
     ]
-    chosen, replacement, unrelated = [
+    chosen, replacement, other_registry = [
         ln.Feature(name="same_name", dtype=dtype, type=type_).save()
         for dtype, type_ in zip(
             [list[ln.ULabel], list[ln.ULabel.uid], ln.Record], feature_types
@@ -301,27 +303,82 @@ def test_to_dataframe_exports_links_of_features_with_same_name():
     try:
         first.features.set_values({chosen: [labels[1], labels[0]]})
         first.features.add_values({replacement: [labels[2], labels[1]]})
-        first.features.add_values({unrelated: linked_record})
-        second.features.set_values(
-            {replacement: [labels[2], labels[0]], record_feature: linked_record}
-        )
+        first.features.add_values({other_registry: linked_record})
+        second.features.set_values({replacement: [labels[2], labels[0]]})
 
         artifacts = ln.Artifact.filter(id__in=[first.id, second.id])
         expected = {
-            first.id: [labels[1].name, labels[0].name, labels[2].name],
+            first.id: [*[labels[i].name for i in [1, 0, 2]], linked_record.name],
             second.id: [labels[2].name, labels[0].name],
         }
         df = artifacts.to_dataframe(include="features")
         assert df[chosen.name].to_dict() == expected
 
-        for feature, dtype in [(replacement, "cat"), (unrelated, "cat[removed.Type]")]:
+        second.features.add_values({record_feature: linked_record})
+        for feature, dtype in [
+            (replacement, "cat ? str"),
+            (other_registry, "cat[Run|removed.Type]"),
+        ]:
             ln.Feature.filter(id=feature.id).update(_dtype_str=dtype)
         df = artifacts.to_dataframe(include="features")
         assert df[chosen.name].to_dict() == expected
     finally:
-        for record in [first, second, chosen, replacement, unrelated]:
+        for record in [first, second, chosen, replacement, other_registry]:
             record.delete(permanent=True)
         for record in [record_feature, *feature_types, *labels, linked_record]:
+            record.delete(permanent=True)
+
+
+@pytest.mark.skipif(
+    os.getenv("LAMINDB_TEST_DB_VENDOR") == "postgresql",
+    reason="public clones are SQLite databases",
+)
+def test_to_dataframe_from_public_clone():
+    linked, text = [
+        ln.Feature(name=f"public_clone_{name}", dtype=dtype).save()
+        for name, dtype in [("linked", ln.ULabel), ("text", str)]
+    ]
+    label = ln.ULabel(name="public_clone_label").save()
+    artifact = ln.Artifact(".gitignore", key="public_clone").save()
+
+    try:
+        artifact.features.set_values({linked: label, text: "note"})
+        with transaction.atomic():
+            # `import_db()` builds a clone with nullable foreign keys stored as text
+            with connections["default"].cursor() as cursor:
+                for table in ["lamindb_artifactulabel", "lamindb_jsonvalue"]:
+                    for statement in [
+                        f"ALTER TABLE {table} RENAME COLUMN feature_id TO integer_id",
+                        f"ALTER TABLE {table} ADD COLUMN feature_id TEXT",
+                        f"UPDATE {table} SET feature_id = integer_id",
+                    ]:
+                        cursor.execute(statement)
+            df = ln.Artifact.filter(id=artifact.id).to_dataframe(include="features")
+            transaction.set_rollback(True)
+
+        assert df[[linked.name, text.name]].values.tolist() == [[label.name, "note"]]
+    finally:
+        for record in [artifact, linked, text, label]:
+            record.delete(permanent=True)
+
+
+def test_to_dataframe_joins_included_links_once():
+    feature = ln.Feature(name="joined_once", dtype=ln.ULabel).save()
+    labels = [ln.ULabel(name=f"joined_once_{i}").save() for i in range(2)]
+    artifact = ln.Artifact(".gitignore", key="joined_once").save()
+
+    try:
+        artifact.features.set_values({feature: labels})
+        with CaptureQueriesContext(connections["default"]) as queries:
+            df = ln.Artifact.filter(id=artifact.id).to_dataframe(
+                include=["features", "ulabels__name"]
+            )
+        expected = {label.name for label in labels}
+        assert df[[feature.name, "ulabels__name"]].values.tolist() == [[expected] * 2]
+        [export_sql] = [q["sql"] for q in queries if "ulabels__name" in q["sql"]]
+        assert export_sql.count('JOIN "lamindb_artifactulabel"') == 1
+    finally:
+        for record in [artifact, feature, *labels]:
             record.delete(permanent=True)
 
 
@@ -455,61 +512,34 @@ def test_to_dataframe_feature_accepting_runs_and_artifacts(
             feature.delete(permanent=True)
 
 
-@pytest.mark.parametrize(
-    ("registry", "dtype"),
-    [
-        (ln.Run, "cat[Run.uid|Artifact.uid]"),
-        (ln.Artifact, "cat[Artifact.uid]"),
-    ],
-)
-def test_to_dataframe_keeps_text_feature_named_like_feature_of_linking_object(
-    registry, dtype
+@pytest.mark.parametrize("registry", [ln.Artifact, ln.Run])
+def test_to_dataframe_keeps_text_feature_named_like_feature_linking_artifacts(
+    registry,
 ):
     feature_type = ln.Feature(name="linking_type", is_type=True).save()
-    text_feature = ln.Feature(name="linking_note", dtype=str).save()
-    linking_feature = ln.Feature(
-        name=text_feature.name, dtype=dtype, type=feature_type
+    linking_feature = ln.Feature(name="linking_note", dtype=ln.Artifact).save()
+    text_feature = ln.Feature(
+        name=linking_feature.name, dtype=str, type=feature_type
     ).save()
     transform = ln.Transform(key="linking_note").save()
-    run = ln.Run(transform=transform).save()
+    linking_run, run = [ln.Run(transform=transform).save() for _ in range(2)]
     artifact = ln.Artifact(".gitignore", key="linking_note").save()
-    host, linking = (run, artifact) if registry is ln.Run else (artifact, run)
+    host = artifact if registry is ln.Artifact else run
 
     try:
+        linking_run.features.add_values({linking_feature: artifact})
         host.features.add_values({text_feature: "note"})
-        linking.features.add_values({linking_feature: host})
 
-        df = registry.filter(id=host.id).to_dataframe(include="features")
+        df = registry.filter(id__in=[host.id, linking_run.id]).to_dataframe(
+            include="features"
+        )
 
-        assert df[text_feature.name].tolist() == ["note"]
+        assert df.loc[host.id, text_feature.name] == "note"
     finally:
-        for record in [artifact, run, transform]:
+        for record in [artifact, linking_run, run, transform]:
             record.delete(permanent=True)
         for feature in [text_feature, linking_feature, feature_type]:
             feature.delete(permanent=True)
-
-
-def test_to_dataframe_skips_linked_feature_with_outdated_dtype():
-    outdated = ln.Feature(name="outdated_dtype", dtype=str).save()
-    ln.Feature.filter(id=outdated.id).update(_dtype_str="cat ? str")
-    feature = ln.Feature(name="outdated_dtype_label", dtype=ln.ULabel).save()
-    label = ln.ULabel(name="outdated_dtype_label").save()
-    artifact = ln.Artifact(".gitignore", key="outdated_dtype").save()
-    transform = ln.Transform(key="outdated_dtype").save()
-    run = ln.Run(transform=transform).save()
-
-    try:
-        artifact.features.set_values({feature: label})
-        artifact.links_ulabel.create(ulabel=label, feature=outdated)
-        artifact.links_run.create(run=run, feature=outdated)
-
-        df = ln.Artifact.filter(id=artifact.id).to_dataframe(include="features")
-
-        assert df[feature.name].tolist() == [label.name]
-        assert outdated.name not in df.columns
-    finally:
-        for record in [artifact, run, transform, feature, outdated, label]:
-            record.delete(permanent=True)
 
 
 def test_to_dataframe_features_accepting_several_registries():
@@ -652,11 +682,11 @@ def test_to_dataframe_include_features_uses_queryset_measured_features():
         assert measured_feature.name not in empty_df.columns
         assert unmeasured_feature.name not in empty_df.columns
 
-        _, feature_qs, _ = get_feature_annotate_kwargs(
+        feature_qs = get_feature_annotate_kwargs(
             ln.Artifact,
             "queryset",
             ln.Artifact.filter(id=empty_artifact.id),
-        )
+        )[1]
         assert feature_qs.count() == 0
     finally:
         measured_artifact.delete(permanent=True)
