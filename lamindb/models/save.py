@@ -569,8 +569,9 @@ def upload_artifact(
                 **kwargs,
             )
         except BaseException as error:
+            is_uncertain = is_recovery or artifact._mark_if_taken_over(using)
             if isinstance(error, Exception):
-                artifact._storage_changed = is_recovery or (
+                artifact._storage_changed = is_uncertain or (
                     not artifact._owns_storage
                     and paths.content_may_have_changed(
                         artifact._local_filepath, storage_path, previous, error
@@ -579,7 +580,7 @@ def upload_artifact(
                 )
             else:
                 # fsspec finishes an interrupted cloud upload in a background thread
-                artifact._storage_changed = is_recovery or cache_path is not None
+                artifact._storage_changed = is_uncertain or cache_path is not None
             raise
         if backup is not None:
             paths.discard_backup(backup)

@@ -211,35 +211,71 @@ def test_replacement_keeps_its_file_if_the_row_is_rejected(tmp_path, suffix):
     assert path.read_bytes() == source.read_bytes()
 
 
-@pytest.mark.parametrize("kind", ["new", "replacement", "version"])
-def test_failed_recovery_of_a_stopped_upload(tmp_path, monkeypatch, kind):
-    folder = tmp_path / "folder"
-    folder.mkdir()
-    (folder / "a.txt").write_text(f"a {tmp_path.name}")
-    key = f"{tmp_path.name}/folder"
-    artifact = None if kind == "new" else ln.Artifact(folder, key=key).save()
-    (folder / "b.txt").write_text("b")
-    if kind == "replacement":
-        artifact.replace(folder)
-    else:
-        artifact = ln.Artifact(folder, key=key)
-    allow_copy = _fail_copy_of(monkeypatch, "b.txt", PermissionError("unreadable"))
-    with monkeypatch.context() as stopped:
-        stopped.setattr(ln.Artifact, "_abort_upload", lambda *args, **kwargs: None)
-        with pytest.raises(OSError, match="unreadable"):
+def test_failed_recovery_of_a_stopped_upload(tmp_path, monkeypatch):
+    source = tmp_path / "data.txt"
+    original = f"original {tmp_path.name}"
+    source.write_text(original)
+    key = f"{tmp_path.name}/data.txt"
+    artifact = ln.Artifact(source, key=key).save()
+    source.write_text(f"replacement {tmp_path.name}")
+    artifact.replace(source)
+    allow_copy = _fail_copy_of(monkeypatch, "data.txt", PermissionError("unreadable"))
+    with monkeypatch.context() as killed:
+        killed.setattr(ln.Artifact, "_abort_upload", lambda *args, **kwargs: None)
+        with pytest.raises(PermissionError, match="unreadable"):
             artifact.save()
-    path = ln.Artifact.objects.get(uid=artifact.uid).path
-    stored = {file.name: file.read_bytes() for file in path.iterdir()}
 
     # The content could belong to a published artifact, so both stay as they are.
-    with pytest.raises(OSError, match="unreadable"):
-        ln.Artifact(folder, key=key, recover_upload=True).save()
-    assert ln.Artifact.objects.get(uid=artifact.uid)._storage_ongoing
-    assert {file.name: file.read_bytes() for file in path.iterdir()} == stored
+    with pytest.raises(PermissionError, match="unreadable"):
+        ln.Artifact(source, key=key, recover_upload=True).save()
+    stopped = ln.Artifact.objects.get(uid=artifact.uid)
+    assert stopped._storage_ongoing
+    assert stopped.path.read_text() == original
     allow_copy()
-    recovered = ln.Artifact(folder, key=key, recover_upload=True).save()
+    recovered = ln.Artifact(source, key=key, recover_upload=True).save()
     assert not recovered._storage_ongoing
-    assert (recovered.path / "b.txt").read_text() == "b"
+    assert recovered.path.read_bytes() == source.read_bytes()
+
+
+@pytest.mark.parametrize("error", [None, PermissionError("unreadable")])
+def test_replace_takes_over_an_upload(tmp_path, monkeypatch, error):
+    import shutil
+
+    sources = [tmp_path / f"{name}.txt" for name in ("original", "slow", "other")]
+    for source in sources:
+        source.write_text(f"{source.name} {tmp_path.name}")
+    original, slow, other = sources
+    artifact = ln.Artifact(original, key=f"{tmp_path.name}/data.txt").save()
+    artifact.replace(slow)
+    copyfile = shutil.copyfile
+
+    def replace_and_save():
+        loaded = ln.Artifact.objects.get(uid=artifact.uid)
+        loaded.replace(other)
+        loaded.save()
+
+    def copy_after_takeover(src, dst):
+        monkeypatch.setattr(shutil, "copyfile", copyfile)
+        replace_and_save()
+        if error is not None:
+            raise error
+        return copyfile(src, dst)
+
+    monkeypatch.setattr(shutil, "copyfile", copy_after_takeover)
+    for expected in (type(error or ValueError()), ValueError):
+        with pytest.raises(expected):
+            artifact.save()
+        # The row describes the other content, which the slow upload overwrote.
+        current = ln.Artifact.objects.get(uid=artifact.uid)
+        assert current._storage_ongoing
+        assert current.path.read_bytes() != other.read_bytes()
+    replace_and_save()
+    current = ln.Artifact.objects.get(uid=artifact.uid)
+    assert not current._storage_ongoing
+    assert current.path.read_bytes() == other.read_bytes()
+    with pytest.raises(ValueError, match="already in progress"):
+        artifact.save()
+    assert not ln.Artifact.objects.get(uid=artifact.uid)._storage_ongoing
 
 
 def test_failed_publication_can_be_retried(tmp_path, monkeypatch):

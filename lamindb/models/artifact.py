@@ -680,8 +680,13 @@ def _raise_upload_in_progress() -> NoReturn:
     raise ValueError(
         "An upload for this artifact is already in progress. "
         "Retry save() on the writer that started it, or construct it "
-        "again with recover_upload=True after that writer has stopped."
+        "again with recover_upload=True after that writer has stopped. "
+        "To store other content, load the artifact again and call replace()."
     )
+
+
+class _UploadTakenOver(ValueError):
+    """Another writer replaced this upload's token."""
 
 
 def get_artifact_kwargs_from_data(
@@ -763,6 +768,20 @@ def get_artifact_kwargs_from_data(
         "memory_rep": memory_rep,
         "check_path_in_storage": check_path_in_storage,
     }
+    if (
+        is_replace
+        and isinstance(stat_or_artifact, Artifact)
+        and stat_or_artifact.uid == provisional_uid
+        and stat_or_artifact._storage_ongoing
+    ):
+        # this artifact has the hash of a stopped upload, but maybe not its content
+        stat_or_artifact = (
+            stat_or_artifact.size,
+            stat_or_artifact.hash,
+            stat_or_artifact._hash_type,
+            stat_or_artifact.n_files,
+            None,
+        )
     if isinstance(stat_or_artifact, Artifact):
         existing_artifact = stat_or_artifact
         # if the artifact was unsuccessfully saved, we want to
@@ -2661,6 +2680,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             self._to_store = False
             self._clear_storagekey = None
             self._published_values = None
+            self._upload_token = None
 
     def _has_published_storage(self, using: str | None) -> bool:
         """Whether a published row may describe the content at the storage path."""
@@ -2808,12 +2828,44 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         }
         try:
             self._publish(**kwargs)
-        except BaseException:
+        except BaseException as error:
             for name, value in pending.items():
                 setattr(self, name, value)
+            if isinstance(error, _UploadTakenOver):
+                self._mark_if_taken_over(kwargs.get("using"), stored_hash=self.hash)
             raise
         if self.is_latest:
             self._install_virtual_key_cache(kwargs.get("using"))
+
+    def _mark_if_taken_over(
+        self, using: str | None, *, stored_hash: str | None = None
+    ) -> bool:
+        """Mark the row as in progress if another writer took this upload over.
+
+        Both writers wrote to the same path, so the row of the other writer may not
+        describe the content there, unless this writer stored content with the same
+        hash. This writer gives up its token, because it cannot publish anymore.
+        """
+        from django.db import transaction
+
+        from ..base.uids import base62_8
+
+        with transaction.atomic(using=using):
+            rows = self.__class__.objects.using(using).filter(pk=self.pk)
+            row = rows.select_for_update().first()
+            if row is None:
+                return False
+            aux = row._aux or {}
+            if aux.get("so") == self._upload_token:
+                return False
+            if stored_hash is None or row.hash != stored_hash:
+                rows.update(_aux={**aux, "so": base62_8()})
+                logger.warning(
+                    f"artifact {self.uid} is incomplete because another process changed"
+                    " it during its upload"
+                )
+        self._upload_token = None
+        return True
 
     def _publish(self, **kwargs) -> None:
         """Clear `so` and publish this version.
@@ -2833,9 +2885,20 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             self._lock_version_family(using)
             members = list(
                 self.__class__.objects.using(using).filter(
-                    uid__startswith=self.stem_uid, branch_id=self.branch_id
+                    Q(uid__startswith=self.stem_uid, branch_id=self.branch_id)
+                    | Q(pk=self.pk)
                 )
             )
+            row = next((member for member in members if member.pk == self.pk), None)
+            token = None if row is None else (row._aux or {}).get("so")
+            # without a token, an earlier attempt may have published this content
+            if row is None or (
+                token != self._upload_token and (token or row.hash != self.hash)
+            ):
+                raise _UploadTakenOver(
+                    f"Another process changed artifact {self.uid} during its upload. "
+                    "To store this content, load the artifact again and call replace()."
+                )
             suffix = self.uid[-4:]
             # Fixed-width base62 is ASCII-sorted, so suffix order is version order.
             # A row still uploading does not count.
@@ -3866,6 +3929,9 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             err_msg += "a folder" if self._overwrite_versions else "a file"
             err_msg += " with " + ("a folder." if _overwrite_versions else "a file.")
             raise ValueError(err_msg)
+
+        if self._storage_ongoing and self._owned_upload_token() is None:
+            self._assign_storage_ongoing(renew=True)
 
         new_suffix = kwargs["suffix"]
         if new_suffix != self.suffix:
