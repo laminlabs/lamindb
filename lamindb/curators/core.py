@@ -448,7 +448,7 @@ def _resolve_record_categorical_from_sheet_export(
         row_filter = {"record__uid__in": row_uids}
         row_values = {
             (row_uid, value)
-            for row_uid, cell in zip(dataset[uid_col], cat_vector.values)
+            for row_uid, cell in zip(dataset[uid_col].astype(str), cat_vector.values)
             for value in _flatten_unique([cell])
         }
     else:
@@ -476,10 +476,8 @@ def _resolve_record_categorical_from_sheet_export(
     for link in links:
         record = link.value
         field_value = getattr(record, field_name, None)
-        if (
-            field_value in observed_values
-            if row_values is None
-            else (link.record.uid, field_value) in row_values
+        if field_value in observed_values and (
+            row_values is None or (link.record.uid, field_value) in row_values
         ):
             records_by_id[record.id] = record
             linked_field_values.add(field_value)
