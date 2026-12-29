@@ -1,4 +1,8 @@
+import os
+import subprocess
+import sys
 from pathlib import Path
+from textwrap import dedent
 
 import bionty as bt
 import lamindb as ln
@@ -6,6 +10,8 @@ import pytest
 from _dataset_fixtures import (  # noqa
     get_mini_csv,
 )
+from django.db import transaction
+from django.db.models import prefetch_related_objects
 from lamindb.errors import ValidationError
 from lamindb.models import LabelManager
 from lamindb.models.artifact import add_labels
@@ -336,3 +342,207 @@ def test_add_from(get_test_artifacts):
         record.delete(permanent=True)
     for cell_line in cell_lines:
         cell_line.delete(permanent=True)
+
+
+def test_add_from_copies_links_in_order(get_test_artifacts):
+    target, source = get_test_artifacts
+    a, b, c = records = [ln.Record(name=f"add-from-{i}").save() for i in range(3)]
+    steps, other = features = [
+        ln.Feature(name=f"add-from-{i}", dtype=list[ln.Record]).save() for i in range(2)
+    ]
+    for artifact, stored in [
+        (
+            source,
+            [(c, None), (a, None), (c, steps), (a, steps), (b, steps), (a, other)],
+        ),
+        (target, [(b, None), (b, steps)]),
+    ]:
+        for record, feature in stored:
+            artifact.links_record.create(record=record, feature=feature)
+
+    for _ in range(2):
+        LabelManager(target).add_from(source)
+        copied = {
+            feature: [
+                link.record
+                for link in target.links_record.filter(feature=feature).order_by("id")
+            ]
+            for feature in [None, *features]
+        }
+        assert copied == {None: [b, c, a], steps: [b, c, a], other: [a]}
+
+    source.links_record.all().delete()
+    target.links_record.all().delete()
+    for sqlrecord in [*features, *records]:
+        sqlrecord.delete(permanent=True)
+
+
+def test_add_from_collections(get_test_artifacts):
+    source = get_test_artifacts[0]
+    collections = [
+        ln.Collection(artifact, key=f"add-from-{i}").save()
+        for i, artifact in enumerate(get_test_artifacts)
+    ]
+    ulabel = ln.ULabel(name="add-from-ulabel").save()
+    feature = ln.Feature(name="add-from-ulabel", dtype=ln.ULabel).save()
+    source.links_ulabel.create(ulabel=ulabel)
+    source.links_ulabel.create(ulabel=ulabel, feature=feature)
+    projects = [ln.Project(name=f"add-from-{i}").save() for i in range(2)]
+    for project in projects[::-1]:
+        source.links_project.create(project=project)
+    source.users.add(source.created_by)
+    transform = ln.Transform(key="add-from-transform").save()
+    run = ln.Run(transform).save()
+    source.recreating_runs.add(run)
+
+    prefetch_related_objects(collections, "projects")
+    for target, data in zip(collections, [source, collections[0]]):
+        LabelManager(target).add_from(data)
+        assert target.links_ulabel.get().feature == feature
+        assert set(target.projects.all()) == set(projects)
+        links = target.links_project.order_by("id")
+        assert [link.project for link in links] == projects[::-1]
+        assert not target.recreating_runs.exists()
+
+    for collection in collections:
+        collection.delete(permanent=True)
+    source.links_ulabel.all().delete()
+    source.links_project.all().delete()
+    for sqlrecord in [feature, ulabel, *projects, run, transform]:
+        sqlrecord.delete(permanent=True)
+
+
+def test_add_from_unreadable_rows(get_test_artifacts, ccaplog):
+    target, source = get_test_artifacts
+    records = [ln.Record(name=f"add-from-{i}").save() for i in range(3)]
+    features = [
+        ln.Feature(name=f"add-from-{i}", dtype=list[ln.Record]).save() for i in range(2)
+    ]
+    for record, feature in zip(records, [features[0], features[0], features[1]]):
+        source.links_record.create(record=record, feature=feature)
+    with transaction.atomic():
+        # the foreign keys of the links are only checked on commit
+        for hidden in [records[0], features[1]]:
+            type(hidden).objects.filter(id=hidden.id)._raw_delete("default")
+        LabelManager(target).add_from(source)
+        link = target.links_record.get()
+        assert (link.record, link.feature) == (records[1], features[0])
+        assert "did not copy 2 of 3 links to Record labels" in ccaplog.text
+        transaction.set_rollback(True)
+
+    source.links_record.all().delete()
+    for sqlrecord in [*features, *records]:
+        sqlrecord.delete(permanent=True)
+
+
+def test_add_from_custom_module(tmp_path):
+    """Runs in its own process because Django cannot unregister a model."""
+    module = tmp_path / "custom_module"
+    module.mkdir()
+    (module / "__init__.py").touch()
+    (module / "models.py").write_text(
+        dedent(
+            """
+            from django.db import models
+            from lamindb.base.fields import CharField, ForeignKey
+            from lamindb.models import Artifact, BaseSQLRecord, Collection, Feature
+
+
+            class Biosample(BaseSQLRecord):
+                uid = CharField(unique=True, max_length=12)
+                artifacts = models.ManyToManyField(Artifact, related_name="biosamples")
+
+
+            class Donor(BaseSQLRecord):
+                uid = CharField(unique=True, max_length=12)
+                collections = models.ManyToManyField(
+                    Collection, related_name="biosamples"
+                )
+
+
+            class Site(BaseSQLRecord):
+                uid = CharField(unique=True, max_length=12)
+                artifacts = models.ManyToManyField(
+                    Artifact, through="ArtifactSite", related_name="sites"
+                )
+
+
+            class ArtifactSite(BaseSQLRecord):
+                number = models.BigAutoField(primary_key=True)
+                artifact = ForeignKey(Artifact, models.CASCADE, related_name="links_site")
+                site = ForeignKey(Site, models.PROTECT, related_name="links_artifact")
+                feature = ForeignKey(Feature, models.PROTECT, null=True, default=None)
+                depth = models.IntegerField()
+
+                class Meta:
+                    constraints = [
+                        models.UniqueConstraint(
+                            fields=["artifact", "site"], name="one_link_per_site"
+                        )
+                    ]
+
+
+            class Scan(BaseSQLRecord):
+                uid = CharField(unique=True, max_length=12)
+                artifact = ForeignKey(Artifact, models.CASCADE, related_name="scans")
+            """
+        )
+    )
+    script = tmp_path / "copy_labels.py"
+    script.write_text(
+        dedent(
+            """
+            import lamindb_setup as ln_setup
+
+            ln_setup.init(storage="./storage", name="custom", modules="custom_module")
+
+            import lamindb as ln
+            import pytest
+            from custom_module.models import ArtifactSite, Biosample, Donor, Scan, Site
+            from django.db import IntegrityError, connection
+
+            with connection.schema_editor() as editor:
+                for model in [Biosample, Donor, Site, ArtifactSite, Scan]:
+                    editor.create_model(model)
+
+            source, target = [
+                ln.Artifact(__file__, key=key, skip_hash_lookup=True).save()
+                for key in ["source.py", "target.py"]
+            ]
+            biosample = Biosample(uid="biosample")
+            biosample.save()
+            source.biosamples.add(biosample)
+            Scan(uid="scan", artifact=source).save()
+
+            ln.models.LabelManager(target).add_from(source)
+            assert target.biosamples.get() == biosample
+            assert source.scans.exists()
+
+            Donor(uid="donor").save()
+            collection = ln.Collection(target, key="collection").save()
+            ln.models.LabelManager(collection).add_from(source)
+            assert not collection.biosamples.exists()
+
+            site = Site(uid="site")
+            site.save()
+            feature = ln.Feature(name="site", dtype=str).save()
+            ArtifactSite(artifact=source, site=site, feature=feature, depth=3).save()
+            link = ArtifactSite(artifact=target, site=site, depth=4)
+            link.save()
+            ln.models.LabelManager(target).add_from(source)
+            assert target.links_site.get() == link
+
+            link.delete()
+            with pytest.raises(IntegrityError, match="depth"):
+                ln.models.LabelManager(target).add_from(source)
+            """
+        )
+    )
+    env = os.environ | {
+        "HOME": str(tmp_path / "home"),
+        "LAMIN_SETTINGS_DIR": str(tmp_path / "settings"),
+    }
+    result = subprocess.run(
+        [sys.executable, script], cwd=tmp_path, env=env, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr

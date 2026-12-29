@@ -1,4 +1,7 @@
+import os
+
 import lamindb as ln
+import pandas as pd
 import pytest
 from lamindb.models._transfer import (
     normalize_transfer_config,
@@ -1244,3 +1247,100 @@ def test_depth_rejected_for_non_hastype_and_none():
     assert failed.status == "errored"
     assert failed.finished_at is not None
     assert failed.entrypoint == "sync"
+
+
+def test_artifact_transfer_annotations_and_notes():
+    ln.connect("testdb1")
+    records = [ln.Record(name=f"transfer_ci_step_{i}").save() for i in range(3)]
+    feature = ln.Feature(name="transfer_ci_steps", dtype=list[ln.Record]).save()
+    source = ln.Artifact.from_dataframe(
+        pd.DataFrame({"a": [1]}), key="transfer-ci-steps.parquet"
+    ).save()
+    stored = [records[2], records[0], records[1]]
+    linked = ln.Artifact.from_dataframe(
+        pd.DataFrame({"a": [2]}), key="transfer-ci-linked.parquet"
+    ).save()
+    file = ln.Feature(name="transfer_ci_file", dtype=ln.Artifact).save()
+    source.features.set_values({feature: stored, file: linked})
+    # `source` is itself a linked value, but not one of its own
+    ln.models.ArtifactArtifact(artifact=linked, value=source, feature=file).save()
+    for kind in ["readme", "comment"]:
+        ln.models.ArtifactBlock(artifact=source, content=kind, kind=kind).save()
+
+    ln.connect("testdb2")
+    db1 = ln.DB(f"{ln.setup.settings.user.handle}/testdb1")
+    # on the target, the ids of the labels follow a different order than the links
+    for record in records:
+        db1.Record.get(uid=record.uid).save()
+    for _ in range(2):
+        transferred = db1.Artifact.get(uid=source.uid).save(transfer="annotations")
+    links = transferred.links_record.order_by("id")
+    assert [link.record.uid for link in links] == [record.uid for record in stored]
+    file_link = transferred.links_artifact.get()
+    assert (file_link.feature.uid, file_link.value.uid) == (file.uid, linked.uid)
+    assert transferred.ablocks.get().content == "readme"
+    assert db1.Artifact.get(uid=source.uid).ablocks.count() == 2
+
+
+def test_artifact_transfer_requires_type_of_linked_record():
+    ln.connect("testdb1")
+    schema = ln.Schema([ln.Feature(name="transfer_ci_cell", dtype=str).save()]).save()
+    sheet = ln.Record(name="transfer_ci_sheet", is_type=True, schema=schema).save()
+    row = ln.Record(type=sheet, features={"transfer_ci_cell": "x"}).save()
+    feature = ln.Feature(name="transfer_ci_row", dtype=sheet).save()
+    source = ln.Artifact.from_dataframe(
+        pd.DataFrame({"a": [3]}), key="transfer-ci-row.parquet"
+    ).save()
+    source.links_record.create(record=row, feature=feature)
+
+    ln.connect("testdb2")
+    db1 = ln.DB(f"{ln.setup.settings.user.handle}/testdb1")
+    with pytest.raises(ValueError, match="Please transfer type 'transfer_ci_sheet'"):
+        db1.Artifact.get(uid=source.uid).save(transfer="annotations")
+    # the dtype of the feature must not create the sheet without its schema
+    assert ln.Record.filter(uid=sheet.uid).one_or_none() is None
+
+
+def _execute_on(instance: str, *statements: str) -> None:
+    ln.connect(instance)
+    # `ln.connect()` reloads Django, which makes an earlier import stale
+    from django.db import connection
+
+    with connection.cursor() as cursor:
+        for statement in statements:
+            cursor.execute(statement)
+
+
+@pytest.mark.skipif(
+    os.getenv("LAMINDB_TEST_DB_VENDOR") == "postgresql",
+    reason="public clones are SQLite databases",
+)
+def test_artifact_transfer_from_public_clone():
+    ln.connect("testdb1")
+    record = ln.Record(name="transfer_ci_clone").save()
+    feature = ln.Feature(name="transfer_ci_clone", dtype=ln.Record).save()
+    source = ln.Artifact.from_dataframe(
+        pd.DataFrame({"a": [4]}), key="transfer-ci-clone.parquet"
+    ).save()
+    source.links_record.create(record=record, feature=feature)
+    # `import_db()` builds a clone with nullable foreign keys stored as text
+    _execute_on(
+        "testdb1",
+        "ALTER TABLE lamindb_artifactrecord RENAME TO original_links",
+        "CREATE TABLE lamindb_artifactrecord AS SELECT id, artifact_id, record_id,"
+        " CAST(feature_id AS TEXT) AS feature_id, created_at, created_by_id, run_id"
+        " FROM original_links",
+    )
+    try:
+        ln.connect("testdb2")
+        db1 = ln.DB(f"{ln.setup.settings.user.handle}/testdb1")
+        transferred = db1.Artifact.get(uid=source.uid).save(transfer="annotations")
+        link = transferred.links_record.get()
+        assert (link.record.uid, link.feature.uid) == (record.uid, feature.uid)
+    finally:
+        _execute_on(
+            "testdb1",
+            "DROP TABLE lamindb_artifactrecord",
+            "ALTER TABLE original_links RENAME TO lamindb_artifactrecord",
+        )
+        ln.connect("testdb2")

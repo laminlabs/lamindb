@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from collections import defaultdict
 from typing import TYPE_CHECKING
 
 from django.db import connections
+from lamindb_setup import logger
 from rich.table import Column, Table
 from rich.text import Text
 from rich.tree import Tree
@@ -25,14 +25,18 @@ from ._describe import (
     VALUES_WIDTH,
     format_rich_tree,
 )
-from ._django import get_artifact_or_run_with_related, get_related_model
+from ._django import (
+    cross_instance_label_error,
+    get_artifact_or_run_with_related,
+    get_related_model,
+)
 from ._relations import dict_related_model_to_related_name
 
 if TYPE_CHECKING:
     from lamindb.models import Artifact, Collection, SQLRecord
     from lamindb.models.query_set import QuerySet
 
-EXCLUDE_LABELS = {"schemas"}
+EXCLUDE_LABELS = {"schemas", "ablocks"}
 
 
 def _get_labels(
@@ -172,6 +176,31 @@ def save_validated_records(
     return _save_validated_records(records)
 
 
+def _read_links(
+    labels, label_ids: set[int] | None = None
+) -> list[tuple[int, int | None]]:
+    """Read label and feature ids in stored order, links with a feature first."""
+    links = (
+        labels.through.objects.using(labels.instance._state.db)
+        .filter(**{labels.source_field_name: labels.instance})
+        .order_by("pk")
+    )
+    label_key = f"{labels.target_field_name}_id"
+    if label_ids is not None:
+        links = links.filter(**{f"{label_key}__in": label_ids})
+    if not hasattr(labels.through, "feature_id"):
+        return [(id, None) for id in links.values_list(label_key, flat=True)]
+    # public SQLite clones store nullable foreign keys as text
+    to_id = Feature._meta.pk.to_python
+    return sorted(
+        (
+            (label_id, to_id(feature_id))
+            for label_id, feature_id in links.values_list(label_key, "feature_id")
+        ),
+        key=lambda link: link[1] is None,
+    )
+
+
 class LabelManager:
     """Label manager.
 
@@ -243,40 +272,75 @@ class LabelManager:
                 artifact1.ulabels.set(labels)
                 LabelManager(artifact2).add_from(artifact1)
         """
+        if self._host._state.db not in (None, "default"):
+            raise cross_instance_label_error(self._host._state.db)
         if transfer_logs is None:
             transfer_logs = {"mapped": [], "transferred": [], "run": None}
         using = data._state.db if data._state.db not in (None, "default") else None
 
-        for related_name, labels in _get_labels(data, instance=data._state.db).items():
-            labels = labels.all()
-            if not labels.exists():
+        host_relations = dict_related_model_to_related_name(self._host.__class__)
+        linked = {}
+        for related_name in _get_labels(data, instance=data._state.db):
+            source = getattr(data, related_name)
+            if (
+                host_relations.get(source.model.__get_name_with_module__())
+                != related_name
+                or related_name == "recreating_runs"
+                # the rows of a reverse foreign key belong to the source
+                or not hasattr(source, "through")
+            ):
                 continue
-            # look for features
-            data_name_lower = get_registry_name(data).lower()
-            labels_by_features: dict = defaultdict(list)
-            features = set()
+            source_links = _read_links(source)
+            # not read through `source`, which may hold a filtered prefetch
+            labels = source.model.objects.using(data._state.db).filter(
+                id__in={label_id for label_id, _ in source_links}
+            )
+            linked[related_name] = ({label.id: label for label in labels}, source_links)
+        features = {
+            feature.id: feature
+            for feature in Feature.objects.using(data._state.db).filter(
+                id__in={
+                    feature_id
+                    for labels_by_id, source_links in linked.values()
+                    for label_id, feature_id in source_links
+                    if label_id in labels_by_id and feature_id is not None
+                }
+            )
+        }
+
+        links_by_relation = {}
+        label_ids = {}
+        for related_name, (labels_by_id, source_links) in linked.items():
+            readable_links = [
+                (label_id, feature_id)
+                for label_id, feature_id in source_links
+                if label_id in labels_by_id
+                and (feature_id is None or feature_id in features)
+            ]
+            if len(readable_links) < len(source_links):
+                registry_name = getattr(data, related_name).model.__name__
+                logger.warning(
+                    f"did not copy {len(source_links) - len(readable_links)} of"
+                    f" {len(source_links)} links to {registry_name} labels of"
+                    f" {data.__class__.__name__} {data.uid!r} because this account"
+                    " cannot read the label or its feature"
+                )
+            if not readable_links:
+                continue
+            links_by_relation[related_name] = readable_links
+            labels = [
+                labels_by_id[label_id]
+                for label_id in dict.fromkeys(
+                    label_id for label_id, _ in readable_links
+                )
+            ]
             new_labels = save_validated_records(labels)
             if len(new_labels) > 0:
                 transfer_fk_to_default_db_bulk(
                     new_labels, None, transfer_logs=transfer_logs
                 )
             for label in labels:
-                keys: list = []
-                # if the link table doesn't follow this convention, we'll ignore it
-                if not hasattr(label, f"links_{data_name_lower}"):
-                    key = None
-                    keys.append(key)
-                else:
-                    links = getattr(label, f"links_{data_name_lower}").filter(
-                        **{f"{data_name_lower}_id": data.id}
-                    )
-                    for link in links:
-                        if link.feature is not None:
-                            features.add(link.feature)
-                            key = link.feature.uid
-                        else:
-                            key = None
-                        keys.append(key)
+                source_id = label.id
                 label_returned = transfer_to_default_db(
                     label,
                     using,
@@ -287,28 +351,54 @@ class LabelManager:
                 # TODO: refactor return value of transfer to default db
                 if label_returned is not None:
                     label = label_returned
-                for key in keys:
-                    labels_by_features[key].append(label)
-            # treat features
-            new_features = save_validated_records(list(features))
-            if len(new_features) > 0:
-                transfer_fk_to_default_db_bulk(
-                    new_features, using, transfer_logs=transfer_logs
+                label_ids[related_name, source_id] = label.id
+        # a feature's dtype can create a record type that the labels above need complete
+        new_features = save_validated_records(list(features.values()))
+        if len(new_features) > 0:
+            transfer_fk_to_default_db_bulk(
+                new_features, using, transfer_logs=transfer_logs
+            )
+            for feature in new_features:
+                transfer_to_default_db(
+                    feature,  # type: ignore
+                    using,
+                    transfer_logs=transfer_logs,
+                    transfer_fk=False,
                 )
-                for feature in new_features:
-                    transfer_to_default_db(
-                        feature,  # type: ignore
-                        using,
-                        transfer_logs=transfer_logs,
-                        transfer_fk=False,
-                    )
-                save(new_features)  # type: ignore
-            if hasattr(self._host, related_name):
-                for feature_uid, feature_labels in labels_by_features.items():
-                    if feature_uid is not None:
-                        feature_id = Feature.get(feature_uid).id
-                    else:
-                        feature_id = None
-                    getattr(self._host, related_name).add(
-                        *feature_labels, through_defaults={"feature_id": feature_id}
-                    )
+            save(new_features)  # type: ignore
+        feature_ids: dict[int | None, int | None] = {None: None}
+        for id, source_feature in features.items():
+            feature_ids[id] = Feature.get(source_feature.uid).id
+
+        for related_name, source_links in links_by_relation.items():
+            manager = getattr(self._host, related_name)
+            has_feature = hasattr(manager.through, "feature_id")
+            source_field = manager.source_field_name
+            label_field = manager.target_field_name
+            meta = manager.through._meta
+            unique_fields = [
+                *meta.unique_together,
+                *(constraint.fields for constraint in meta.total_unique_constraints),
+            ]
+            # a collection stores one link per ulabel, whatever its feature
+            one_per_label = {source_field, label_field} in map(set, unique_fields)
+            copied_ids = {label_ids[related_name, id] for id, _ in source_links}
+            stored = {
+                label_id if one_per_label else (label_id, feature_id)
+                for label_id, feature_id in _read_links(manager, copied_ids)
+            }
+            links = []
+            for source_label_id, source_feature_id in source_links:
+                label_id = label_ids[related_name, source_label_id]
+                values = {source_field: self._host, f"{label_field}_id": label_id}
+                if has_feature:
+                    values["feature_id"] = feature_ids[source_feature_id]
+                key = (
+                    label_id if one_per_label else (label_id, values.get("feature_id"))
+                )
+                if key not in stored:
+                    stored.add(key)
+                    links.append(manager.through(**values))
+            save(links)
+            # drop the cached labels of a prefetched host, as `.add()` does
+            manager._remove_prefetched_objects()
