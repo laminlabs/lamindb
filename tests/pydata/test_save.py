@@ -1,10 +1,13 @@
 # ruff: noqa: F811
 
+from contextlib import nullcontext
+
 import lamindb as ln
 import pytest
 from _dataset_fixtures import (  # noqa
     get_mini_csv,
 )
+from django.db import transaction
 from lamindb.models.save import (
     prepare_error_message,
     store_artifacts,
@@ -28,13 +31,12 @@ def test_prepare_error_message(get_mini_csv):
     artifact = ln.Artifact(get_mini_csv, description="test")
     exception = Exception("exception")
 
-    error = prepare_error_message([], [artifact], exception)
-    assert error.startswith(
-        "The following entries have been successfully uploaded and committed to the database"
-    )
+    error = prepare_error_message([artifact], [artifact], exception)
+    assert error.startswith("These artifacts finished saving")
+    assert artifact.uid in error
 
     error = prepare_error_message([artifact], [], exception)
-    assert error.startswith("No entries were uploaded or committed to the database")
+    assert error.startswith("No artifacts finished saving")
 
 
 def test_save_data_object(get_mini_csv):
@@ -53,9 +55,7 @@ def test_store_artifacts_acid(get_mini_csv):
 
     with pytest.raises(RuntimeError) as error:
         store_artifacts([artifact], using=None)
-    assert str(error.exconly()).startswith(
-        "RuntimeError: The following entries have been successfully uploaded"
-    )
+    assert "These artifacts finished saving" in str(error.value)
 
     artifact.delete(permanent=True)
 
@@ -189,3 +189,142 @@ def test_bulk_resave_trashed_records():
 
     # clean up
     ethnicities.delete(permanent=True)
+
+
+@pytest.mark.parametrize("artifact_first", [False, True])
+@pytest.mark.parametrize("caller_atomic", [False, True])
+def test_mixed_save_reports_metadata_on_upload_failure(
+    tmp_path, artifact_first, caller_atomic
+):
+    name = f"mixed-save-{artifact_first}-{caller_atomic}"
+    path = tmp_path / "input.csv"
+    path.write_text(f"sample,value\n{name},1\n")
+    record = ln.Record(name=name)
+    artifact = ln.Artifact(path, key=f"{name}/input.csv")
+    path.rename(tmp_path / "moved.csv")
+    items = [artifact, record] if artifact_first else [record, artifact]
+
+    with pytest.raises(RuntimeError) as error:
+        with transaction.atomic() if caller_atomic else nullcontext():
+            ln.save(items)
+
+    message = str(error.value)
+    assert "Database writes completed for 1 non-artifact record" in message
+    assert "No entries were uploaded or committed" not in message
+    assert "input.csv" in message
+    assert "NoneType: None" not in message
+    assert isinstance(error.value.__cause__, FileNotFoundError)
+    if caller_atomic:
+        assert "caller-managed transaction" in message
+        assert not ln.Record.filter(name=name).exists()
+    else:
+        assert "Completed database writes are committed" in message
+        assert ln.Record.filter(name=name).count() == 1
+        ln.Record.filter(name=name).delete(permanent=True)
+    assert not ln.Artifact.filter(uid=artifact.uid).exists()
+
+
+@pytest.mark.parametrize("caller_atomic", [False, True])
+@pytest.mark.parametrize("edit_first", [False, True])
+def test_failed_save_reports_existing_artifact_edits(
+    tmp_path, caller_atomic, edit_first
+):
+    source = tmp_path / "result.txt"
+    source.write_text(f"original {tmp_path.name}")
+    existing = ln.Artifact(
+        source, key=f"{tmp_path.name}/result.txt", description="original"
+    ).save()
+    existing.description = "edited"
+    bad = tmp_path / "missing.txt"
+    bad.write_text(f"failed {tmp_path.name}")
+    failed = ln.Artifact(bad, key=f"{tmp_path.name}/missing.txt")
+    bad.rename(tmp_path / "moved.txt")
+    batch = [existing, failed] if edit_first else [failed, existing]
+    with pytest.raises(RuntimeError) as error:
+        with transaction.atomic() if caller_atomic else nullcontext():
+            ln.save(batch)
+    message = str(error.value)
+    assert message.count(existing.uid) == 1
+    assert "No artifacts finished saving" not in message
+    assert ("caller-managed transaction" in message) == caller_atomic
+    saved = ln.Artifact.get(existing.uid)
+    assert saved.description == ("original" if caller_atomic else "edited")
+    assert saved.path.read_bytes() == source.read_bytes()
+    assert not ln.Artifact.objects.filter(uid=failed.uid).exists()
+    saved.delete(permanent=True, storage=True)
+
+
+def test_mixed_save_counts_database_updates_once_per_affected_row(tmp_path):
+    record = ln.Record(name="mixed-repeated-update").save()
+    record.description = "updated"
+    source = tmp_path / "data.txt"
+    source.write_text("mixed repeated update")
+    artifact = ln.Artifact(source, key="mixed-repeated-update/data.txt")
+    source.rename(tmp_path / "moved.txt")
+    with pytest.raises(RuntimeError) as error:
+        ln.save([record, record, artifact])
+    assert "Database writes completed for 1 non-artifact record." in str(error.value)
+    assert ln.Record.get(record.uid).description == "updated"
+    assert not ln.Artifact.objects.filter(uid=artifact.uid).exists()
+    record.delete(permanent=True)
+
+
+def test_mixed_save_reports_ignored_conflicts(tmp_path):
+    existing = ln.ULabel(name="mixed-save-conflict").save()
+    duplicate = ln.ULabel(name="mixed-save-duplicate")
+    duplicate.uid = existing.uid
+    valid = ln.ULabel(name="mixed-save-valid")
+    path = tmp_path / "input.csv"
+    path.write_text("sample,value\nmixed-ignore,2\n")
+    artifact = ln.Artifact(path, key="mixed-save-ignore/input.csv")
+    path.rename(tmp_path / "moved.csv")
+
+    existing.description = "updated before upload failure"
+    with pytest.raises(RuntimeError) as error:
+        ln.save([existing, duplicate, valid, artifact], ignore_conflicts=True)
+
+    message = str(error.value)
+    assert "2 input records with ignore_conflicts=True" in message
+    assert "conflicting rows may have been skipped" in message
+    assert "Database writes completed for 1 existing non-artifact record" in message
+    assert (
+        ln.ULabel.get(uid=existing.uid).description == "updated before upload failure"
+    )
+    assert "Database writes completed for 2 non-artifact records" not in message
+    assert ln.ULabel.filter(uid=existing.uid).count() == 1
+    assert not ln.ULabel.filter(name="mixed-save-duplicate").exists()
+    assert ln.ULabel.filter(name="mixed-save-valid").count() == 1
+    ln.ULabel.filter(uid__in=[existing.uid, valid.uid]).delete(permanent=True)
+
+
+@pytest.mark.parametrize("caller_atomic", [False, True])
+def test_mixed_save_preserves_completed_artifact(tmp_path, caller_atomic):
+    name = f"mixed-save-partial-{caller_atomic}"
+    record = ln.Record(name=name)
+    first_path = tmp_path / "first.csv"
+    first_path.write_text("sample,value\nfirst,3\n")
+    second_path = tmp_path / "second.csv"
+    second_path.write_text("sample,value\nsecond,4\n")
+    first = ln.Artifact(first_path, key=f"{name}/first.csv")
+    second = ln.Artifact(second_path, key=f"{name}/second.csv")
+    second_path.rename(tmp_path / "moved.csv")
+
+    with pytest.raises(RuntimeError) as error:
+        with transaction.atomic() if caller_atomic else nullcontext():
+            ln.save([record, first, second])
+
+    assert "Database writes completed for 1 non-artifact record" in str(error.value)
+    assert first.uid in str(error.value)
+    assert first.path.read_text() == "sample,value\nfirst,3\n"
+    assert not ln.Artifact.filter(uid=second.uid).exists()
+    if caller_atomic:
+        assert "Storage writes are not rolled back with the database" in str(
+            error.value
+        )
+        assert not ln.Record.filter(name=name).exists()
+        assert not ln.Artifact.filter(uid=first.uid).exists()
+        first.path.unlink()
+    else:
+        assert ln.Record.filter(name=name).count() == 1
+        ln.Artifact.get(uid=first.uid).delete(permanent=True, storage=True)
+        ln.Record.filter(name=name).delete(permanent=True)

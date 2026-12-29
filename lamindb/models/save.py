@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import os
 import shutil
-import traceback
 from collections import defaultdict
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -64,8 +63,10 @@ def save(
 
     Warning:
 
-        Bulk saving neither automatically creates related objects nor updates
-        existing records! Use `record.save()` for these use cases.
+        Save related objects before calling `save()`. Non-artifact records and
+        metadata-only edits to existing artifacts are saved before uploads
+        begin. An upload error reports what was saved. A caller-managed
+        transaction can roll back database changes but cannot undo file writes.
 
     Args:
         records: Multiple :class:`~lamindb.models.SQLRecord` objects.
@@ -107,6 +108,8 @@ def save(
     # we distinguish between artifacts and non-artifacts
     # for artifacts, we want to bulk-upload rather than upload one-by-one
     non_artifacts, artifacts = partition(lambda r: isinstance(r, Artifact), records)
+    saved_records = 0
+    conflict_inputs = 0
     if non_artifacts:
         for record in non_artifacts:
             _prepare_cross_instance_create(record, using)
@@ -119,8 +122,14 @@ def save(
             batch_size=batch_size,
             using=using,
         )
+        if ignore_conflicts:
+            conflict_inputs = len(non_artifacts_new)
+        else:
+            saved_records = len(non_artifacts_new)
         if non_artifacts_old:
-            bulk_update(non_artifacts_old, batch_size=batch_size, using=using)
+            saved_records += bulk_update(
+                non_artifacts_old, batch_size=batch_size, using=using
+            )
         non_artifacts_with_parents = [
             r for r in non_artifacts_new if hasattr(r, "_parents")
         ]
@@ -141,6 +150,7 @@ def save(
             bulk_set_features_in_records(records_with_lazy_features, using=using)
 
     if artifacts:
+        saved_metadata = []
         for record in artifacts:
             _prepare_cross_instance_create(record, using)
         _ensure_using_connection(Artifact, using)
@@ -151,7 +161,15 @@ def save(
                 ):
                     record._assign_storage_ongoing()
                 super(Artifact, record).save(using=using)
-        store_artifacts(artifacts, using=using)
+                if not record._storage_ongoing:
+                    saved_metadata.append(record)
+        store_artifacts(
+            artifacts,
+            using=using,
+            saved_metadata=saved_metadata,
+            saved_records=saved_records,
+            conflict_inputs=conflict_inputs,
+        )
 
     # this function returns None as potentially 10k records might be saved
     # refreshing all of them from the DB would mean a severe performance penalty
@@ -277,8 +295,8 @@ def bulk_update(
     batch_size: int = 10000,
     update_fields: list[str] | None = None,
     using: str | None = None,
-):
-    """Update records in batches for safety and performance.
+) -> int:
+    """Update records in batches and return the number of affected rows across batches.
 
     Args:
         records: Iterable of SQLRecord objects to update
@@ -289,6 +307,7 @@ def bulk_update(
     """
     from ..core._secret_redaction import _redact_record
 
+    updated = 0
     records_by_orm = defaultdict(list)
     for record in records:
         _redact_record(record)
@@ -322,7 +341,8 @@ def bulk_update(
                 logger.info(
                     f"processing batch {batch_num}/{total_batches} for {model_name}: {len(batch)} records"
                 )
-            manager.bulk_update(batch, field_names)
+            updated += manager.bulk_update(batch, field_names)
+    return updated
 
 
 # This is also used within Artifact.save()
@@ -463,14 +483,20 @@ def check_and_attempt_clearing(
     return None
 
 
-def store_artifacts(artifacts: Iterable[Artifact], using: str | None = None) -> None:
-    """Upload artifacts in a list of database-committed artifacts to storage.
+def store_artifacts(
+    artifacts: Iterable[Artifact],
+    using: str | None = None,
+    *,
+    saved_metadata: Iterable[Artifact] = (),
+    saved_records: int = 0,
+    conflict_inputs: int = 0,
+) -> None:
+    """Upload artifacts after saving their database rows.
 
     If any upload fails, subsequent artifacts are cleaned up from the DB.
     """
     exception: Exception | None = None
-    # because uploads might fail, we need to maintain a new list of the succeeded uploads
-    stored_artifacts = []
+    stored_artifacts = list(saved_metadata)
 
     # upload new local artifacts
     for artifact in artifacts:
@@ -501,30 +527,52 @@ def store_artifacts(artifacts: Iterable[Artifact], using: str | None = None) -> 
             if artifact not in stored_artifacts:
                 artifact._abort_upload(using=using)
         error_message = prepare_error_message(artifacts, stored_artifacts, exception)
-        # this is bad because we're losing the original traceback
-        # needs to be refactored - also, the orginal error should be raised
-        raise RuntimeError(error_message)
-    return None
+        writes = _describe_database_writes(
+            saved_records, conflict_inputs, bool(stored_artifacts), using
+        )
+        raise RuntimeError(writes + error_message) from exception
 
 
-def prepare_error_message(records, stored_artifacts, exception) -> str:
-    if len(stored_artifacts) == 0:
-        error_message = (
-            "No entries were uploaded or committed"
-            " to the database. See error message:\n\n"
+def _describe_database_writes(
+    saved_records: int, conflict_inputs: int, has_artifacts: bool, using: str | None
+) -> str:
+    error_message = ""
+    if saved_records:
+        existing = "existing " if conflict_inputs else ""
+        noun = "record" if saved_records == 1 else "records"
+        error_message += f"Database writes completed for {saved_records} {existing}non-artifact {noun}.\n"
+    if conflict_inputs:
+        noun = "record" if conflict_inputs == 1 else "records"
+        error_message += (
+            f"Bulk creation processed {conflict_inputs} input {noun} with ignore_conflicts=True. "
+            "Some conflicting rows may have been skipped.\n"
         )
-    else:
-        error_message = (
-            "The following entries have been"
-            " successfully uploaded and committed to the database:\n"
-        )
-        for record in stored_artifacts:
+    if has_artifacts or saved_records or conflict_inputs:
+        if connections[using or "default"].get_autocommit():
+            error_message += "Completed database writes are committed.\n"
+        else:
             error_message += (
-                f"- {', '.join(record.__repr__().split(', ')[:3]) + ', ...)'}\n"
+                "The caller-managed transaction can still commit or roll back database writes. "
+                "Storage writes are not rolled back with the database.\n"
             )
-        error_message += "\nSee error message:\n\n"
-    error_message += f"{str(exception)}\n\n{traceback.format_exc()}"
     return error_message
+
+
+def prepare_error_message(
+    records: Iterable[Artifact], stored_artifacts: list[Artifact], exception: Exception
+) -> str:
+    error_message = ""
+    if not stored_artifacts:
+        error_message += "No artifacts finished saving.\n"
+    else:
+        error_message += "These artifacts finished saving:\n"
+        for record in {record.uid: record for record in stored_artifacts}.values():
+            error_message += (
+                f"- {record.uid} ({record.key})\n"
+                if record.key
+                else f"- {record.uid}\n"
+            )
+    return f"{error_message}\n{exception}"
 
 
 def upload_artifact(
