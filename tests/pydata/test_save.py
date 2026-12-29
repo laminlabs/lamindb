@@ -254,6 +254,45 @@ def test_failed_publication_releases_later_reservations(tmp_path, monkeypatch):
         assert artifact.path.exists()
 
 
+def test_failed_move_to_the_default_storage(tmp_path, monkeypatch):
+    from lamindb_setup import settings as setup_settings
+
+    storage = ln.Storage(root=(tmp_path / "local").as_posix()).save()
+    source = tmp_path / "data.txt"
+    source.write_text(tmp_path.name)
+    artifact = ln.Artifact(
+        source, key=f"{tmp_path.name}/data.txt", storage=storage
+    ).save()
+    published = _columns(artifact)
+    path = artifact.path
+    monkeypatch.setattr(setup_settings.instance, "_keep_artifacts_local", True)
+    allow_copy = _fail_copy_of(monkeypatch, path.name, PermissionError("unreadable"))
+    with pytest.raises(PermissionError, match="unreadable"):
+        artifact.save(upload=True)
+    assert _columns(artifact) == published
+    assert path.read_text() == tmp_path.name
+    assert not (ln.settings.storage.root / ".lamindb" / path.name).exists()
+    allow_copy()
+    artifact.save(upload=True)
+    artifact.description = "saved again without moving the data"
+    artifact.save()
+    current = ln.Artifact.get(artifact.uid)
+    assert current.storage_id != storage.id
+    assert current.description == artifact.description
+    assert current.path.read_text() == tmp_path.name
+
+    # Uploading content that the default storage already has keeps the local artifact.
+    duplicate = ln.Artifact(
+        source, key=artifact.key, storage=storage, skip_hash_lookup=True
+    )
+    duplicate.save()
+    uid, path = duplicate.uid, duplicate.path
+    duplicate.save(upload=True)
+    assert duplicate.uid == artifact.uid
+    assert ln.Artifact.objects.get(uid=uid).path == path
+    assert path.read_text() == tmp_path.name
+
+
 @pytest.mark.parametrize("shared", [False, True])
 def test_failed_directory_upload_restores_previous_content(
     tmp_path, monkeypatch, shared
