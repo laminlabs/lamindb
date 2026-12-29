@@ -11,6 +11,7 @@ from typing import (
     Any,
     Iterator,
     Literal,
+    NoReturn,
     Protocol,
     TypeVar,
     Union,
@@ -675,6 +676,14 @@ def get_relative_path_to_directory(
     return relpath
 
 
+def _raise_upload_in_progress() -> NoReturn:
+    raise ValueError(
+        "An upload for this artifact is already in progress. "
+        "Retry save() on the writer that started it, or construct it "
+        "again with recover_upload=True after that writer has stopped."
+    )
+
+
 def get_artifact_kwargs_from_data(
     *,
     data: Path | UPath | str | pd.DataFrame | ScverseDataStructures,
@@ -763,11 +772,7 @@ def get_artifact_kwargs_from_data(
             # replace() is an explicit write of these bytes, including finishing
             # an upload of the same content that did not complete.
             if not recover_upload and not is_replace:
-                raise ValueError(
-                    "An upload for this artifact is already in progress. "
-                    "Retry save() on the writer that started it, or construct it "
-                    "again with recover_upload=True after that writer has stopped."
-                )
+                _raise_upload_in_progress()
             existing_artifact._assign_storage_ongoing(renew=True)
             privates["key"] = key
             returned_privates = privates  # re-upload necessary
@@ -1771,6 +1776,15 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
     _len_stem_uid: int = 16
     _name_field: str = "key"
 
+    # State of the upload that this object reserved, see `_reserve()`.
+    _upload_token: str | None = None
+    # Column values of the published row that the pending row replaced.
+    _published_values: dict[str, Any] | None = None
+    # No published artifact has content at the storage path.
+    _owns_storage: bool = False
+    # The storage path no longer holds, or may still lose, its earlier content.
+    _storage_changed: bool = False
+
     @property
     def features(self) -> FeatureManager:
         """Feature manager.
@@ -2584,18 +2598,12 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         return not self.is_latest
 
     def _owned_upload_token(self) -> str | None:
-        token = getattr(self, "_upload_token", None)
-        if isinstance(token, str) and token and (self._aux or {}).get("so") == token:
-            return token
-        return None
+        token = self._upload_token
+        return token if token and (self._aux or {}).get("so") == token else None
 
     def _check_upload_owner(self) -> None:
         if self._storage_ongoing and self._owned_upload_token() is None:
-            raise ValueError(
-                "An upload for this artifact is already in progress. "
-                "Retry save() on the writer that started it, or construct it "
-                "again with recover_upload=True after that writer has stopped."
-            )
+            _raise_upload_in_progress()
 
     def _assign_storage_ongoing(self, *, renew: bool = False) -> None:
         """Write this upload's token into `so`.
@@ -2617,68 +2625,123 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         self._upload_token = token
 
     def _reserve(self, **kwargs) -> None:
-        """Reserve an upload without modifying an already published row."""
-        if not self._state.adding and not self._storage_ongoing:
-            self._replacing_published = True
-            return
+        """Commit this row as pending. The transaction ends before the write.
+
+        A published row keeps its earlier values on this object, so that a failed
+        upload can put them back.
+        """
+        using = kwargs.get("using") or self._state.db
+        committed = (
+            None
+            if self.pk is None
+            else self.__class__.objects.using(using).filter(pk=self.pk).values().first()
+        )
+        token = None if committed is None else (committed["_aux"] or {}).get("so")
+        if token is not None and not self._storage_ongoing:
+            _raise_upload_in_progress()
+        published_values = None
+        if token is None:
+            published_values = committed
+        elif token == self._upload_token and not self._storage_changed:
+            published_values = self._published_values
+        # Without published values, a pending row was left by a stopped upload.
+        self._owns_storage = (
+            token is not None
+            and published_values is None
+            and self._has_exclusive_storage(using)
+        )
+        self._storage_changed = False
         self._assign_storage_ongoing()
         super().save(**kwargs)
+        self._check_upload_owner()
+        if not self._storage_ongoing:
+            # save() returned a published artifact that already has this content
+            self._to_store = False
+            self._clear_storagekey = None
+            published_values = None
+        self._published_values = published_values
+
+    def _has_exclusive_storage(self, using: str | None) -> bool:
+        from ..core.storage import paths
+
+        storage_key = paths.auto_storage_key_from_artifact(self)
+        others = (
+            self.__class__.objects.using(using)
+            .filter(storage_id=self.storage_id)
+            .filter(
+                Q(uid__startswith=self.stem_uid)
+                | Q(key=storage_key)
+                | Q(_real_key=storage_key)
+            )
+            .exclude(pk=self.pk)
+        )
+        return all(
+            paths.auto_storage_key_from_artifact(other) != storage_key
+            for other in others
+        )
 
     def _release_reservation(self, *, using: str | None = None) -> None:
-        """Delete this pending row. Only the writer that holds its token may do so."""
-        self._abort_upload(using=using, remove_storage=False)
+        """Undo this pending row. Only the writer that holds its token may do so.
 
-    def _abort_upload(
-        self, *, using: str | None = None, remove_storage: bool = True
-    ) -> None:
-        """Release this writer's pending row and its newly created storage."""
+        A published row gets its earlier values back. Any other row is deleted.
+        """
+        token = self._owned_upload_token()
+        if token is None:
+            return
+        reservation = self.__class__.objects.using(using or self._state.db).filter(
+            pk=self.pk, _aux__so=token
+        )
+        if self._published_values is not None:
+            reservation.update(
+                **{
+                    name: value
+                    for name, value in self._published_values.items()
+                    if value != getattr(self, name)
+                }
+            )
+            self._clear_storage_ongoing()
+        elif (row := reservation.first()) is not None:
+            row._delete_skip_storage()
+            self.pk = row.pk
+
+    def _abort_upload(self, *, using: str | None = None) -> None:
+        """Delete this upload's bytes, then undo its pending row.
+
+        The row stays pending if its published content is already overwritten, or if
+        the bytes of a new artifact cannot be deleted.
+        """
         from django.db import transaction
 
         from ..core.storage import paths
-        from .save import check_and_attempt_clearing
 
         token = self._owned_upload_token()
-        replacing = (
-            remove_storage
-            and not self._storage_ongoing
-            and getattr(self, "_replacing_published", False)
-        )
-        if not replacing and token is None:
+        if token is None or self._storage_changed:
             return
         using = using or self._state.db
         with transaction.atomic(using=using):
-            rows = (
+            row = (
                 self.__class__.objects.using(using)
                 .select_for_update()
-                .filter(pk=self.pk)
+                .filter(pk=self.pk, _aux__so=token)
+                .first()
             )
-            if not replacing:
-                rows = rows.filter(_aux__so=token)
-            row = rows.first()
             if row is None:
                 return
-            storage_key = paths.auto_storage_key_from_artifact(self)
-            if replacing and (
-                row._storage_ongoing
-                or paths.auto_storage_key_from_artifact(row) == storage_key
-            ):
+            is_published = self._published_values is not None
+            if row.is_latest and not is_published:
+                # A stopped replacement. Its published content may be lost.
                 return
-            if remove_storage and getattr(self, "_owns_storage", False):
-                stale_storage_key = getattr(self, "_clear_storagekey", None)
-                self._clear_storagekey = storage_key
-                exception = check_and_attempt_clearing(
-                    self, raise_file_not_found_error=False, using=using
-                )
-                self._clear_storagekey = stale_storage_key
-                if exception is not None:
-                    logger.warning(f"clean up of {storage_key} failed: {exception}")
-                    return
-            if not replacing:
-                row._delete_skip_storage()
-                self.pk = row.pk
-            self.__dict__.pop("_owns_storage", None)
-            self.__dict__.pop("_write_finished", None)
-            self.__dict__.pop("_replacing_published", None)
+            if self._owns_storage:
+                storage_key = paths.auto_storage_key_from_artifact(self)
+                try:
+                    paths.delete_storage_using(
+                        self, storage_key, raise_file_not_found_error=False, using=using
+                    )
+                except Exception as error:
+                    logger.warning(f"clean up of {storage_key} failed: {error}")
+                    if not is_published:
+                        return
+            self._release_reservation(using=using)
 
     def _clear_storage_ongoing(self) -> None:
         """Remove `so`. The upload is no longer in progress."""
@@ -2776,9 +2839,6 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             super().save(**kwargs)
         if self.is_latest:
             self._install_virtual_key_cache(using)
-        self.__dict__.pop("_owns_storage", None)
-        self.__dict__.pop("_write_finished", None)
-        self.__dict__.pop("_replacing_published", None)
 
     @property
     @deprecated("schemas")
@@ -4402,7 +4462,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         flag_complete = has_local_filepath and getattr(self, "_to_store", False)
         # The same object can publish after the upload returned and finish failed.
         # A new object does not have this flag, so a file on the path is not enough.
-        resume_publish = getattr(self, "_write_finished", False)
+        resume_publish = self._storage_changed and self._storage_ongoing
         if flag_complete:
             if is_not_artifact_storage_managed_by_current_instance:
                 raise ValueError(
@@ -4415,19 +4475,24 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
 
         using = kwargs.get("using", None)
         if flag_complete:
-            exception_upload = check_and_attempt_upload(
-                self,
-                using,
-                access_token=access_token,
-                print_progress=print_progress,
-                **store_kwargs,
-            )
-            if exception_upload is not None:
-                # Storage is cleared before the row, so a failed cleanup keeps the uid.
+            try:
+                exception_upload = check_and_attempt_upload(
+                    self,
+                    using,
+                    access_token=access_token,
+                    print_progress=print_progress,
+                    **store_kwargs,
+                )
+                if exception_upload is not None:
+                    raise exception_upload
+            except BaseException:
                 self._abort_upload(using=using)
-                raise exception_upload
+                raise
         if flag_complete or resume_publish:
+            # pass kwargs below because it can contain `using`.
+            # A new version becomes latest here.
             self._finish_artifact_storage(**kwargs)
+        # this is triggered by replace(), and by a retry after the upload returned
         exception_clear = check_and_attempt_clearing(
             self,
             raise_file_not_found_error=True,
@@ -4435,8 +4500,9 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         )
         if exception_clear is not None:
             raise exception_clear
+
         # this is only for keep_artifacts_local
-        if local_path is not None and not state_was_adding:
+        if local_path is not None and not state_was_adding and self._to_store:
             # only move the local artifact to cache if it was not newly created
             local_path_cache = ln_setup.settings.cache_dir / local_path.name
             # don't use Path.rename here because of cross-device link error

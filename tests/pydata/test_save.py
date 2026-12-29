@@ -77,11 +77,8 @@ def test_failed_batch_preserves_other_artifact(tmp_path, kind, completed):
     assert stored_path.read_bytes() == content
     assert source.read_bytes() == content
     assert not ln.Artifact.objects.filter(uid=failed.uid).exists()
-    row = ln.Artifact.objects.filter(uid=uid).first()
-    if kind == "in-place" and not completed:
-        assert row is None
-    else:
-        assert row is not None and row.is_latest and not row._storage_ongoing
+    row = ln.Artifact.objects.get(uid=uid)
+    assert row.is_latest and not row._storage_ongoing
     if collection is not None:
         assert list(collection.artifacts.values_list("uid", flat=True)) == [uid]
 
@@ -116,69 +113,151 @@ def test_failed_batch_preserves_unstarted_revision(tmp_path, kind):
     assert not ln.Artifact.objects.filter(uid=pending.uid).exists()
 
 
-@pytest.mark.parametrize("suffix", [".txt", ".csv"])
-@pytest.mark.parametrize("bulk", [False, True])
-@pytest.mark.parametrize("fail", [False, True])
-def test_replacement_preserves_published_content_on_failure(
-    tmp_path, monkeypatch, suffix, bulk, fail
-):
+def _fail_copy_of(monkeypatch, name, error):
+    """Let the local upload fail after writing part of the file called `name`."""
     import shutil
     from pathlib import Path
 
-    source = tmp_path / "original.txt"
-    original = f"original {tmp_path.name}".encode()
-    source.write_bytes(original)
-    artifact = ln.Artifact(source, key=f"{tmp_path.name}/original.txt").save()
-    uid = artifact.uid
-    old_path = artifact.path
-    old_key = artifact.key
-    replacement = tmp_path / f"replacement{suffix}"
-    new_content = f"replacement {tmp_path.name}".encode()
-    replacement.write_bytes(new_content)
-    artifact.replace(replacement)
-    from lamindb.core.storage import paths
-
-    destination, _ = paths.attempt_accessing_path(
-        artifact, paths.auto_storage_key_from_artifact(artifact)
-    )
     copyfile = shutil.copyfile
 
     def fail_copy(src, dst, *args, **kwargs):
-        if Path(src) == replacement:
+        if Path(src).name == name:
             Path(dst).write_bytes(b"partial")
-            raise PermissionError("replacement unreadable")
+            raise error
         return copyfile(src, dst, *args, **kwargs)
 
-    if fail:
-        monkeypatch.setattr(shutil, "copyfile", fail_copy)
-        with pytest.raises(
-            RuntimeError if bulk else PermissionError, match="unreadable"
-        ):
-            ln.save([artifact]) if bulk else artifact.save()
+    monkeypatch.setattr(shutil, "copyfile", fail_copy)
+    return lambda: monkeypatch.setattr(shutil, "copyfile", copyfile)
+
+
+def _columns(artifact):
+    return ln.Artifact.objects.filter(pk=artifact.pk).values().get()
+
+
+@pytest.mark.parametrize("suffix", [".txt", ".csv"])
+@pytest.mark.parametrize("bulk", [False, True])
+@pytest.mark.parametrize("error", [PermissionError("unreadable"), KeyboardInterrupt()])
+def test_failed_replacement_restores_the_published_artifact(
+    tmp_path, monkeypatch, suffix, bulk, error
+):
+    source = tmp_path / "original.txt"
+    source.write_text(f"original {tmp_path.name}")
+    artifact = ln.Artifact(source, key=f"{tmp_path.name}/original.txt").save()
+    published = _columns(artifact)
+    old_path = artifact.path
+    old_path.chmod(0o640)
+    siblings = set(old_path.parent.iterdir())
+    replacement = tmp_path / f"replacement{suffix}"
+    replacement.write_text(f"replacement {tmp_path.name}")
+    artifact.replace(replacement)
+
+    allow_copy = _fail_copy_of(monkeypatch, replacement.name, error)
+    expected = RuntimeError if bulk and isinstance(error, Exception) else type(error)
+    with pytest.raises(expected):
+        ln.save([artifact]) if bulk else artifact.save()
+    assert _columns(artifact) == published
+    assert old_path.read_bytes() == source.read_bytes()
+    assert set(old_path.parent.iterdir()) == siblings
+
+    allow_copy()
+    ln.save([artifact]) if bulk else artifact.save()
+    current = ln.Artifact.get(artifact.uid)
+    assert current.hash != published["hash"]
+    assert not current._storage_ongoing
+    assert current.path.read_bytes() == replacement.read_bytes()
+    assert len(set(old_path.parent.iterdir())) == len(siblings)
+    if suffix == ".txt":
+        assert current.path.stat().st_mode & 0o777 == 0o640
+
+
+@pytest.mark.parametrize("suffix", [".txt", ".csv"])
+def test_replacement_keeps_its_file_if_the_row_is_rejected(tmp_path, suffix):
+    source = tmp_path / "original.txt"
+    source.write_text(f"original {tmp_path.name}")
+    artifact = ln.Artifact(source, key=f"{tmp_path.name}/data.txt").save()
+    published = _columns(artifact)
+    path = artifact.path
+    replacement = tmp_path / f"replacement{suffix}"
+    replacement.write_text(f"replacement {tmp_path.name}")
+    replaced = ln.Artifact.get(artifact.uid)
+    replaced.replace(replacement)
+    other = ln.Artifact(replacement, key=f"{tmp_path.name}/data{suffix}").save()
+    # The unique constraint rejects the row, and save() returns the other artifact.
+    replaced.save()
+    assert replaced.uid == other.uid
+    assert _columns(artifact) == {
+        **published,
+        "is_latest": suffix == ".csv",
+        "updated_at": _columns(artifact)["updated_at"],
+    }
+    assert path.read_bytes() == source.read_bytes()
+
+
+@pytest.mark.parametrize("replacing", [False, True])
+def test_failed_recovery_of_a_stopped_upload(tmp_path, monkeypatch, replacing):
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    (folder / "a.txt").write_text(f"a {tmp_path.name}")
+    key = f"{tmp_path.name}/folder"
+    if replacing:
+        artifact = ln.Artifact(folder, key=key).save()
+        (folder / "b.txt").write_text("b")
+        artifact.replace(folder)
     else:
-        ln.save([artifact]) if bulk else artifact.save()
-    current = ln.Artifact.get(uid)
-    assert current.is_latest and not current._storage_ongoing
-    assert current.path.read_bytes() == (original if fail else new_content)
-    if fail:
-        assert current.key == old_key
-        assert old_path.read_bytes() == original
-        if destination != old_path:
-            assert not destination.exists()
-        monkeypatch.setattr(shutil, "copyfile", copyfile)
-        ln.save([artifact]) if bulk else artifact.save()
-        assert ln.Artifact.get(uid).path.read_bytes() == new_content
-        if destination != old_path:
-            assert not old_path.exists()
+        (folder / "b.txt").write_text("b")
+        artifact = ln.Artifact(folder, key=key)
+    allow_copy = _fail_copy_of(monkeypatch, "b.txt", PermissionError("unreadable"))
+    with monkeypatch.context() as stopped:
+        stopped.setattr(ln.Artifact, "_abort_upload", lambda *args, **kwargs: None)
+        with pytest.raises(OSError, match="unreadable"):
+            artifact.save()
+    row = ln.Artifact.objects.get(uid=artifact.uid)
+    path = row.path
+    assert row._storage_ongoing and row.hash == artifact.hash
+
+    recovered = ln.Artifact(folder, key=key, recover_upload=True)
+    with pytest.raises(OSError, match="unreadable"):
+        recovered.save()
+    row = ln.Artifact.objects.filter(uid=artifact.uid).first()
+    if replacing:
+        assert row is not None and row._storage_ongoing
+    else:
+        assert row is None
+        assert not path.exists()
+    allow_copy()
+    recovered = ln.Artifact(folder, key=key, recover_upload=True).save()
+    assert not recovered._storage_ongoing
+    assert (recovered.path / "b.txt").read_text() == "b"
+
+
+def test_failed_publication_releases_later_reservations(tmp_path, monkeypatch):
+    artifacts = []
+    for name in ["first", "second"]:
+        source = tmp_path / f"{name}.txt"
+        source.write_text(f"{name} {tmp_path.name}")
+        artifacts.append(ln.Artifact(source, key=f"{tmp_path.name}/{name}.txt"))
+    first, second = artifacts
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("database unavailable")
+
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(ln.Artifact, "_finish_artifact_storage", fail)
+        with pytest.raises(RuntimeError, match="database unavailable"):
+            ln.save(artifacts)
+    assert ln.Artifact.objects.get(uid=first.uid)._storage_ongoing
+    assert first.path.exists()
+    assert not ln.Artifact.objects.filter(uid=second.uid).exists()
+    ln.save(artifacts)
+    for artifact in artifacts:
+        assert not ln.Artifact.get(artifact.uid)._storage_ongoing
+        assert artifact.path.exists()
 
 
 @pytest.mark.parametrize("shared", [False, True])
 def test_failed_directory_upload_restores_previous_content(
     tmp_path, monkeypatch, shared
 ):
-    import shutil
-    from pathlib import Path
-
     source = tmp_path / "folder"
     source.mkdir()
     original = f"original {tmp_path.name}"
@@ -189,15 +268,8 @@ def test_failed_directory_upload_restores_previous_content(
     ).save()
     (source / "a.txt").write_text("replacement")
     pending = ln.Artifact(source, key=previous.key, overwrite_versions=shared)
-    copyfile = shutil.copyfile
-
-    def fail_second(src, dst, *args, **kwargs):
-        if Path(src) == source / "b.txt":
-            raise PermissionError("second input unreadable")
-        return copyfile(src, dst, *args, **kwargs)
-
-    monkeypatch.setattr(shutil, "copyfile", fail_second)
-    with pytest.raises(shutil.Error, match="second input unreadable"):
+    _fail_copy_of(monkeypatch, "b.txt", PermissionError("second input unreadable"))
+    with pytest.raises(OSError, match="second input unreadable"):
         pending.save()
     previous.refresh_from_db()
     assert previous.is_latest
@@ -325,9 +397,12 @@ def test_shared_upload_publishes_if_obsolete_backup_cleanup_fails(
     assert not original.is_latest
 
 
-@pytest.mark.parametrize("fail", [False, True])
-def test_remote_directory_overwrite_preserves_previous_content(
-    tmp_path, monkeypatch, fail
+@pytest.mark.parametrize("previous", [{}, {"a.txt": "old first", "old.txt": "old"}])
+@pytest.mark.parametrize(
+    "error", [None, PermissionError("upload denied"), KeyboardInterrupt()]
+)
+def test_cloud_folder_overwrite_preserves_previous_content(
+    tmp_path, monkeypatch, previous, error
 ):
     from lamindb.core.storage.paths import store_file_or_folder
 
@@ -337,30 +412,61 @@ def test_remote_directory_overwrite_preserves_previous_content(
     (source / "b.txt").write_text("new second")
     destination = UPath(f"memory://{tmp_path.name}/folder")
     destination.mkdir(parents=True)
-    (destination / "a.txt").write_text("old first")
-    (destination / "old.txt").write_text("old second")
+    for name, text in previous.items():
+        (destination / name).write_text(text)
     put_file = destination.fs.put_file
 
     def interrupt_upload(local_path, remote_path, **kwargs):
         put_file(local_path, remote_path, **kwargs)
-        raise PermissionError("upload interrupted after one file")
+        raise error
 
-    if fail:
-        monkeypatch.setattr(destination.fs, "put_file", interrupt_upload)
-        with pytest.raises(PermissionError, match="upload interrupted"):
-            store_file_or_folder(
-                source, destination, print_progress=False, preserve_existing=True
-            )
-    else:
-        store_file_or_folder(
+    def content(folder):
+        return {path.name: path.read_text() for path in folder.iterdir()}
+
+    def store():
+        return store_file_or_folder(
             source, destination, print_progress=False, preserve_existing=True
         )
-    assert {file.name: file.read_text() for file in destination.iterdir()} == (
-        {"a.txt": "old first", "old.txt": "old second"}
-        if fail
-        else {"a.txt": "new first", "b.txt": "new second"}
-    )
-    assert list(destination.parent.iterdir()) == [destination]
+
+    if error is None:
+        backup = store()
+        assert content(destination) == {"a.txt": "new first", "b.txt": "new second"}
+        if previous:
+            assert content(backup) == previous
+        return
+    monkeypatch.setattr(destination.fs, "put_file", interrupt_upload)
+    with pytest.raises(type(error)) as raised:
+        store()
+    if isinstance(error, KeyboardInterrupt):
+        # The upload may still be running, so the message names the backup instead.
+        backup = UPath("memory:/" + str(raised.value).rsplit(" ", 1)[1].split(":/")[-1])
+        assert not previous or content(backup) == previous
+    else:
+        assert not previous or content(destination) == previous
+        assert not list(destination.parent.glob(".*"))
+
+
+def test_row_stays_pending_if_previous_content_is_not_restored(tmp_path, monkeypatch):
+    from lamindb.core.storage import paths
+
+    source = tmp_path / "data.txt"
+    source.write_text(f"original {tmp_path.name}")
+    artifact = ln.Artifact(source, key=f"{tmp_path.name}/data.txt").save()
+    source.write_text(f"replacement {tmp_path.name}")
+    artifact.replace(source)
+    _fail_copy_of(monkeypatch, "data.txt", PermissionError("unreadable"))
+    delete_storage = paths.delete_storage
+
+    def fail(*args, **kwargs):
+        raise OSError("storage unavailable")
+
+    monkeypatch.setattr(paths, "delete_storage", fail)
+    with pytest.raises(paths.PreviousContentNotRestored) as raised:
+        artifact.save()
+    backup = UPath(str(raised.value).rsplit(" ", 1)[1])
+    assert backup.read_text() == f"original {tmp_path.name}"
+    assert ln.Artifact.objects.get(uid=artifact.uid)._storage_ongoing
+    delete_storage(backup)
 
 
 def test_store_artifacts_acid(get_mini_csv):

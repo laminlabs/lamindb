@@ -149,8 +149,13 @@ def store_file_or_folder(
     *,
     preserve_existing: bool = False,
     **kwargs,
-) -> None:
-    """Store file or folder (localpath) at storagepath."""
+) -> UPath | None:
+    """Store file or folder (localpath) at storagepath.
+
+    With `preserve_existing`, a failed write leaves the previous content at
+    `storage_path`. Returns the backup of that content if the write made one, for
+    the caller to pass to `discard_backup()`.
+    """
     local_path = UPath(local_path)
     # A `.lance` directory is an append-only version store. Copying it by
     # replacing the destination would drop fragments written only there.
@@ -171,64 +176,93 @@ def store_file_or_folder(
         isinstance(storage_path, LocalPathClasses)
         and local_path.resolve() == storage_path.resolve()
     ):
-        return
-    if preserve_existing:
-        _store_preserving_existing(local_path, storage_path, print_progress, **kwargs)
-        return
+        return None
+    if preserve_existing and isinstance(storage_path, LocalPathClasses):
+        return _overwrite_local(local_path, storage_path, print_progress, **kwargs)
+    # Uploading a single object to the cloud either replaces it or leaves it as it was.
+    if preserve_existing and local_path.is_dir():
+        return _overwrite_cloud_folder(
+            local_path, storage_path, print_progress, **kwargs
+        )
     _store_file_or_folder(local_path, storage_path, print_progress, **kwargs)
+    return None
 
 
-def _discard_upload_backup(backup: UPath) -> None:
+class PreviousContentNotRestored(RuntimeError):
+    """An overwrite failed and its path does not hold the previous content again."""
+
+    def __init__(self, storage_path: UPath, backup: UPath):
+        super().__init__(
+            f"could not restore {storage_path}, its previous content is at {backup}"
+        )
+
+
+def _backup_path(storage_path: UPath) -> UPath:
+    return storage_path.with_name(f".{storage_path.name}.{uuid4().hex}.backup")
+
+
+def discard_backup(backup: UPath) -> None:
     try:
         delete_storage(backup, raise_file_not_found_error=False)
-    except OSError as error:
-        logger.warning(f"Could not remove obsolete upload backup {backup}: {error}")
+    except Exception as error:
+        logger.warning(f"could not remove obsolete backup {backup}: {error}")
 
 
-def _store_preserving_existing(
-    local_path: UPath, storage_path: UPath, print_progress: bool, **kwargs
-) -> None:
-    token = uuid4().hex
-    backup = storage_path.with_name(f".{token}.backup")
-    if isinstance(storage_path, LocalPathClasses):
-        staged = storage_path.with_name(f".{token}.pending")
-        try:
-            _store_file_or_folder(local_path, staged, print_progress, **kwargs)
-            if staged.is_file():
-                staged.replace(storage_path)
-                return
-            storage_path.replace(backup)
-            try:
-                staged.replace(storage_path)
-            except Exception:
-                backup.replace(storage_path)
-                raise
-            _discard_upload_backup(backup)
-        finally:
-            delete_storage(staged, raise_file_not_found_error=False)
-        return
-    fs = storage_path.fs
-    files = (
-        [storage_path.path] if storage_path.is_file() else fs.find(storage_path.path)
+def _copy_cloud_folder(source: UPath, target: UPath) -> None:
+    files = source.fs.find(source.path)
+    source.fs.copy(
+        files,
+        [target.path + file.removeprefix(source.path) for file in files],
+        on_error="raise",
     )
-    if not files:
-        raise FileNotFoundError(f"Cannot back up an empty storage path {storage_path}")
-    backup_files = [
-        backup.path + path.removeprefix(storage_path.path) for path in files
-    ]
+
+
+def _overwrite_local(
+    local_path: UPath, storage_path: UPath, print_progress: bool, **kwargs
+) -> UPath:
+    storage_path = storage_path.resolve()
+    backup = _backup_path(storage_path)
     try:
-        fs.copy(files, backup_files, on_error="raise")
+        storage_path.replace(backup)
+        _store_file_or_folder(local_path, storage_path, print_progress, **kwargs)
+        if local_path.is_file():
+            shutil.copymode(backup, storage_path)
+    except BaseException:
+        if backup.exists():
+            try:
+                delete_storage(storage_path, raise_file_not_found_error=False)
+                backup.replace(storage_path)
+            except BaseException as error:
+                raise PreviousContentNotRestored(storage_path, backup) from error
+        raise
+    return backup
+
+
+def _overwrite_cloud_folder(
+    local_path: UPath, storage_path: UPath, print_progress: bool, **kwargs
+) -> UPath:
+    backup = _backup_path(storage_path)
+    try:
+        _copy_cloud_folder(storage_path, backup)
     except Exception:
-        _discard_upload_backup(backup)
+        discard_backup(backup)
         raise
     try:
         _store_file_or_folder(local_path, storage_path, print_progress, **kwargs)
     except Exception:
-        delete_storage(storage_path, raise_file_not_found_error=False)
-        fs.copy(backup_files, files, on_error="raise")
-        _discard_upload_backup(backup)
+        try:
+            delete_storage(storage_path, raise_file_not_found_error=False)
+            _copy_cloud_folder(backup, storage_path)
+        except BaseException as error:
+            raise PreviousContentNotRestored(storage_path, backup) from error
+        discard_backup(backup)
         raise
-    _discard_upload_backup(backup)
+    except KeyboardInterrupt as error:
+        # fsspec keeps uploading in its background thread, which would mix with a restore
+        raise KeyboardInterrupt(
+            f"{storage_path} is partly overwritten, its previous content is at {backup}"
+        ) from error
+    return backup
 
 
 def _store_file_or_folder(

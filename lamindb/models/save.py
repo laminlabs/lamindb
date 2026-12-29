@@ -146,17 +146,13 @@ def save(
         _ensure_using_connection(Artifact, using)
         with transaction.atomic(using=using):
             for record in artifacts:
-                if (
-                    record._state.adding
-                    or record._storage_ongoing
-                    or (
-                        getattr(record, "_local_filepath", None) is not None
-                        and getattr(record, "_to_store", False)
-                    )
+                if getattr(record, "_local_filepath", None) is not None and getattr(
+                    record, "_to_store", False
                 ):
                     record._reserve(using=using)
-                    continue
-                super(Artifact, record).save(using=using)
+                else:
+                    record._check_upload_owner()
+                    super(Artifact, record).save(using=using)
         store_artifacts(artifacts, using=using)
 
     # this function returns None as potentially 10k records might be saved
@@ -464,34 +460,38 @@ def check_and_attempt_clearing(
 def store_artifacts(artifacts: Iterable[Artifact], using: str | None = None) -> None:
     """Upload artifacts in a list of database-committed artifacts to storage.
 
-    Only the attempted upload can have new bytes to remove. Release later
-    reservations without touching their files.
+    If an upload or its publication fails, artifacts that were not uploaded return
+    to their state before the save.
     """
     exception: Exception | None = None
     # because uploads might fail, we need to maintain a new list of the succeeded uploads
     stored_artifacts = []
 
-    remaining = iter(artifacts)
-    for artifact in remaining:
-        exception = check_and_attempt_upload(artifact, using)
-        if exception is not None:
-            artifact._abort_upload(using=using)
-            break
+    try:
+        for artifact in artifacts:
+            exception = check_and_attempt_upload(artifact, using)
+            if exception is not None:
+                break
 
-        if artifact._storage_ongoing or getattr(artifact, "_write_finished", False):
-            artifact._finish_artifact_storage(using=using)
-        stored_artifacts.append(artifact)
-        exception = check_and_attempt_clearing(
-            artifact, raise_file_not_found_error=True, using=using
-        )
-        if exception is not None:
-            logger.warning(f"clean up of {artifact._clear_storagekey} failed")  # type: ignore
-            break
-        artifact.__dict__.pop("_check_run", None)
+            stored_artifacts += [artifact]
+            # Publish only after this artifact's upload has returned.
+            if artifact._storage_ongoing:
+                # each publish is its own transaction, after the upload has returned
+                artifact._finish_artifact_storage(using=using)
+            # if check_and_attempt_upload was successful
+            # then this can have only ._clear_storagekey from .replace
+            exception = check_and_attempt_clearing(
+                artifact, raise_file_not_found_error=True, using=using
+            )
+            if exception is not None:
+                logger.warning(f"clean up of {artifact._clear_storagekey} failed")  # type: ignore
+                break
+            artifact.__dict__.pop("_check_run", None)
+    finally:
+        for artifact in artifacts:
+            artifact._abort_upload(using=using)
 
     if exception is not None:
-        for pending in remaining:
-            pending._release_reservation(using=using)
         error_message = prepare_error_message(artifacts, stored_artifacts, exception)
         # this is bad because we're losing the original traceback
         # needs to be refactored - also, the orginal error should be raised
@@ -536,20 +536,6 @@ def upload_artifact(
     storage_path, storage_settings = paths.attempt_accessing_path(
         artifact, storage_key, using=using, access_token=access_token
     )
-    if getattr(artifact, "_to_store", False):
-        logger.save(f"storing artifact '{artifact.uid}' at '{storage_path}'")
-        artifact._owns_storage = (
-            getattr(artifact, "_owns_storage", False) or not storage_path.exists()
-        )
-        paths.store_file_or_folder(
-            artifact._local_filepath,
-            storage_path,
-            print_progress=print_progress,
-            preserve_existing=not artifact._owns_storage,
-            **kwargs,
-        )
-        artifact._write_finished = True
-
     if isinstance(storage_path, LocalPathClasses):
         cache_path = None
     else:
@@ -557,5 +543,28 @@ def upload_artifact(
         cache_path = storage_settings.cloud_to_local_no_update(
             storage_path, cache_key=cache_key
         )
+    if getattr(artifact, "_to_store", False):
+        logger.save(f"storing artifact '{artifact.uid}' at '{storage_path}'")
+        artifact._owns_storage = artifact._owns_storage or not storage_path.exists()
+        artifact._storage_changed = True
+        try:
+            backup = paths.store_file_or_folder(
+                artifact._local_filepath,
+                storage_path,
+                print_progress=print_progress,
+                preserve_existing=not artifact._owns_storage,
+                **kwargs,
+            )
+        except BaseException as error:
+            # fsspec finishes an interrupted cloud upload in a background thread
+            still_uploading = cache_path is not None and not isinstance(
+                error, Exception
+            )
+            artifact._storage_changed = still_uploading or isinstance(
+                error, paths.PreviousContentNotRestored
+            )
+            raise
+        if backup is not None:
+            paths.discard_backup(backup)
 
     return storage_path, cache_path

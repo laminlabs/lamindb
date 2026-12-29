@@ -25,6 +25,10 @@ To prevent dangling metadata or orphaned files, LaminDB executes a save operatio
 
 If an upload process is externally killed during Phase 2, `so` stays set and `_storage_ongoing` remains true. This is visible in the UI, and the system knows the data is incomplete. You can then re-run `lamin save` or `artifact.save()` to attempt uploading the artifact a second time.
 
+`artifact.replace()` followed by `artifact.save()` goes through the same phases. Phase 1 writes the new metadata, so a database error leaves the published file untouched. If the upload raises an error, LaminDB puts back the previous metadata, and the previous file or folder stays in place. If the process is killed, the artifact stays marked as incomplete because its file may be the previous or the new one.
+
+An overwritten folder or local file is first kept next to the original as `.<name>.<id>.backup` and deleted after the upload. A killed process can leave this backup behind. Pressing Ctrl+C during an upload to cloud storage also leaves the artifact incomplete, because the transfer can continue in the background.
+
 ### ACID guarantees for collections
 
 In tabular lakehouse formats like Iceberg or DuckLake, appending rows to a table means writing new Parquet files to storage and atomically updating a metadata file (or relational database, in DuckLake's case) to point to a new snapshot.
@@ -83,7 +87,7 @@ assert not ln.Artifact.filter(key="acid.fasta").exists()
 
 ### Atomicity during bulk creation
 
-Atomicity is guaranteed at the _individual artifact_ level. If a list of data objects is passed to `ln.save()` and the upload of one of these data objects fails, the successful uploads up to that point are maintained, and a `RuntimeError` is raised.
+Atomicity is guaranteed at the _individual artifact_ level. If a list of data objects is passed to `ln.save()` and the upload of one of these data objects fails, the successful uploads up to that point are maintained, and a `RuntimeError` is raised. Artifacts that need no upload, such as files that are already in a storage location, are saved before the first upload and are also maintained.
 
 If the failure happens before any uploads begin (e.g., due to a validation error), nothing is saved:
 

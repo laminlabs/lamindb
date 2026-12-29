@@ -539,6 +539,7 @@ def test_revise_recreate_artifact(
 ):
     import lamindb.models.artifact as artifact_module
     import lamindb.models.save as save_module
+    from lamindb.core.storage import paths
 
     uploaded: set[str] = set()
     original_upload = save_module.upload_artifact
@@ -591,16 +592,21 @@ def test_revise_recreate_artifact(
 
     def fail_upload(uploading, *args, **kwargs):
         _assert_unpublished_upload(uploading)
-        original_upload(uploading, *args, **kwargs)
+        return original_upload(uploading, *args, **kwargs)
+
+    original_store = paths.store_file_or_folder
+    original_delete = paths.delete_storage_using
+
+    def fail_store(local_path, storage_path, **kwargs):
+        original_store(local_path, storage_path, **kwargs)
         raise RuntimeError("upload failed")
 
-    original_clear = save_module.check_and_attempt_clearing
-
-    def fail_clear(*args, **kwargs):
-        return RuntimeError("cleanup failed")
+    def fail_delete(*args, **kwargs):
+        raise RuntimeError("cleanup failed")
 
     monkeypatch.setattr(save_module, "upload_artifact", fail_upload)
-    monkeypatch.setattr(save_module, "check_and_attempt_clearing", fail_clear)
+    monkeypatch.setattr(paths, "store_file_or_folder", fail_store)
+    monkeypatch.setattr(paths, "delete_storage_using", fail_delete)
     with pytest.raises(RuntimeError, match="upload failed"):
         artifact_v2.save()
     # Cleanup failed, so the uid stays reserved.
@@ -615,7 +621,7 @@ def test_revise_recreate_artifact(
     artifact_v2._release_reservation()
     assert ln.Artifact.objects.filter(uid=artifact_v2.uid).exists()
     artifact_v2._upload_token = token
-    monkeypatch.setattr(save_module, "check_and_attempt_clearing", original_clear)
+    monkeypatch.setattr(paths, "delete_storage_using", original_delete)
     with pytest.raises(RuntimeError, match="upload failed"):
         artifact_v2.save()
     assert not ln.Artifact.objects.filter(uid=artifact_v2.uid).exists()
@@ -629,6 +635,7 @@ def test_revise_recreate_artifact(
     with pytest.raises(RuntimeError, match="upload failed"):
         ln.save([bulk])
     assert not ln.Artifact.objects.filter(uid=bulk.uid).exists()
+    monkeypatch.setattr(paths, "store_file_or_folder", original_store)
     monkeypatch.setattr(save_module, "upload_artifact", track_upload)
 
     # call this again
