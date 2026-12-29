@@ -1426,6 +1426,38 @@ def test_record_schema_index_with_field_named_feature_export(label_name, dtype, 
             feature.delete(permanent=True)
 
 
+def test_record_export_reads_current_records_when_queryset_is_reused():
+    sample_id = ln.Feature(name="reuse_sample_id", dtype=str).save()
+    reference = ln.Feature(
+        name="reuse_reference", dtype=str, values_through="reference"
+    ).save()
+    schema = ln.Schema(
+        features=[reference], index=sample_id, name="reuse-schema"
+    ).save()
+    sheet = ln.Record(name="reuse-sheet", is_type=True, schema=schema).save()
+    first = ln.Record(name="sample-1", type=sheet, reference="ref-1").save()
+    records = ln.Record.filter(type=sheet)
+
+    def exported():
+        return records.to_dataframe(include="features")[reference.name].to_dict()
+
+    try:
+        assert exported() == {"sample-1": "ref-1"}
+        first.reference = "ref-1-edited"
+        first.save()
+        assert exported() == {"sample-1": "ref-1-edited"}
+        ln.Record(name="sample-2", type=sheet, reference="ref-2").save()
+        assert exported() == {"sample-1": "ref-1-edited", "sample-2": "ref-2"}
+        first.delete(permanent=True)
+        assert exported() == {"sample-2": "ref-2"}
+    finally:
+        ln.Record.filter(type=sheet).delete(permanent=True)
+        sheet.delete(permanent=True)
+        schema.delete(permanent=True)
+        reference.delete(permanent=True)
+        sample_id.delete(permanent=True)
+
+
 def test_record_schema_index_stored_on_name_with_link_feature_export_bug():
     """Export works for index-on-name schema with linked features."""
     sample_name = ln.Feature(name="sample_name", dtype=str).save()
