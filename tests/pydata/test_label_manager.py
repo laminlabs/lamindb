@@ -17,7 +17,6 @@ from hypothesis import strategies as st
 from lamindb.errors import ValidationError
 from lamindb.models import LabelManager
 from lamindb.models.artifact import add_labels
-from lamindb_setup.errors import NoReadAccess
 
 
 @pytest.fixture(scope="module")
@@ -438,32 +437,26 @@ def test_add_from_artifact_to_collection(get_test_artifacts):
         sqlrecord.delete(permanent=True)
 
 
-@pytest.mark.parametrize("unreadable", ["label", "feature"])
-def test_add_from_unreadable_row(get_test_artifacts, unreadable, ccaplog):
+def test_add_from_unreadable_rows(get_test_artifacts, ccaplog):
     target, source = get_test_artifacts
-    records = [ln.Record(name=f"add-from-{i}").save() for i in range(2)]
-    ulabel = ln.ULabel(name="add-from-ulabel").save()
-    feature = ln.Feature(name="add-from-records", dtype=list[ln.Record]).save()
-    for record in records:
+    records = [ln.Record(name=f"add-from-{i}").save() for i in range(3)]
+    features = [
+        ln.Feature(name=f"add-from-{i}", dtype=list[ln.Record]).save() for i in range(2)
+    ]
+    for record, feature in zip(records, [features[0], features[0], features[1]]):
         source.links_record.create(record=record, feature=feature)
-    source.links_ulabel.create(ulabel=ulabel)
-    hidden = {"label": records[0], "feature": feature}[unreadable]
     with transaction.atomic():
         # the foreign keys of the links are only checked on commit
-        type(hidden).objects.filter(id=hidden.id)._raw_delete("default")
-        if unreadable == "label":
-            LabelManager(target).add_from(source)
-            assert target.records.get() == records[1]
-            assert "did not copy 1 of 2 linked Record labels" in ccaplog.text
-        else:
-            with pytest.raises(NoReadAccess, match=rf"feature ids: {feature.id}\)"):
-                LabelManager(target).add_from(source)
-            assert not target.ulabels.exists()
+        for hidden in [records[0], features[1]]:
+            type(hidden).objects.filter(id=hidden.id)._raw_delete("default")
+        LabelManager(target).add_from(source)
+        link = target.links_record.get()
+        assert (link.record, link.feature) == (records[1], features[0])
+        assert "did not copy 2 of 3 links to Record labels" in ccaplog.text
         transaction.set_rollback(True)
 
     source.links_record.all().delete()
-    source.links_ulabel.all().delete()
-    for sqlrecord in [feature, ulabel, *records]:
+    for sqlrecord in [*features, *records]:
         sqlrecord.delete(permanent=True)
 
 
