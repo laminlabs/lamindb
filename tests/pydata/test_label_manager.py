@@ -1,3 +1,4 @@
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -396,8 +397,9 @@ def test_add_from_collection(get_test_artifacts):
     stored = [records[2], records[0], records[1]]
     for record in stored:
         source.links_record.create(record=record, feature=steps)
-    project = ln.Project(name="add-from-project").save()
-    source.projects.add(project)
+    projects = [ln.Project(name=f"add-from-{i}").save() for i in range(3)]
+    for project in projects[::-1]:
+        source.links_project.create(project=project)
     transform = ln.Transform(key="add-from-transform").save()
     run = ln.Run(transform).save()
     source.recreating_runs.add(run)
@@ -408,12 +410,14 @@ def test_add_from_collection(get_test_artifacts):
     assert [
         link.record for link in target.links_record.filter(feature=steps).order_by("id")
     ] == stored
-    assert target.projects.get() == project
+    assert [link.project for link in target.links_project.order_by("id")] == projects[
+        ::-1
+    ]
     assert not target.recreating_runs.exists()
 
     source.delete(permanent=True)
     target.delete(permanent=True)
-    for sqlrecord in [steps, project, run, transform, *records]:
+    for sqlrecord in [steps, run, transform, *projects, *records]:
         sqlrecord.delete(permanent=True)
 
 
@@ -493,6 +497,20 @@ def test_add_from_custom_module(tmp_path):
                 artifacts = models.ManyToManyField(Artifact, related_name="biosamples")
 
 
+            class Site(BaseSQLRecord):
+                uid = CharField(unique=True, max_length=12)
+                artifacts = models.ManyToManyField(
+                    Artifact, through="ArtifactSite", related_name="sites"
+                )
+
+
+            class ArtifactSite(BaseSQLRecord):
+                number = models.BigAutoField(primary_key=True)
+                artifact = ForeignKey(Artifact, models.CASCADE, related_name="links_site")
+                site = ForeignKey(Site, models.PROTECT, related_name="links_artifact")
+                depth = models.IntegerField()
+
+
             class Scan(BaseSQLRecord):
                 uid = CharField(unique=True, max_length=12)
                 artifact = ForeignKey(Artifact, models.CASCADE, related_name="scans")
@@ -508,31 +526,49 @@ def test_add_from_custom_module(tmp_path):
             ln_setup.init(storage="./storage", name="custom", modules="custom_module")
 
             import lamindb as ln
-            from custom_module.models import Biosample, Scan
-            from django.db import connection
+            from custom_module.models import ArtifactSite, Biosample, Scan, Site
+            from django.db import IntegrityError, connection
 
             with connection.schema_editor() as editor:
-                editor.create_model(Biosample)
-                editor.create_model(Scan)
+                for model in [Biosample, Site, ArtifactSite, Scan]:
+                    editor.create_model(model)
 
             source, target = [
                 ln.Artifact(__file__, key=key, skip_hash_lookup=True).save()
                 for key in ["source.py", "target.py"]
             ]
-            biosample = Biosample(uid="biosample")
-            biosample.save()
-            source.biosamples.add(biosample)
+            biosamples = [Biosample(uid=uid) for uid in ["first", "second"]]
+            for biosample in biosamples:
+                biosample.save()
+            for biosample in biosamples[::-1]:
+                source.biosamples.add(biosample)
             scan = Scan(uid="scan", artifact=source)
             scan.save()
 
             ln.models.LabelManager(target).add_from(source)
-            assert target.biosamples.get() == biosample
+            links = target.biosamples.through.objects.filter(artifact=target)
+            copied = [link.biosample for link in links.order_by("id")]
+            assert copied == biosamples[::-1]
             scan.refresh_from_db()
             assert scan.artifact == source
+
+            site = Site(uid="site")
+            site.save()
+            ArtifactSite(artifact=source, site=site, depth=3).save()
+            try:
+                ln.models.LabelManager(target).add_from(source)
+            except IntegrityError as error:
+                assert "depth" in str(error)
+            else:
+                raise AssertionError("a link without its required depth was not reported")
             """
         )
     )
+    env = os.environ | {
+        "HOME": str(tmp_path / "home"),
+        "LAMIN_SETTINGS_DIR": str(tmp_path / "settings"),
+    }
     result = subprocess.run(
-        [sys.executable, script], cwd=tmp_path, capture_output=True, text=True
+        [sys.executable, script], cwd=tmp_path, env=env, capture_output=True, text=True
     )
     assert result.returncode == 0, result.stderr

@@ -180,13 +180,24 @@ def _read_links(labels) -> list[tuple[int, int | None]]:
     links = (
         labels.through.objects.using(labels.instance._state.db)
         .filter(**{labels.source_field_name: labels.instance})
-        .order_by("id")
+        .order_by("pk")
     )
     label_key = f"{labels.target_field_name}_id"
     if not hasattr(labels.through, "feature_id"):
         return [(id, None) for id in links.values_list(label_key, flat=True)]
     return sorted(
         links.values_list(label_key, "feature_id"), key=lambda link: link[1] is None
+    )
+
+
+def _stores_one_link_per_label(labels) -> bool:
+    meta = labels.through._meta
+    unique_fields = [
+        *meta.unique_together,
+        *(constraint.fields for constraint in meta.total_unique_constraints),
+    ]
+    return {labels.source_field_name, labels.target_field_name} in map(
+        set, unique_fields
     )
 
 
@@ -359,29 +370,28 @@ class LabelManager:
             feature_ids: dict[int | None, int | None] = {None: None}
             for id, uid in feature_uids.items():
                 feature_ids[id] = Feature.get(uid).id
-            links = [
-                (label_ids[label_id], feature_ids[feature_id])
-                for label_id, feature_id in source_links
-            ]
             manager = getattr(self._host, related_name)
-            if not hasattr(manager.through, "feature_id"):
-                manager.add(*[label_id for label_id, _ in links])
-                continue
-            existing = set(_read_links(manager))
-            # a collection stores one link per ulabel and keeps the first one inserted
-            save(
-                [
-                    manager.through(
-                        **{
-                            manager.source_field_name: self._host,
-                            f"{manager.target_field_name}_id": label_id,
-                            "feature_id": feature_id,
-                        }
-                    )
-                    for label_id, feature_id in dict.fromkeys(links)
-                    if (label_id, feature_id) not in existing
-                ],
-                ignore_conflicts=True,
-            )
+            has_feature = hasattr(manager.through, "feature_id")
+            one_per_label = _stores_one_link_per_label(manager)
+            stored = {
+                label_id if one_per_label else (label_id, feature_id)
+                for label_id, feature_id in _read_links(manager)
+            }
+            links = []
+            for source_label_id, source_feature_id in source_links:
+                label_id = label_ids[source_label_id]
+                feature_id = feature_ids[source_feature_id] if has_feature else None
+                key = label_id if one_per_label else (label_id, feature_id)
+                if key in stored:
+                    continue
+                stored.add(key)
+                values = {
+                    manager.source_field_name: self._host,
+                    f"{manager.target_field_name}_id": label_id,
+                }
+                if has_feature:
+                    values["feature_id"] = feature_id
+                links.append(manager.through(**values))
+            save(links)
             # drop the cached labels of a prefetched host, as `.add()` does
             manager._remove_prefetched_objects()
