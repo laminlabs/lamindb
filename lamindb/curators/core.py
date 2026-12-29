@@ -19,7 +19,7 @@ import lamindb_setup as ln_setup
 import numpy as np
 import pandas as pd
 import pandera.pandas as pandera
-from django.db.models import Q
+from django.db.models import F, Q
 from lamindb_setup import logger
 from lamindb_setup.core import colors
 from lamindb_setup.core._docs import doc_args
@@ -464,11 +464,15 @@ def _resolve_record_categorical_from_sheet_export(
         return None
 
     branch_ids = get_default_branch_ids(db=cat_vector._using)
-    links = RecordRecord.objects.filter(
-        **row_filter,
-        feature_id=cat_vector.feature.id,
-        value__branch_id__in=branch_ids,
-    ).select_related("record", "value", "value__type")
+    links = (
+        RecordRecord.objects.filter(
+            **row_filter,
+            feature_id=cat_vector.feature.id,
+            value__branch_id__in=branch_ids,
+        )
+        .annotate(record_uid=F("record__uid"))
+        .select_related("value", "value__type")
+    )
     if cat_vector._filter_kwargs:
         value_filters = {}
         for key, val in cat_vector._filter_kwargs.items():
@@ -486,7 +490,7 @@ def _resolve_record_categorical_from_sheet_export(
         record = link.value
         field_value = getattr(record, field_name, None)
         if field_value in observed_values and (
-            row_values is None or (link.record.uid, field_value) in row_values
+            row_values is None or (link.record_uid, field_value) in row_values
         ):
             records_by_id[record.id] = record
             linked_field_values.add(field_value)
