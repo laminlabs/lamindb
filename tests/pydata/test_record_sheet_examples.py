@@ -553,6 +553,29 @@ def test_dataframe_values_ignore_matching_index_in_record_frames(plates, rows):
     assert {link.record.name: link.value.name for link in links} == rows
 
 
+def test_edited_export_links_supplied_values(plates):
+    left, _, kits = plates
+    schema = ln.Schema([left.schema.members.get(name="plate_reagent")]).save()
+    source = ln.Record(name="Unindexed", is_type=True, schema=schema).save()
+    ln.Record.from_dataframe(
+        pd.DataFrame({"plate_reagent": ["kit-a", "kit-c"]}), type=source
+    ).save()
+    df = source.to_dataframe()
+    assert "__lamindb_record_uid__" in df.columns
+    df["plate_reagent"] = pd.Categorical(["kit-b", "kit-c"])
+
+    artifact = ln.Artifact.from_dataframe(df, key="edited.csv", schema=schema).save()
+    try:
+        assert sorted(artifact.records.to_list("uid")) == sorted(
+            [kits["kit-b"].uid, kits["kit-c"].uid]
+        )
+    finally:
+        artifact.delete(permanent=True)
+        source.records.all().delete(permanent=True)
+        source.delete(permanent=True)
+        schema.delete(permanent=True)
+
+
 def test_to_artifact_exports_all_records():
     # create sheet with >100 records, the default limit for to_dataframe
     sheet = ln.Record(name="LargeSheet", is_type=True).save()

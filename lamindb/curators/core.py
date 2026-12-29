@@ -369,7 +369,7 @@ LAMINDB_COLUMN_PREFIX_REGEX = r"^__lamindb_.*$"
 def _resolve_record_categorical_from_sheet_export(
     cat_vector: CatVector,
     str_values: list[str],
-) -> tuple[list[str], SQLRecordList, list[str]] | None:
+) -> tuple[list[str], list[SQLRecord], list[str]] | None:
     """Resolve linked `Record` categoricals during record frame export round-trips.
 
     Background
@@ -406,16 +406,16 @@ def _resolve_record_categorical_from_sheet_export(
     - Does not add uid columns to exports.
     - Does not replace dtype-based validation — dtype still defines *what* to validate.
     - Returns `None` for dataframes without source rows, so normal name lookup
-      resolves their values.
+      resolves their values. Values that the source rows do not link to, such as a
+      value edited after the export, are resolved the same way.
 
     Args:
         cat_vector: Categorical being validated; must be a `Record` registry feature.
         str_values: Distinct string values observed in the dataframe column.
 
     Returns:
-        `(validated_values, linked_records, non_validated_values)` when the source rows
-        are known and have matching DB links; otherwise `None` (fall back to default
-        validation).
+        `(validated_values, linked_records, remaining_values)` when the source rows are
+        known; otherwise `None`.
     """
     if cat_vector.feature is None or cat_vector._cat_manager is None:
         return None
@@ -464,21 +464,18 @@ def _resolve_record_categorical_from_sheet_export(
 
     records_by_id: dict[int, SQLRecord] = {}
     linked_field_values: set[str] = set()
+    observed_values = set(str_values)
     field_name = cat_vector._field_name
     for link in links:
         record = link.value
-        records_by_id[record.id] = record
         field_value = getattr(record, field_name, None)
-        if field_value is not None:
+        if field_value in observed_values:
+            records_by_id[record.id] = record
             linked_field_values.add(field_value)
 
-    if not records_by_id:
-        return None
-
-    records = SQLRecordList(records_by_id.values())
     validated_values = [v for v in str_values if v in linked_field_values]
-    non_validated_values = [v for v in str_values if v not in linked_field_values]
-    return validated_values, records, non_validated_values
+    remaining_values = [v for v in str_values if v not in linked_field_values]
+    return validated_values, list(records_by_id.values()), remaining_values
 
 
 class Curator:
@@ -2469,13 +2466,10 @@ class CatVector:
             validated_values = str_values  # type: ignore
             return validated_values, []
 
-        sheet_export_result = _resolve_record_categorical_from_sheet_export(
-            self, str_values
+        all_validated, all_records, remaining_values = (
+            _resolve_record_categorical_from_sheet_export(self, str_values)
+            or ([], [], str_values)
         )
-        if sheet_export_result is not None:
-            validated_values, records, remaining_values = sheet_export_result
-            self.records = records
-            return validated_values, remaining_values
 
         # get all field specs for union types
         if self.feature:
@@ -2483,13 +2477,9 @@ class CatVector:
         else:
             results = [None]
 
-        all_validated = []
-        all_records: list[SQLRecord] = []
-        remaining_values = str_values
-
         for result in results:
             if not remaining_values:
-                break  # pragma: no cover
+                break
 
             if result is not None:
                 field = result["field"]
