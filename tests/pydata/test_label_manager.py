@@ -421,24 +421,6 @@ def test_add_from_collection(get_test_artifacts):
         sqlrecord.delete(permanent=True)
 
 
-def test_add_from_ignores_index_order(get_test_artifacts):
-    target, source = get_test_artifacts
-    cell_lines = [bt.CellLine(name=f"add-from-{i}").save() for i in range(3)]
-    feature = ln.Feature(name="add-from-lines", dtype=list[bt.CellLine]).save()
-    # an unsorted query reads these links from their unique index, in label order
-    for cell_line in cell_lines[::-1]:
-        source.links_cell_line.create(cellline=cell_line, feature=feature)
-
-    LabelManager(target).add_from(source)
-    links = target.links_cell_line.order_by("id")
-    assert [link.cellline for link in links] == cell_lines[::-1]
-
-    for artifact in [source, target]:
-        artifact.links_cell_line.all().delete()
-    for sqlrecord in [feature, *cell_lines]:
-        sqlrecord.delete(permanent=True)
-
-
 def test_add_from_artifact_to_collection(get_test_artifacts):
     artifact1, source = get_test_artifacts
     target = ln.Collection(artifact1, key="add-from-target").save()

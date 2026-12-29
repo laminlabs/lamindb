@@ -188,17 +188,6 @@ def _read_links(labels) -> list[tuple[int, int | None]]:
     )
 
 
-def _stores_one_link_per_label(labels) -> bool:
-    meta = labels.through._meta
-    unique_fields = [
-        *meta.unique_together,
-        *(constraint.fields for constraint in meta.total_unique_constraints),
-    ]
-    return {labels.source_field_name, labels.target_field_name} in map(
-        set, unique_fields
-    )
-
-
 class LabelManager:
     """Label manager.
 
@@ -361,7 +350,12 @@ class LabelManager:
                 label_ids[source_id] = label.id
             manager = getattr(self._host, related_name)
             has_feature = hasattr(manager.through, "feature_id")
-            one_per_label = _stores_one_link_per_label(manager)
+            source_field = manager.source_field_name
+            label_field = manager.target_field_name
+            # a collection stores one link per ulabel, whatever its feature
+            one_per_label = {source_field, label_field} in map(
+                set, manager.through._meta.unique_together
+            )
             stored = {
                 label_id if one_per_label else (label_id, feature_id)
                 for label_id, feature_id in _read_links(manager)
@@ -369,18 +363,15 @@ class LabelManager:
             links = []
             for source_label_id, source_feature_id in source_links:
                 label_id = label_ids[source_label_id]
-                feature_id = feature_ids[source_feature_id] if has_feature else None
-                key = label_id if one_per_label else (label_id, feature_id)
-                if key in stored:
-                    continue
-                stored.add(key)
-                values = {
-                    manager.source_field_name: self._host,
-                    f"{manager.target_field_name}_id": label_id,
-                }
+                values = {source_field: self._host, f"{label_field}_id": label_id}
                 if has_feature:
-                    values["feature_id"] = feature_id
-                links.append(manager.through(**values))
+                    values["feature_id"] = feature_ids[source_feature_id]
+                key = (
+                    label_id if one_per_label else (label_id, values.get("feature_id"))
+                )
+                if key not in stored:
+                    stored.add(key)
+                    links.append(manager.through(**values))
             save(links)
             # drop the cached labels of a prefetched host, as `.add()` does
             manager._remove_prefetched_objects()
