@@ -927,6 +927,20 @@ def test_failed_cleanup_keeps_and_reports_pending_artifacts(tmp_path):
         assert ln.Artifact.objects.get(uid=artifact.uid)._storage_ongoing
 
 
+def test_failed_replacement_is_not_reported_as_finished(tmp_path):
+    source = tmp_path / "data.txt"
+    source.write_text(f"original {tmp_path.name}")
+    edited = ln.Artifact(source, key=f"{tmp_path.name}/data.txt").save()
+    source.write_text(f"replacement {tmp_path.name}")
+    replaced = ln.Artifact.get(edited.uid)
+    replaced.replace(source)
+    source.unlink()
+    with pytest.raises(RuntimeError) as error:
+        ln.save([replaced, edited])
+    assert ln.Artifact.objects.get(uid=edited.uid)._storage_ongoing
+    assert "No artifacts finished saving" in str(error.value)
+
+
 def test_refused_artifact_row_reports_saved_records(tmp_path):
     from django.db import IntegrityError
 

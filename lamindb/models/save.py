@@ -536,10 +536,16 @@ def prepare_error_message(
     saved_records: str,
 ) -> str:
     # undoing a pending row clears its token or its pk
-    unfinished_artifacts = [
-        artifact
+    unfinished_artifacts = {
+        artifact.uid: artifact
         for artifact in artifacts
         if artifact._storage_ongoing and artifact.pk is not None
+    }
+    # two objects in `artifacts` can stand for the same row
+    finished_artifacts = [
+        artifact
+        for artifact in finished_artifacts
+        if artifact.uid not in unfinished_artifacts
     ]
     error_message = saved_records
     if finished_artifacts:
@@ -551,7 +557,7 @@ def prepare_error_message(
         error_message += (
             "These artifacts did not finish saving and may be marked as incomplete:\n"
         )
-        error_message += _list_artifacts(unfinished_artifacts)
+        error_message += _list_artifacts(unfinished_artifacts.values())
     return f"{error_message}{ROLLBACK_NOTE}\n{exception}"
 
 
