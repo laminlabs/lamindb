@@ -1168,15 +1168,16 @@ def process_links_features(
             value_col = value_cols[0]
             if value_col == feature_value_column(link_attr, "Artifact", "key"):
                 # the ID is null for artifacts in the trash or on another branch
-                artifact_ids = links[feature_value_column(link_attr, "Artifact", "id")]
-                keyless = artifact_ids.notna() & links[value_col].fillna(
-                    ""
-                ).str.strip().eq("")
-                if keyless.any():
+                artifact_id_col = feature_value_column(link_attr, "Artifact", "id")
+                keyless = links[
+                    links[artifact_id_col].notna()
+                    & (links[value_col].fillna("").str.strip() == "")
+                ]
+                if not keyless.empty:
                     raise ValidationError(
                         f"Cannot export feature {feature.name!r} because the artifact "
-                        f"with ID {int(artifact_ids[keyless].iloc[0])}, linked on row "
-                        f"ID {int(links.loc[keyless, pk_name].iloc[0])}, has no key. "
+                        f"with ID {int(keyless[artifact_id_col].iloc[0])}, linked on "
+                        f"row ID {int(keyless[pk_name].iloc[0])}, has no key. "
                         "Set the artifact's `key` and save it, or link it through a "
                         "feature with dtype `Artifact.uid`."
                     )
