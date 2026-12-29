@@ -2657,6 +2657,9 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         """
         from django.db import connections
 
+        from .save import _ensure_using_connection
+
+        _ensure_using_connection(self.__class__, kwargs.get("using"))
         using = kwargs.get("using") or self._state.db
         committed = (
             None
@@ -2768,26 +2771,34 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         if connections[using or "default"].needs_rollback:
             # the rollback of the caller's transaction restores the row
             return
-        with transaction.atomic(using=using):
-            row = (
-                self.__class__.objects.using(using)
-                .select_for_update()
-                .filter(pk=self.pk, _aux__so=token)
-                .first()
-            )
-            if row is None:
-                return
-            if self._owns_storage:
-                storage_key = paths.auto_storage_key_from_artifact(self)
-                try:
-                    paths.delete_storage_using(
-                        self, storage_key, raise_file_not_found_error=False, using=using
-                    )
-                except Exception as error:
-                    logger.warning(f"clean up of {storage_key} failed: {error}")
-                    if self._published_values is None:
-                        return
-            self._release_reservation(using=using)
+        pending = self.pk, self._aux, self._state.adding
+        try:
+            with transaction.atomic(using=using):
+                row = (
+                    self.__class__.objects.using(using)
+                    .select_for_update()
+                    .filter(pk=self.pk, _aux__so=token)
+                    .first()
+                )
+                if row is None:
+                    return
+                if self._owns_storage:
+                    storage_key = paths.auto_storage_key_from_artifact(self)
+                    try:
+                        paths.delete_storage_using(
+                            self,
+                            storage_key,
+                            raise_file_not_found_error=False,
+                            using=using,
+                        )
+                    except Exception as error:
+                        logger.warning(f"clean up of {storage_key} failed: {error}")
+                        if self._published_values is None:
+                            return
+                self._release_reservation(using=using)
+        except BaseException:
+            self.pk, self._aux, self._state.adding = pending
+            raise
 
     def _clear_storage_ongoing(self) -> None:
         """Remove `so`. The upload is no longer in progress."""

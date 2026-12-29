@@ -94,7 +94,8 @@ def test_failed_batch_preserves_unstarted_revision(tmp_path):
     assert not ln.Artifact.objects.filter(uid=pending.uid).exists()
 
 
-def test_batch_replaces_and_revises_an_artifact(tmp_path):
+@pytest.mark.parametrize("is_retried", [False, True])
+def test_batch_replaces_and_revises_an_artifact(tmp_path, monkeypatch, is_retried):
     source = tmp_path / "data.txt"
     source.write_text(f"original {tmp_path.name}")
     key = f"{tmp_path.name}/data.txt"
@@ -103,9 +104,19 @@ def test_batch_replaces_and_revises_an_artifact(tmp_path):
     version = ln.Artifact(source, key=key)
     replacement = tmp_path / "replacement.txt"
     replacement.write_text(f"replacement {tmp_path.name}")
-    replaced = ln.Artifact.get(uid)
+    replaced, older = ln.Artifact.get(uid), ln.Artifact.get(uid)
     replaced.replace(replacement)
-    ln.save([replaced, version])
+    batch = [replaced, version, older]
+    if is_retried:
+
+        def fail_to_lock(*args, **kwargs):
+            raise RuntimeError("database unavailable")
+
+        with monkeypatch.context() as failing:
+            failing.setattr(ln.Artifact, "_lock_version_family", fail_to_lock)
+            with pytest.raises(RuntimeError, match="database unavailable"):
+                ln.save(batch)
+    ln.save(batch)
     current = ln.Artifact.get(uid)
     assert current.hash == replaced.hash
     assert not current.is_latest
@@ -619,6 +630,40 @@ def test_abort_requires_live_reservation_token(tmp_path):
     assert not ln.Artifact.objects.filter(uid=writer.uid).exists()
 
 
+@pytest.mark.parametrize("is_published", [False, True])
+def test_upload_can_be_retried_if_its_undo_fails(tmp_path, monkeypatch, is_published):
+    from django.db import OperationalError, connection
+
+    source = tmp_path / "data.txt"
+    source.write_text(f"original {tmp_path.name}")
+    artifact = ln.Artifact(source, key=f"{tmp_path.name}/data.txt")
+    if is_published:
+        artifact.save()
+        source.write_text(f"replacement {tmp_path.name}")
+        artifact.replace(source)
+    abort = ln.Artifact._abort_upload
+
+    def lock():
+        raise OperationalError("database is locked")
+
+    def fail_to_commit(self, **kwargs):
+        with monkeypatch.context() as locked:
+            locked.setattr(connection, "commit", lock)
+            abort(self, **kwargs)
+
+    allow_copy = _fail_copy_of(monkeypatch, source.name, PermissionError("unreadable"))
+    with monkeypatch.context() as locked:
+        locked.setattr(ln.Artifact, "_abort_upload", fail_to_commit)
+        with pytest.raises(OperationalError, match="database is locked"):
+            artifact.save()
+    assert ln.Artifact.objects.get(uid=artifact.uid)._storage_ongoing
+    allow_copy()
+    artifact.save()
+    current = ln.Artifact.objects.get(uid=artifact.uid)
+    assert not current._storage_ongoing
+    assert current.path.read_bytes() == source.read_bytes()
+
+
 def test_failed_lazy_save_preserves_preexisting_store(tmp_path, monkeypatch):
     import lamindb.models.artifact as artifact_module
     import numpy as np
@@ -937,7 +982,7 @@ def test_failed_replacement_is_not_reported_as_finished(tmp_path):
     source.unlink()
     with pytest.raises(RuntimeError) as error:
         ln.save([replaced, edited])
-    assert ln.Artifact.objects.get(uid=edited.uid)._storage_ongoing
+    assert not ln.Artifact.objects.get(uid=edited.uid)._storage_ongoing
     assert "No artifacts finished saving" in str(error.value)
 
 

@@ -38,6 +38,12 @@ def _ensure_using_connection(registry: type[SQLRecord], using: str | None) -> No
     registry.connect(using)
 
 
+def _has_upload(artifact: Artifact) -> bool:
+    return getattr(artifact, "_local_filepath", None) is not None and getattr(
+        artifact, "_to_store", False
+    )
+
+
 def _prepare_cross_instance_create(record: SQLRecord, using: str | None) -> None:
     if using is None:
         return
@@ -158,11 +164,19 @@ def save(
                 _prepare_cross_instance_create(record, using)
             _ensure_using_connection(Artifact, using)
             in_transaction = connections[using or "default"].in_atomic_block
+            # A copy without an upload would overwrite the reservation of the same artifact.
+            upload_uids = {
+                r.uid for r in artifacts if _has_upload(r) or r._storage_ongoing
+            }
+            copies_first = sorted(
+                artifacts,
+                key=lambda r: (
+                    _has_upload(r) or r._storage_ongoing or r.uid not in upload_uids
+                ),
+            )
             with transaction.atomic(using=using):
-                for record in artifacts:
-                    if getattr(record, "_local_filepath", None) is not None and getattr(
-                        record, "_to_store", False
-                    ):
+                for record in copies_first:
+                    if _has_upload(record):
                         record._reserve(using=using)
                         # `_reserve()` counts the block above as the caller's transaction
                         record._is_reserved_in_transaction = in_transaction
@@ -512,9 +526,9 @@ def store_artifacts(
                 break
             artifact.__dict__.pop("_check_run", None)
     finally:
-        finished_artifacts = [
-            artifact for artifact in artifacts if not artifact._storage_ongoing
-        ]
+        # two objects in `artifacts` can stand for the same row
+        unfinished_uids = {a.uid for a in artifacts if a._storage_ongoing}
+        finished_artifacts = [a for a in artifacts if a.uid not in unfinished_uids]
         try:
             for artifact in artifacts:
                 artifact._abort_upload(using=using)
@@ -536,16 +550,10 @@ def prepare_error_message(
     saved_records: str,
 ) -> str:
     # undoing a pending row clears its token or its pk
-    unfinished_artifacts = {
-        artifact.uid: artifact
+    unfinished_artifacts = [
+        artifact
         for artifact in artifacts
         if artifact._storage_ongoing and artifact.pk is not None
-    }
-    # two objects in `artifacts` can stand for the same row
-    finished_artifacts = [
-        artifact
-        for artifact in finished_artifacts
-        if artifact.uid not in unfinished_artifacts
     ]
     error_message = saved_records
     if finished_artifacts:
@@ -557,7 +565,7 @@ def prepare_error_message(
         error_message += (
             "These artifacts did not finish saving and may be marked as incomplete:\n"
         )
-        error_message += _list_artifacts(unfinished_artifacts.values())
+        error_message += _list_artifacts(unfinished_artifacts)
     return f"{error_message}{ROLLBACK_NOTE}\n{exception}"
 
 
