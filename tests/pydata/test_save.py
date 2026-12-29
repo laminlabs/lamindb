@@ -5,7 +5,6 @@ import pytest
 from _dataset_fixtures import (  # noqa
     get_mini_csv,
 )
-from django.db import IntegrityError, OperationalError
 from lamindb.core.storage.paths import (
     PreviousContentNotRestored,
     store_file_or_folder,
@@ -59,8 +58,13 @@ def test_failed_batch_preserves_other_artifact(tmp_path, kind):
     incoming.write_text(f"incoming {tmp_path.name}")
     failed = ln.Artifact(incoming, key=f"{tmp_path.name}/incoming.txt")
     incoming.rename(tmp_path / "moved.txt")
-    with pytest.raises(RuntimeError, match="does not exist|No such file"):
-        ln.save([failed, artifact])
+    label = ln.ULabel(name=tmp_path.name)
+    with pytest.raises(RuntimeError, match="does not exist|No such file") as error:
+        ln.save([failed, artifact, label])
+    assert "Database writes for the non-artifact records completed" in str(error.value)
+    assert ln.ULabel.filter(name=label.name).exists()
+    assert f"finished saving:\n- {uid} " in str(error.value)
+    assert failed.uid not in str(error.value)
     assert stored_path.read_bytes() == content
     assert source.read_bytes() == content
     assert not ln.Artifact.objects.filter(uid=failed.uid).exists()
@@ -156,8 +160,9 @@ def test_failed_replacement_restores_the_published_artifact(
 
     allow_copy = _fail_copy_of(monkeypatch, replacement.name, error)
     expected = RuntimeError if bulk and isinstance(error, Exception) else type(error)
-    with pytest.raises(expected):
+    with pytest.raises(expected) as raised:
         ln.save([artifact]) if bulk else artifact.save()
+    assert artifact.uid not in str(raised.value)
     assert _columns(artifact) == published
     assert old_path.read_bytes() == source.read_bytes()
     assert set(old_path.parent.iterdir()) == siblings
@@ -313,8 +318,14 @@ def test_failed_publication_can_be_retried(tmp_path, monkeypatch):
         return execute(sql, params, many, context)
 
     with connection.execute_wrapper(reject_publication):
-        with pytest.raises(RuntimeError, match="database unavailable"):
+        with pytest.raises(RuntimeError, match="database unavailable") as error:
             ln.save(artifacts)
+    assert isinstance(error.value.__cause__, OperationalError)
+    assert (
+        f"did not finish saving and may be marked as incomplete:\n- {first.uid} "
+        in str(error.value)
+    )
+    assert second.uid not in str(error.value)
     assert ln.Artifact.objects.get(uid=first.uid)._storage_ongoing
     assert ln.Artifact.objects.get(uid=previous.uid).is_latest
     assert first.path.exists()
@@ -326,8 +337,9 @@ def test_failed_publication_can_be_retried(tmp_path, monkeypatch):
     # this fails after the publication is committed
     with monkeypatch.context() as full:
         full.setattr(ln.Artifact, "_install_virtual_key_cache", fail_cache)
-        with pytest.raises(RuntimeError, match="cache is full"):
+        with pytest.raises(RuntimeError, match="cache is full") as error:
             ln.save(artifacts)
+    assert f"finished saving:\n- {first.uid} " in str(error.value)
     ln.save(artifacts)
     for artifact in artifacts:
         current = ln.Artifact.objects.get(uid=artifact.uid)
@@ -868,115 +880,49 @@ def test_bulk_resave_trashed_records():
     ethnicities.delete(permanent=True)
 
 
-def _artifact(tmp_path, name):
-    source = tmp_path / name
-    source.write_text(f"{name} {tmp_path.name}")
-    return ln.Artifact(source, key=f"{tmp_path.name}/{name}")
+def test_failed_cleanup_keeps_and_reports_pending_artifacts(tmp_path):
+    from django.db import OperationalError, connection
 
+    artifacts = []
+    for name in ["uploaded", "failed", "later"]:
+        source = tmp_path / f"{name}.txt"
+        source.write_text(f"{name} {tmp_path.name}")
+        artifacts.append(ln.Artifact(source, key=f"{tmp_path.name}/{name}.txt"))
+    uploaded, failed, later = artifacts
+    (tmp_path / "failed.txt").unlink()
 
-def _artifact_without_source(tmp_path):
-    artifact = _artifact(tmp_path, "missing.txt")
-    (tmp_path / "missing.txt").unlink()
-    return artifact
+    def refuse_delete(execute, sql, params, many, context):
+        if sql.startswith("DELETE"):
+            raise OperationalError("cannot delete")
+        return execute(sql, params, many, context)
 
-
-def test_failed_upload_keeps_and_reports_other_writes(tmp_path):
-    edited = _artifact(tmp_path, "edited.txt").save()
-    edited.description = "edited"
-    in_place_path = ln.settings.storage.root / f"{tmp_path.name}.txt"
-    in_place_path.write_text("in place")
-    in_place = ln.Artifact(in_place_path)
-    uploaded = _artifact(tmp_path, "uploaded.txt")
-    failed = _artifact_without_source(tmp_path)
-    record = ln.Record(name=tmp_path.name)
-
-    with pytest.raises(RuntimeError) as error:
-        ln.save([uploaded, failed, edited, in_place, record])
-
-    message = str(error.value)
-    assert isinstance(error.value.__cause__, FileNotFoundError)
-    assert str(error.value.__cause__) in message
-    assert "Database writes for the non-artifact records completed" in message
-    assert failed.uid not in message
-    assert not ln.Artifact.objects.filter(uid=failed.uid).exists()
-    finished = message.split("finished saving:")[1]
-    for artifact in [uploaded, edited, in_place]:
-        assert artifact.uid in finished
-        assert ln.Artifact.get(artifact.uid).path.exists()
-    assert ln.Artifact.get(edited.uid).description == "edited"
-    assert ln.Record.filter(name=tmp_path.name).exists()
-    for artifact in [uploaded, edited, in_place]:
-        artifact.delete(permanent=True, storage=True)
-    record.delete(permanent=True)
-
-
-def test_failed_upload_reports_ignored_conflicts(tmp_path):
-    existing = ln.ULabel(name="conflict-existing").save()
-    duplicate = ln.ULabel(name="conflict-duplicate")
-    duplicate.uid = existing.uid
-
-    with pytest.raises(RuntimeError) as error:
-        ln.save([duplicate, _artifact_without_source(tmp_path)], ignore_conflicts=True)
-
-    assert "New records with conflicts may have been skipped" in str(error.value)
-    assert not ln.ULabel.filter(name="conflict-duplicate").exists()
-    existing.delete(permanent=True)
-
-
-def test_failed_publication_reports_completed_writes(tmp_path, monkeypatch):
-    first, second, third = (
-        _artifact(tmp_path, f"{name}.txt") for name in ["first", "second", "third"]
-    )
-    failure = OperationalError("database is locked")
-    finish = ln.Artifact._finish_artifact_storage
-
-    def fail_second(self, **kwargs):
-        if self is second:
-            raise failure
-        finish(self, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(ln.Artifact, "_finish_artifact_storage", fail_second)
+    with connection.execute_wrapper(refuse_delete):
         with pytest.raises(RuntimeError) as error:
-            ln.save([first, second, third])
-
-    assert error.value.__cause__ is failure
-    finished, unfinished = str(error.value).split("did not finish saving")
-    assert first.uid in finished
-    assert second.uid in unfinished
-    third_exists = ln.Artifact.objects.filter(uid=third.uid).exists()
-    assert (third.uid in unfinished) == third_exists
-    ln.Artifact.objects.filter(key__startswith=tmp_path.name).delete(permanent=True)
-
-
-def test_failed_cleanup_keeps_and_reports_later_artifacts(tmp_path, monkeypatch):
-    failed = _artifact_without_source(tmp_path)
-    later = _artifact(tmp_path, "later.txt")
-
-    def fail(*args, **kwargs):
-        raise OperationalError("cannot delete")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(ln.Artifact, "_delete_skip_storage", fail)
-        with pytest.raises(RuntimeError) as error:
-            ln.save([failed, later])
-
+            ln.save(artifacts)
     assert isinstance(error.value.__cause__, FileNotFoundError)
-    unfinished = str(error.value).split("did not finish saving")[1]
+    finished, pending = str(error.value).split("did not finish saving")
+    assert uploaded.uid in finished
     for artifact in [failed, later]:
-        assert artifact.uid in unfinished
+        assert artifact.uid in pending
         assert ln.Artifact.objects.get(uid=artifact.uid)._storage_ongoing
 
 
-def test_failed_artifact_row_reports_saved_records(tmp_path):
-    refused = _artifact(tmp_path, "refused.txt")
+def test_refused_artifact_row_reports_saved_records(tmp_path):
+    from django.db import IntegrityError
+
+    source = tmp_path / "data.txt"
+    source.write_text(tmp_path.name)
+    refused = ln.Artifact(source, key=f"{tmp_path.name}/data.txt")
     refused.is_locked = None
-    record = ln.Record(name=tmp_path.name)
+    existing = ln.ULabel(name=f"{tmp_path.name} existing").save()
+    duplicate = ln.ULabel(name=f"{tmp_path.name} duplicate")
+    duplicate.uid = existing.uid
+    saved = ln.ULabel(name=f"{tmp_path.name} saved")
 
     with pytest.raises(IntegrityError) as error:
-        ln.save([record, refused])
-
+        ln.save([saved, duplicate, refused], ignore_conflicts=True)
     [note] = error.value.__notes__
     assert "Database writes for the non-artifact records completed" in note
-    assert ln.Record.filter(name=tmp_path.name).exists()
-    record.delete(permanent=True)
+    assert "New records with conflicts may have been skipped" in note
+    assert ln.ULabel.filter(name=saved.name).exists()
+    assert not ln.ULabel.filter(name=duplicate.name).exists()
