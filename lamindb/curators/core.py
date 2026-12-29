@@ -408,7 +408,8 @@ def _resolve_record_categorical_from_sheet_export(
     - Returns `None` for dataframes without source rows, so normal name lookup
       resolves their values. Values that the source rows do not link to, such as a
       value edited after the export, are resolved the same way. So are the values of
-      rows whose uid is missing or matches no record.
+      rows whose uid is missing or matches no record. If other rows link to a
+      different record with that value, validation fails.
     - Does not keep a link whose row no longer holds the value, if the dataframe
       carries row uids.
 
@@ -2488,6 +2489,10 @@ class CatVector:
             _resolve_record_categorical_from_sheet_export(self, str_values)
             or ([], [], str_values)
         )
+        linked_records: dict[str, set[SQLRecord]] = {}
+        for record in all_records:
+            value = getattr(record, self._field_name)
+            linked_records.setdefault(value, set()).add(record)
 
         # get all field specs for union types
         if self.feature:
@@ -2639,8 +2644,18 @@ class CatVector:
                 validated_values = existing_and_public_values
                 records = existing_and_public_records
 
+            for record in records:
+                value = getattr(record, field_name)
+                if value not in linked_records:
+                    all_records.append(record)
+                elif linked_records[value] != {record}:
+                    raise ValidationError(
+                        f"Ambiguous match for {registry.__name__} {value!r}: a row "
+                        "without a known uid matches a different record than the other "
+                        f"rows link to. For feature {self.feature.name!r}, pass the "
+                        "intended record object instead of a string."
+                    )
             all_validated.extend(validated_values)
-            all_records.extend(records)
             remaining_values = non_validated_values
 
         self.records = all_records

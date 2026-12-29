@@ -562,16 +562,21 @@ def test_dataframe_values_ignore_matching_index_in_record_frames(plates, rows):
 
 
 def test_edited_export_links_supplied_values(plates):
+    from django.db import transaction
+
     left, _, kits = plates
     kit_type = kits["kit-a"].type
     kits["kit-c"].name = "kit-a"
     kits["kit-c"].save()
-    kits["buffer"] = ln.Record(name="buffer", type=kit_type).save()
+    subtype = ln.Record(name="Additive", is_type=True, type=kit_type).save()
+    kits["buffer"] = ln.Record(name="buffer", type=subtype).save()
+    kits["Additive"] = subtype
     kits["unnamed"] = ln.Record(type=kit_type).save()
     additives = ln.Feature(name="plate_additives", dtype=list[kit_type]).save()
     reagent = left.schema.members.get(name="plate_reagent")
     schema = ln.Schema([reagent, additives]).save()
     source = ln.Record(name="Unindexed", is_type=True, schema=schema).save()
+    imported = ln.Record(name="Imported", is_type=True, schema=schema).save()
     rows = [
         ln.Record(
             type=source,
@@ -580,14 +585,19 @@ def test_edited_export_links_supplied_values(plates):
         for kit, additive in [("kit-a", "unnamed"), ("kit-c", "buffer")]
     ]
 
-    def linked_kits(reagents, uid_dtype):
+    def edited_export(reagents, additives):
         df = source.to_dataframe().sort_index()
-        df = df.astype({"__lamindb_record_uid__": uid_dtype})
         df["plate_reagent"] = pd.Categorical(reagents)
-        df["plate_additives"] = [None, ["buffer"]]
+        df["plate_additives"] = additives
         df.attrs["plate_additives"] = "list_of_categories"
+        return df
+
+    def linked_kits(reagents, uid_dtype):
+        df = edited_export(reagents, [None, ["buffer"]])
         artifact = ln.Artifact.from_dataframe(
-            df, key="edited.parquet", schema=schema
+            df.astype({"__lamindb_record_uid__": uid_dtype}),
+            key="edited.parquet",
+            schema=schema,
         ).save()
         uids = artifact.records.to_list("uid")
         artifact.delete(permanent=True)
@@ -605,9 +615,23 @@ def test_edited_export_links_supplied_values(plates):
         rows[0].save()
         with pytest.raises(ln.errors.ValidationError, match="Ambiguous match"):
             linked_kits(["kit-a", "kit-a"], int)
+
+        df = edited_export(["kit-b", "kit-b"], [["buffer"], ["buffer"]])
+        df["__lamindb_record_uid__"] = [None, rows[1].uid]
+        with transaction.atomic():
+            ln.Record.from_dataframe(df, type=imported).save()
+        links = ln.models.RecordRecord.filter(record__type=imported, feature=additives)
+        assert links.to_list("value_id") == [kits["buffer"].id] * 2
+
+        kits["other buffer"] = ln.Record(name="other buffer", type=kit_type).save()
+        kits["other buffer"].name = "buffer"
+        kits["other buffer"].save()
+        with pytest.raises(ln.errors.ValidationError, match="Ambiguous match"):
+            ln.Record.from_dataframe(df, type=imported).save()
     finally:
-        source.records.all().delete(permanent=True)
-        source.delete(permanent=True)
+        for sheet in [source, imported]:
+            sheet.records.all().delete(permanent=True)
+            sheet.delete(permanent=True)
         schema.delete(permanent=True)
         additives.delete(permanent=True)
 
