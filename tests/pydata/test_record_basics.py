@@ -1449,6 +1449,8 @@ def test_record_export_reads_current_records_when_queryset_is_reused():
         assert exported() == {"sample-1": "ref-1-edited", "sample-2": "ref-2"}
         first.delete(permanent=True)
         assert exported() == {"sample-2": "ref-2"}
+        records.delete(permanent=True)
+        assert sheet.to_dataframe().columns.tolist() == [reference.name]
     finally:
         ln.Record.filter(type=sheet).delete(permanent=True)
         sheet.delete(permanent=True)
