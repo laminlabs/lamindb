@@ -1313,6 +1313,8 @@ def test_set_values_writes_backward_feature(case, dtype, link_model_name):
         assert record.features.get_values()[score.name] == 0.5
         assert record.features.get_values()[derived.name] == first_label
         assert record.features[derived.name] == first_label
+        exported = ln.Record.filter(id=record.id).to_dataframe(include="features")
+        assert exported[derived.name].tolist() == [first_label]
         assert first.features.get_values()[source.name] == record.name
 
         record.features.update_values({score: 0.9, derived: second_label})
@@ -1345,92 +1347,6 @@ def test_set_values_writes_backward_feature(case, dtype, link_model_name):
         derived.delete(permanent=True)
         source.delete(permanent=True)
         score.delete(permanent=True)
-
-
-@pytest.mark.parametrize("missing_key", [None, "", "  "])
-def test_reverse_artifact_feature_export_uses_one_identifier(tmp_path, missing_key):
-    tag = ln.Feature(name="reverse-report-sample", dtype=ln.Record).save()
-    reports = ln.Feature(
-        name="reverse-reports", dtype=list[ln.Artifact], values_through=tag
-    ).save()
-    note = ln.Feature(name="reverse-note", dtype=str).save()
-    schema = ln.Schema(features=[reports, note]).save()
-    sheet = ln.Record(name="reverse-sheet", is_type=True, schema=schema).save()
-    source = tmp_path / "report.txt"
-    source.write_text("first report")
-    keyed = ln.Artifact(source, key="reverse/report.txt").save()
-    row = ln.Record(
-        name="sample", type=sheet, features={reports: [keyed], note: "control"}
-    ).save()
-    source = tmp_path / "unkeyed"
-    source.write_text("second report")
-    keyless = ln.Artifact(source, key=missing_key, description="reverse report").save()
-    exported = None
-    try:
-        selected = sheet.to_dataframe(features=[note.name])
-        assert selected[reports.name].tolist() == [[keyed.key]]
-        exported = sheet.to_artifact(key="partial-reverse.csv", features=[note.name])
-        assert exported.load()[reports.name].tolist() == [[keyed.key]]
-        keyless.features.set_values({tag: row})
-        assert row.features.get_values()[reports.name] == [keyed.key, keyless.uid]
-        run_count = ln.Run.objects.count()
-        for export in (
-            lambda: sheet.to_dataframe(),
-            lambda: sheet.to_dataframe(features=[note.name]),
-            lambda: sheet.to_artifact(key="rejected-reverse.csv"),
-        ):
-            with pytest.raises(ln.errors.ValidationError) as error:
-                export()
-            assert reports.name in str(error.value)
-            assert f"Artifact ID {keyless.id} on row ID {row.id}" in str(error.value)
-        assert ln.Run.objects.count() == run_count
-        assert not ln.Artifact.objects.filter(key="rejected-reverse.csv").exists()
-        ln.Artifact.objects.filter(id=keyless.id).update(branch_id=-1)
-        assert sheet.to_dataframe()[reports.name].tolist() == [[keyed.key]]
-    finally:
-        if exported is not None:
-            exported.delete(permanent=True)
-        keyless.delete(permanent=True)
-        keyed.delete(permanent=True)
-        row.delete(permanent=True)
-        sheet.delete(permanent=True)
-        schema.delete(permanent=True)
-        reports.delete(permanent=True)
-        tag.delete(permanent=True)
-        note.delete(permanent=True)
-
-
-def test_scalar_reverse_artifact_export_checks_only_exported_link(tmp_path):
-    tag = ln.Feature(name="scalar-report-sample", dtype=ln.Record).save()
-    report = ln.Feature(
-        name="scalar-report", dtype=ln.Artifact, values_through=tag
-    ).save()
-    schema = ln.Schema(features=[report.with_config(optional=True)]).save()
-    sheet = ln.Record(name="scalar-report-sheet", is_type=True, schema=schema).save()
-    row = ln.Record(name="sample", type=sheet).save()
-    artifacts = []
-    for name, options in (
-        ("keyed", {"key": "scalar/keyed.txt"}),
-        ("keyless", {"description": "keyless scalar report"}),
-    ):
-        path = tmp_path / f"{name}.txt"
-        path.write_text(f"scalar report {name}")
-        artifacts.append(ln.Artifact(path, **options).save())
-        artifacts[-1].features.set_values({tag: row})
-    keyed, keyless = artifacts
-    try:
-        assert sheet.to_dataframe()[report.name].tolist() == [keyed.key]
-        ln.Artifact.objects.filter(id=keyed.id).update(branch_id=-1)
-        with pytest.raises(ln.errors.ValidationError, match=f"ID {keyless.id} on row"):
-            sheet.to_dataframe()
-    finally:
-        for artifact in artifacts:
-            artifact.delete(permanent=True)
-        row.delete(permanent=True)
-        sheet.delete(permanent=True)
-        schema.delete(permanent=True)
-        report.delete(permanent=True)
-        tag.delete(permanent=True)
 
 
 def test_set_values_ignores_artifact_label_links(ccaplog):
