@@ -296,6 +296,57 @@ def test_polars_list_registry_validation(as_frame):
     curator.validate()
 
 
+@pytest.mark.parametrize("inner_dtype", [pl.String, pl.Categorical])
+def test_polars_distinct_registry_lists_keep_their_shape(as_frame, inner_dtype):
+    ln.ULabel(name="polars distinct a").save()
+    ln.ULabel(name="polars distinct b").save()
+    schema = make_schema(
+        [
+            ("pl_list_a", list[ln.ULabel], {"nullable": True}),
+            ("pl_list_b", list[ln.ULabel], {"nullable": True}),
+            ("pl_scalar", ln.ULabel, {}),
+        ]
+    )
+    frame = pl.DataFrame(
+        {
+            "pl_list_a": pl.Series(
+                [["polars distinct a"], ["polars distinct a"], [], None],
+                dtype=pl.List(inner_dtype),
+            ),
+            "pl_list_b": pl.Series(
+                [["polars distinct b", "polars distinct a"], [], [], None],
+                dtype=pl.List(inner_dtype),
+            ),
+            "pl_scalar": ["polars distinct a", "polars distinct b"] * 2,
+        }
+    )
+    curator = ln.curators.DataFrameCurator(as_frame(frame), schema)
+    curator.validate()
+    values = curator.cat._get_unique_values()
+
+    def as_tuples(series):
+        return {None if item is None else tuple(item) for item in series}
+
+    assert as_tuples(values["pl_list_a"]) == {("polars distinct a",), (), None}
+    assert as_tuples(values["pl_list_b"]) == {
+        ("polars distinct b", "polars distinct a"),
+        (),
+        None,
+    }
+    assert set(values["pl_scalar"]) == {"polars distinct a", "polars distinct b"}
+
+
+def test_polars_sorted_list_registry_validation(as_frame):
+    ln.ULabel(name="polars list a").save()
+    ln.ULabel(name="polars list b").save()
+    name = "pl_sorted_registry_list"
+    schema = make_schema([(name, list[ln.ULabel], {})], sorted_by=[name])
+    frame = pl.DataFrame({name: [["polars list a"], ["polars list b"]]})
+    ln.curators.DataFrameCurator(as_frame(frame), schema).validate()
+    with pytest.raises(ValidationError, match="not sorted"):
+        ln.curators.DataFrameCurator(as_frame(frame.reverse()), schema).validate()
+
+
 def test_polars_standardize(as_frame):
     schema = make_schema(
         [
@@ -625,6 +676,946 @@ def test_polars_schema_coerce_with_check_columns(as_frame):
     curator.validate()
     assert curator.dataset.collect_schema()["pl_cast_int"] == pl.Int64
     assert curator.dataset.collect_schema()["pl_no_cast_str"] == pl.String
+
+
+def test_lazyframe_validation_reads_source_once():
+    ln.ULabel(name="polars single query label").save()
+    schema = make_schema(
+        [
+            ("pl_once_id", str, {"unique": True, "regex": "ID-\\d"}),
+            ("pl_once_value", float, {"min_value": 0}),
+            ("pl_once_count", int, {"coerce": True, "nullable": False}),
+            ("pl_once_label", ln.ULabel, {}),
+        ],
+        sorted_by=["pl_once_id"],
+    )
+    reads = []
+
+    def source(frame):
+        reads.append(len(frame))
+        return frame
+
+    lazy = pl.LazyFrame(
+        {
+            "pl_once_id": ["ID-1", "ID-2"],
+            "pl_once_value": [0.5, None],
+            "pl_once_count": [1.0, 2.0],
+            "pl_once_label": ["polars single query label"] * 2,
+        }
+    ).map_batches(source)
+    curator = ln.curators.DataFrameCurator(lazy, schema)
+    curator.validate()
+    assert reads == [2]
+    assert curator.dataset.collect_schema()["pl_once_count"] == pl.Int64
+
+    reads.clear()
+    with pytest.raises(ValidationError, match="Dataframe is not sorted"):
+        ln.curators.DataFrameCurator(lazy.reverse(), schema).validate()
+    # The sort error needs no follow-up query.
+    assert reads == [2]
+
+    reads.clear()
+    duplicates = lazy.with_columns(pl.lit("ID-1").alias("pl_once_id"))
+    with pytest.raises(ValidationError, match="must be unique"):
+        ln.curators.DataFrameCurator(duplicates, schema).validate()
+    assert reads == [2]
+
+    reads.clear()
+    negative = lazy.with_columns(pl.col("pl_once_value") * -1)
+    with pytest.raises(ValidationError, match="min_value=0"):
+        ln.curators.DataFrameCurator(negative, schema).validate()
+    # Only the failed check is queried again. Pandera reads the source for the
+    # check and for its failure cases.
+    assert reads[0] == 2 and len(reads) <= 3
+
+
+@pytest.mark.parametrize(
+    "dtype,values,expected",
+    [
+        (int, ["1", "2"], [1, 2]),
+        (float, ["1.5", "2.5"], [1.5, 2.5]),
+        (
+            date,
+            [datetime(2024, 1, 1), datetime(2024, 1, 2)],
+            [date(2024, 1, 1), date(2024, 1, 2)],
+        ),
+    ],
+)
+def test_lazyframe_coercion_reads_source_once(dtype, values, expected):
+    schema = make_schema(
+        [("pl_once_coerce", dtype, {"coerce": True})],
+        sorted_by=["pl_once_coerce"],
+    )
+    reads = []
+
+    def source(frame):
+        reads.append(len(frame))
+        return frame
+
+    curator = ln.curators.DataFrameCurator(
+        pl.LazyFrame({"pl_once_coerce": values}).map_batches(source), schema
+    )
+    curator.validate()
+    assert reads == [2]
+    assert curator.dataset.collect()["pl_once_coerce"].to_list() == expected
+
+
+def test_lazyframe_list_sort_key_reads_source_once():
+    schema = make_schema(
+        [("pl_once_list", list[int], {}), ("pl_once_rank", int, {})],
+        sorted_by=["pl_once_list", "pl_once_rank"],
+    )
+    reads = []
+
+    def source(frame):
+        reads.append(len(frame))
+        return frame
+
+    lazy = pl.LazyFrame(
+        {
+            "pl_once_list": [[1], [1], [1, None], [2], None],
+            "pl_once_rank": [1, 2, 0, 0, 0],
+        }
+    ).map_batches(source)
+    ln.curators.DataFrameCurator(lazy, schema).validate()
+    assert reads == [5]
+
+    reads.clear()
+    with pytest.raises(ValidationError, match="Dataframe is not sorted"):
+        ln.curators.DataFrameCurator(lazy.reverse(), schema).validate()
+    assert reads == [5]
+
+
+@pytest.mark.parametrize("rule", ["unique", "sorted_by"])
+def test_missing_optional_dataframe_rule_column(as_frame, rule):
+    feature = ln.Feature(name="pl_missing_rule", dtype=int).save()
+    schema = ln.Schema(features=[feature], **{rule: [feature.name]}).save()
+    schema.optionals.add(feature)
+    frame = as_frame(pl.DataFrame({"other": [1]}))
+    with pytest.raises(ValidationError, match="Missing dataframe rule columns"):
+        ln.curators.DataFrameCurator(frame, schema).validate()
+
+
+def test_lazyframe_query_error_is_not_reported_as_sort_error(monkeypatch):
+    from lamindb.curators import core
+
+    schema = make_schema([("pl_query_error", int, {})], sorted_by=["pl_query_error"])
+    curator = ln.curators.DataFrameCurator(
+        pl.LazyFrame({"pl_query_error": [1, 2]}), schema
+    )
+
+    def fail_collect(query):
+        raise pl.exceptions.ComputeError("source read failed")
+
+    monkeypatch.setattr(core, "_polars_collect_streaming", fail_collect)
+    with pytest.raises(pl.exceptions.ComputeError, match="source read failed"):
+        curator.validate()
+
+
+def test_lazyframe_invalid_cast_with_sort_reports_coercion():
+    schema = make_schema(
+        [("pl_bad_cast_sorted", int, {"coerce": True})],
+        sorted_by=["pl_bad_cast_sorted"],
+    )
+    with pytest.raises(ValidationError, match="coerce|coerc"):
+        ln.curators.DataFrameCurator(
+            pl.LazyFrame({"pl_bad_cast_sorted": ["not a number"]}), schema
+        ).validate()
+
+
+def test_lazyframe_failure_reports_only_failed_check():
+    schema = make_schema([("pl_target_check", int, {"min_value": 0, "max_value": 10})])
+    curator = ln.curators.DataFrameCurator(
+        pl.LazyFrame({"pl_target_check": [-1]}), schema
+    )
+    column = curator._atomic_curator._pandera_schema.columns["pl_target_check"]
+
+    def unexpected_check(data):
+        pytest.fail("A passing check must not run again when reporting a failure")
+
+    column.checks[1] = pa.Check(unexpected_check, error="max_value=10")
+    with pytest.raises(ValidationError, match="min_value=0"):
+        curator.validate()
+
+
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize(
+    "values,dtype",
+    [
+        ([], pl.List(pl.Int64)),
+        ([[], [1], [1, None], None], pl.List(pl.Int64)),
+        ([[], [[1]], [[1], [2]], None], pl.List(pl.List(pl.Int64))),
+        (
+            [{"x": 1, "items": []}, {"x": 1, "items": [None]}, None],
+            pl.Struct({"x": pl.Int64, "items": pl.List(pl.Int64)}),
+        ),
+    ],
+)
+def test_lazyframe_list_sort_expression_matches_existing(values, dtype, descending):
+    from lamindb.curators.core import (
+        _polars_collect_streaming,
+        _polars_compare_values,
+        _polars_sorted_check,
+    )
+
+    frame = pl.DataFrame({"value": pl.Series(values, dtype=dtype)}).lazy()
+    value = pl.col("value")
+    difference = _polars_compare_values(value.shift(1), value, dtype, not descending)
+    combined = frame.select(
+        (
+            pl.when(pl.int_range(0, pl.len()) == 0).then(0).otherwise(difference) <= 0
+        ).all()
+    )
+    expected = (
+        _polars_sorted_check(frame, [("value", not descending)], "ieee")
+        .collect()
+        .item()
+    )
+    assert _polars_collect_streaming(combined).item() == expected
+
+
+def test_polars_column_rules(as_frame):
+    schema = make_schema(
+        [
+            ("pl_rule_id", str, {"unique": True}),
+            ("pl_rule_group", str, {"nullable": True}),
+            ("pl_rule_rank", int, {}),
+        ],
+        unique=["pl_rule_group", "pl_rule_rank"],
+        sorted_by=["pl_rule_group", ("pl_rule_rank", False)],
+    )
+    df = pl.DataFrame(
+        {
+            "pl_rule_id": [None, "ID-2", "ID-3", "ID-4"],
+            "pl_rule_group": ["a", "a", "b", "b"],
+            "pl_rule_rank": [2, 1, 2, 1],
+        }
+    )
+    curator = ln.curators.DataFrameCurator(as_frame(df), schema)
+    curator.validate()
+    assert isinstance(curator.dataset, type(as_frame(df)))
+    artifact = curator.save_artifact(
+        key=f"polars/rules-{type(curator.dataset).__name__}.parquet",
+    )
+    artifact.delete(permanent=True)
+
+    invalid_cases = [
+        (
+            df.with_columns(pl.Series("pl_rule_id", ["ID-1", "ID-1", None, "ID-4"])),
+            r"\['pl_rule_id'\] must be unique",
+        ),
+        (
+            df.with_columns(pl.Series("pl_rule_id", [None, "ID-2", None, "ID-4"])),
+            r"\['pl_rule_id'\] must be unique",
+        ),
+        (
+            df.with_columns(pl.Series("pl_rule_rank", [2, 2, 2, 1])),
+            r"\['pl_rule_group', 'pl_rule_rank'\] must be unique",
+        ),
+        (
+            df.with_columns(
+                pl.Series("pl_rule_group", ["a", "a", None, None]),
+                pl.Series("pl_rule_rank", [2, 1, 2, 2]),
+            ),
+            r"\['pl_rule_group', 'pl_rule_rank'\] must be unique",
+        ),
+        (df.with_columns(pl.Series("pl_rule_rank", [1, 2, 2, 1])), "not sorted"),
+    ]
+    for invalid, match in invalid_cases:
+        with pytest.raises(ValidationError, match=match):
+            ln.curators.DataFrameCurator(as_frame(invalid), schema).validate()
+
+
+def test_polars_rule_column_names_are_literal(as_frame):
+    schema = make_schema(
+        [
+            ("^literal_rule$", int, {"min_value": 2, "unique": True}),
+            ("literal_rule", int, {}),
+        ],
+        sorted_by=["^literal_rule$"],
+    )
+    valid = pl.DataFrame({"^literal_rule$": [2, 3], "literal_rule": [0, 0]})
+    ln.curators.DataFrameCurator(as_frame(valid), schema).validate()
+    invalid_cases = [
+        pl.DataFrame({"^literal_rule$": [2, 2], "literal_rule": [2, 3]}),
+        pl.DataFrame({"^literal_rule$": [3, 2], "literal_rule": [2, 3]}),
+        pl.DataFrame({"^literal_rule$": [1, 3], "literal_rule": [2, 3]}),
+    ]
+    for frame in invalid_cases:
+        with pytest.raises(ValidationError):
+            ln.curators.DataFrameCurator(as_frame(frame), schema).validate()
+
+
+def test_polars_categorical_rule_column_name_is_literal(as_frame):
+    label = bt.CellType(name="literal canonical", synonyms="literal synonym").save()
+    schema = make_schema(
+        [("^literal_cat$", bt.CellType, {"unique": True}), ("literal_cat", str, {})]
+    )
+    curator = ln.curators.DataFrameCurator(
+        as_frame(
+            pl.DataFrame(
+                {"^literal_cat$": ["literal synonym"], "literal_cat": ["unrelated"]}
+            )
+        ),
+        schema,
+    )
+    with pytest.raises(ValidationError):
+        curator.validate()
+    curator.cat.standardize("^literal_cat$")
+    assert eager(curator.dataset)["^literal_cat$"].to_list() == [label.name]
+    assert eager(curator.dataset)["literal_cat"].to_list() == ["unrelated"]
+    curator.validate()
+
+
+@pytest.mark.parametrize("list_field", [False, True])
+def test_polars_rule_struct_field_names_are_literal(as_frame, list_field):
+    name = f"pl_literal_struct_{list_field}"
+    schema = make_schema([(name, dict, {})], sorted_by=[name])
+    item_type = pl.List(pl.Int64) if list_field else pl.Int64
+    dtype = pl.Struct({"^x$": item_type, "x": item_type})
+    first, second = ([1], [2]) if list_field else (1, 2)
+    frame = pl.DataFrame(
+        {
+            name: pl.Series(
+                [{"^x$": first, "x": second}, {"^x$": second, "x": first}],
+                dtype=dtype,
+            )
+        }
+    )
+    ln.curators.DataFrameCurator(as_frame(frame), schema).validate()
+    with pytest.raises(ValidationError, match="not sorted"):
+        ln.curators.DataFrameCurator(as_frame(frame.reverse()), schema).validate()
+
+
+def test_polars_unique_struct_field_names_are_literal(as_frame):
+    name = "pl_literal_unique_struct"
+    schema = make_schema([(name, dict, {"unique": True})])
+    dtype = pl.Struct({"^x$": pl.Float64, "x": pl.Float64})
+    frame = pl.DataFrame(
+        {
+            name: pl.Series(
+                [{"^x$": None, "x": 1.0}, {"^x$": float("nan"), "x": 1.0}],
+                dtype=dtype,
+            )
+        }
+    )
+    ln.curators.DataFrameCurator(as_frame(frame), schema).validate()
+
+
+@pytest.mark.parametrize(
+    "feature_dtype,polars_dtype,values",
+    [
+        (float, pl.Float64, [None, float("nan")]),
+        (list[float], pl.List(pl.Float64), [[None], [float("nan")]]),
+    ],
+)
+def test_polars_unique_distinguishes_nan_from_null(
+    as_frame, feature_dtype, polars_dtype, values
+):
+    feature = ln.Feature(
+        name=f"pl_unique_missing_{polars_dtype}",
+        dtype=feature_dtype,
+        nullable=True,
+        unique=True,
+    ).save()
+    schema = ln.Schema([feature]).save()
+    frame = pl.DataFrame({feature.name: pl.Series(values, dtype=polars_dtype)})
+    ln.curators.DataFrameCurator(as_frame(frame), schema).validate()
+
+
+@pytest.mark.parametrize("backend", ["pandas", "polars", "lazyframe"])
+def test_sorted_categories_use_value_order_rules(backend):
+    import pandas as pd
+    from lamindb.curators.core import _is_sorted
+
+    if backend == "pandas":
+        frame = pd.DataFrame(
+            {"x": pd.Categorical(["a", "b"], categories=["b", "a"], ordered=True)}
+        )
+    else:
+        frame = pl.DataFrame({"x": pl.Series(["a", "b"], dtype=pl.Enum(["b", "a"]))})
+        if backend == "lazyframe":
+            frame = frame.lazy()
+    assert _is_sorted(frame, [("x", True)], backend != "pandas")
+    assert not _is_sorted(frame, [("x", False)], backend != "pandas")
+
+
+@pytest.mark.parametrize("backend", ["pandas", "pandas-arrow", "polars", "lazyframe"])
+@pytest.mark.parametrize(
+    "rows, expected",
+    [
+        ([], True),
+        ([(1.0, 1)], True),
+        ([(1.0, 2), (1.0, 2), (1.0, 1), (2.0, 3), (float("nan"), 2), (None, 1)], True),
+        ([(1.0, 1), (1.0, 2)], False),
+        ([(2.0, 3), (1.0, 2)], False),
+        ([(None, 2), (1.0, 1)], False),
+        ([(float("nan"), 1), (2.0, 1)], False),
+        # NumPy NaN is missing and written as null; Arrow keeps NaN as a value.
+        ([(None, 2), (float("nan"), 1)], "pandas"),
+    ],
+)
+def test_sort_order_adjacent_rows(backend, rows, expected):
+    import pandas as pd
+    import pyarrow as pa
+    from lamindb.curators.core import _is_sorted
+
+    if isinstance(expected, str):
+        expected = backend == expected
+    if backend == "pandas":
+        frame = pd.DataFrame(rows, columns=["a", "b"], index=[0] * len(rows))
+    elif backend == "pandas-arrow":
+        a = pa.array([row[0] for row in rows], type=pa.float64(), from_pandas=False)
+        frame = pd.DataFrame(
+            {
+                "a": pd.Series(a, dtype=pd.ArrowDtype(pa.float64())),
+                "b": [row[1] for row in rows],
+            }
+        )
+    else:
+        frame = pl.DataFrame(
+            rows, schema={"a": pl.Float64, "b": pl.Int64}, orient="row"
+        )
+        if backend == "lazyframe":
+            frame = frame.lazy()
+    assert (
+        _is_sorted(frame, [("a", True), ("b", False)], not backend.startswith("pandas"))
+        is expected
+    )
+
+
+@pytest.mark.parametrize(
+    "backend", ["pandas-arrow", "struct", "list", "polars", "lazyframe"]
+)
+@pytest.mark.parametrize("width", [32, 64])
+@pytest.mark.parametrize("descending", [False, True])
+def test_float_total_order_bit_patterns(backend, width, descending):
+    import numpy as np
+    import pandas as pd
+    import pyarrow as pa
+    from lamindb.curators.core import _is_sorted
+
+    if width == 32:
+        bits = [
+            0xFFC00001,
+            0xFFC00000,
+            0xFF800001,
+            0xFF800000,
+            0xBF800000,
+            0x80000000,
+            0,
+            0x3F800000,
+            0x7F800000,
+            0x7F800001,
+            0x7FC00000,
+            0x7FC00001,
+        ]
+        uint_dtype, float_dtype, arrow_dtype = np.uint32, np.float32, pa.float32()
+    else:
+        bits = [
+            0xFFF8000000000001,
+            0xFFF8000000000000,
+            0xFFF0000000000001,
+            0xFFF0000000000000,
+            0xBFF0000000000000,
+            0x8000000000000000,
+            0,
+            0x3FF0000000000000,
+            0x7FF0000000000000,
+            0x7FF0000000000001,
+            0x7FF8000000000000,
+            0x7FF8000000000001,
+        ]
+        uint_dtype, float_dtype, arrow_dtype = np.uint64, np.float64, pa.float64()
+    if descending:
+        bits.reverse()
+
+    def frame(patterns):
+        floats = np.array(patterns, dtype=uint_dtype).view(float_dtype)
+        values = pa.concat_arrays(
+            [pa.array(floats, from_pandas=False), pa.array([None], type=arrow_dtype)]
+        )
+        if backend == "struct":
+            values = pa.StructArray.from_arrays([values], names=["field"])
+        elif backend == "list":
+            offsets = pa.array(range(len(values) + 1), type=pa.int32())
+            values = pa.ListArray.from_arrays(offsets, values)
+        if backend in {"pandas-arrow", "struct", "list"}:
+            return pd.DataFrame(
+                {"x": pd.Series(values, dtype=pd.ArrowDtype(values.type))}
+            )
+        frame = pl.from_arrow(pa.table({"x": values}))
+        return frame.lazy() if backend == "lazyframe" else frame
+
+    is_polars = backend in {"polars", "lazyframe"}
+    assert _is_sorted(frame(bits), [("x", not descending)], is_polars)
+    for index in (0, 1, 5, 9, 10):
+        invalid = bits.copy()
+        invalid[index], invalid[index + 1] = invalid[index + 1], invalid[index]
+        assert not _is_sorted(frame(invalid), [("x", not descending)], is_polars)
+
+
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize("dtype", [float, object])
+def test_pandas_numpy_signed_zero_total_order(descending, dtype):
+    import pandas as pd
+    from lamindb.curators.core import _is_sorted
+
+    values = [0.0, -0.0] if descending else [-0.0, 0.0]
+    assert _is_sorted(
+        pd.DataFrame({"x": pd.Series(values, dtype=dtype)}),
+        [("x", not descending)],
+        False,
+    )
+    assert not _is_sorted(
+        pd.DataFrame({"x": pd.Series(values[::-1], dtype=dtype)}),
+        [("x", not descending)],
+        False,
+    )
+
+
+@pytest.mark.parametrize("backend", ["pandas", "polars", "lazyframe"])
+def test_sorted_categories_use_value_order(backend):
+    import pandas as pd
+    from lamindb.curators.core import _is_sorted
+
+    if backend == "pandas":
+        frame = pd.DataFrame(
+            {"c": pd.Categorical(["a", "b"], categories=["b", "a"], ordered=True)}
+        )
+    else:
+        frame = pl.DataFrame({"c": pl.Series(["a", "b"], dtype=pl.Enum(["b", "a"]))})
+        if backend == "lazyframe":
+            frame = frame.lazy()
+    assert _is_sorted(frame, [("c", True)], backend != "pandas")
+    assert not _is_sorted(frame, [("c", False)], backend != "pandas")
+
+
+@pytest.mark.parametrize("kind", ["large_list", "fixed_list", "list_view", "map"])
+def test_pandas_arrow_nested_float_total_order(kind):
+    import pandas as pd
+    import pyarrow as pa
+    from lamindb.curators.core import _is_sorted
+
+    if kind == "list_view" and not hasattr(pa, "list_view"):
+        pytest.skip("PyArrow does not provide list views")
+    if kind == "map":
+        dtype = pa.map_(pa.string(), pa.float64())
+        values = [[("a", -0.0)], [("a", 0.0)]]
+    else:
+        dtype = {
+            "large_list": lambda: pa.large_list(pa.float64()),
+            "fixed_list": lambda: pa.list_(pa.float64(), 1),
+            "list_view": lambda: pa.list_view(pa.float64()),
+        }[kind]()
+        values = [[-0.0], [0.0]]
+
+    def frame(items):
+        array = pa.array(items, type=dtype, from_pandas=False)
+        return pd.DataFrame({"x": pd.Series(array, dtype=pd.ArrowDtype(dtype))})
+
+    assert _is_sorted(frame(values), [("x", True)], False)
+    assert not _is_sorted(frame(values[::-1]), [("x", True)], False)
+
+
+def test_lazyframe_default_sorted_save_uses_native_sink(monkeypatch):
+    import pyarrow.parquet as pq
+
+    schema = make_schema([("lazy_sort_value", int, {})], sorted_by=["lazy_sort_value"])
+    curator = ln.curators.DataFrameCurator(
+        pl.DataFrame({"lazy_sort_value": [1, 2, 3]}).lazy(), schema
+    )
+    calls = []
+    sink = pl.LazyFrame.sink_parquet
+
+    def record_sink(self, path, **kwargs):
+        calls.append(path)
+        return sink(self, path, **kwargs)
+
+    def no_rewrite(*args, **kwargs):
+        raise AssertionError("Default save must not rewrite the Parquet file")
+
+    monkeypatch.setattr(pl.LazyFrame, "sink_parquet", record_sink)
+    monkeypatch.setattr(pq, "ParquetWriter", no_rewrite)
+    artifact = curator.save_artifact(key="polars/native-sorted.parquet")
+    assert len(calls) == 2
+    assert not pq.ParquetFile(artifact.path).metadata.row_group(0).sorting_columns
+    artifact.delete(permanent=True)
+
+
+def test_polars_struct_sort_by_leaves(as_frame):
+    schema = make_schema(
+        [
+            ("pl_sort_struct_group", str, {}),
+            ("pl_sort_struct", dict, {"nullable": True}),
+            ("pl_sort_struct_rank", int, {}),
+        ],
+        sorted_by=["pl_sort_struct_group", "pl_sort_struct", "pl_sort_struct_rank"],
+        sort_order="ieee",
+    )
+    dtype = pl.Struct({"x": pl.Int64, "n": pl.Struct({"y": pl.Int64})})
+
+    def frame(structs, ranks):
+        return pl.DataFrame(
+            {
+                "pl_sort_struct_group": ["a"] * len(ranks),
+                "pl_sort_struct": structs,
+                "pl_sort_struct_rank": ranks,
+            },
+            schema={
+                "pl_sort_struct_group": pl.String,
+                "pl_sort_struct": dtype,
+                "pl_sort_struct_rank": pl.Int64,
+            },
+        )
+
+    # Leaves x, n.y are compared with nulls last; ancestor nulls are null leaves.
+    df = frame(
+        [{"x": 1, "n": {"y": 2}}, {"x": 1, "n": None}, {"x": None, "n": {"y": 1}}],
+        [1, 1, 1],
+    )
+    curator = ln.curators.DataFrameCurator(as_frame(df), schema)
+    artifact = curator.save_artifact(
+        key=f"polars/struct-sort-{type(curator.dataset).__name__}.parquet",
+    )
+    artifact.delete(permanent=True)
+
+    invalid_cases = [
+        frame([{"x": 1, "n": None}, {"x": 1, "n": {"y": 2}}], [1, 1]),
+        frame([None, {"x": 1, "n": None}], [1, 1]),
+        # A null struct and an all-null struct tie on every leaf.
+        frame([{"x": None, "n": None}, None], [2, 1]),
+    ]
+    for invalid in invalid_cases:
+        with pytest.raises(ValidationError, match="not sorted"):
+            ln.curators.DataFrameCurator(as_frame(invalid), schema).validate()
+
+
+@pytest.mark.parametrize("descending", [False, True])
+def test_polars_list_sort(as_frame, descending, tmp_path):
+    import pyarrow.parquet as pq
+
+    schema = make_schema(
+        [
+            ("pl_sort_list", list[int], {"nullable": True}),
+            ("pl_sort_list_rank", int, {}),
+        ],
+        sorted_by=[("pl_sort_list", not descending), ("pl_sort_list_rank", False)],
+        sort_order="ieee",
+    )
+    prefix = [
+        ([], 9),
+        ([1], 9),
+        ([1, 2], 2),
+        ([1, 2], 1),
+        ([1, None], 9),
+        ([2, 0], 9),
+    ]
+    if descending:
+        prefix = [prefix[i] for i in [5, 2, 3, 4, 1, 0]]
+    rows = [*prefix, (None, 2), (None, 1)]
+    df = pl.DataFrame(
+        rows,
+        schema={"pl_sort_list": pl.List(pl.Int64), "pl_sort_list_rank": pl.Int64},
+        orient="row",
+    )
+    curator = ln.curators.DataFrameCurator(as_frame(df), schema)
+    curator.validate()
+    artifact = curator.save_artifact(
+        key=f"polars/list-sort-{descending}-{type(curator.dataset).__name__}.parquet"
+    )
+    assert not pq.ParquetFile(artifact.path).metadata.row_group(0).sorting_columns
+    assert pl.read_parquet(artifact.path).to_dicts() == df.to_dicts()
+    artifact.delete(permanent=True)
+
+    for bad_rows in [
+        [([1, None], 0), ([1, 2], 0)],
+        [([1, 2], 1), ([1, 2], 2)],
+        [(None, 0), ([1], 0)],
+    ]:
+        bad = pl.DataFrame(bad_rows, schema=df.schema, orient="row")
+        with pytest.raises(ValidationError, match="not sorted"):
+            ln.curators.DataFrameCurator(as_frame(bad), schema).validate()
+
+
+@pytest.mark.parametrize("descending", [False, True])
+def test_polars_list_inside_struct_sort(as_frame, descending, tmp_path):
+    import pyarrow.parquet as pq
+
+    schema = make_schema(
+        [("pl_list_struct", dict, {"nullable": True}), ("pl_list_rank", int, {})],
+        sorted_by=[("pl_list_struct", not descending), "pl_list_rank"],
+        sort_order="ieee",
+    )
+    dtype = pl.Struct(
+        {
+            "x": pl.Int64,
+            "nested": pl.Struct({"items": pl.List(pl.Int64), "tail": pl.Int64}),
+        }
+    )
+    df = pl.DataFrame(
+        {
+            "pl_list_struct": [
+                {"x": 0, "nested": {"items": [2], "tail": 7}},
+                {"x": 1, "nested": {"items": [1, 2], "tail": 0}},
+                {"x": 1, "nested": {"items": [1, 2], "tail": 1}},
+                {"x": 1, "nested": {"items": [1, None], "tail": 0}},
+                {"x": 1, "nested": {"items": None, "tail": 0}},
+                {"x": None, "nested": {"items": [1], "tail": 0}},
+                None,
+                {"x": None, "nested": None},
+            ],
+            "pl_list_rank": [0, 0, 0, 0, 0, 0, 1, 2],
+        },
+        schema={"pl_list_struct": dtype, "pl_list_rank": pl.Int64},
+    )
+    if descending:
+        df = df[[2, 1, 3, 4, 0, 5, 6, 7]]
+    curator = ln.curators.DataFrameCurator(as_frame(df), schema)
+    curator.validate()
+    artifact = curator.save_artifact(
+        key=f"polars/list-in-struct-{descending}-{type(curator.dataset).__name__}.parquet"
+    )
+    assert not pq.ParquetFile(artifact.path).metadata.row_group(0).sorting_columns
+    assert pl.read_parquet(artifact.path).to_dicts() == df.to_dicts()
+    artifact.delete(permanent=True)
+
+    invalid_rows = [2, 1, 0, 3, 4, 5, 6, 7] if descending else [0, 3, 1, 2, 4, 5, 6, 7]
+    invalid = df[invalid_rows]
+    with pytest.raises(ValidationError, match="not sorted"):
+        ln.curators.DataFrameCurator(as_frame(invalid), schema).validate()
+
+
+@pytest.mark.parametrize("backend", ["pandas", "polars", "lazyframe"])
+@pytest.mark.parametrize(
+    "rows, expected",
+    [
+        ([], True),
+        ([([], 1)], True),
+        ([(None, 1), (None, 2)], False),
+        ([([1.0, 3.0], 2), ([1.0, float("nan")], 2), ([1.0, None], 1)], True),
+        # Polars orders NaN before null; pandas lists treat NaN as missing.
+        ([([1.0, 3.0], 2), ([1.0, float("nan")], 1), ([1.0, None], 2)], "polars"),
+        ([([1.0, None], 1), ([1.0, 3.0], 1)], False),
+        ([([], 1), ([1.0], 1), ([1.0, 2.0], 1), (None, 1)], True),
+        ([([1.0, 2.0], 1), ([1.0], 1)], False),
+    ],
+)
+def test_list_sort_adjacent_rows(backend, rows, expected):
+    import pandas as pd
+    from lamindb.curators.core import _is_sorted
+
+    if isinstance(expected, str):
+        expected = backend != "pandas"
+    if backend == "pandas":
+        frame = pd.DataFrame(rows, columns=["a", "b"], index=[0] * len(rows))
+    else:
+        frame = pl.DataFrame(
+            rows, schema={"a": pl.List(pl.Float64), "b": pl.Int64}, orient="row"
+        )
+        if backend == "lazyframe":
+            frame = frame.lazy()
+    assert (
+        _is_sorted(frame, [("a", True), ("b", False)], backend != "pandas") is expected
+    )
+
+
+@pytest.mark.parametrize("descending", [False, True])
+def test_polars_untyped_empty_lists_sort(as_frame, descending):
+    schema = make_schema(
+        [("pl_empty_list_sort", list[int], {"nullable": True})],
+        sorted_by=[("pl_empty_list_sort", not descending)],
+    )
+    df = pl.DataFrame({"pl_empty_list_sort": [[], [], None]})
+    assert df.schema["pl_empty_list_sort"] == pl.List(pl.Null)
+    ln.curators.DataFrameCurator(as_frame(df), schema).validate()
+
+
+@pytest.mark.parametrize("backend", ["pandas", "polars", "lazyframe"])
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize(
+    "element_type, polars_type, values",
+    [
+        (str, pl.String, [[], ["a"], ["a", "b"], ["a", None], ["b"]]),
+        (
+            bool,
+            pl.Boolean,
+            [[], [False], [False, True], [False, None], [True]],
+        ),
+    ],
+)
+def test_scalar_list_sort(backend, descending, element_type, polars_type, values):
+    import pandas as pd
+
+    name = f"scalar_list_sort_{element_type.__name__}"
+    schema = make_schema(
+        [(name, list[element_type], {"nullable": True})],
+        sorted_by=[(name, not descending)],
+        sort_order="ieee",
+    )
+
+    def frame(values):
+        if backend == "pandas":
+            return pd.DataFrame({name: values})
+        data = pl.DataFrame(
+            {name: values},
+            schema={name: pl.List(polars_type)},
+        )
+        return data.lazy() if backend == "lazyframe" else data
+
+    invalid = [values[3], values[2]]
+    if descending:
+        values = [values[i] for i in [4, 2, 3, 1, 0]]
+    ln.curators.DataFrameCurator(frame([*values, None]), schema).validate()
+    with pytest.raises(ValidationError, match="not sorted"):
+        ln.curators.DataFrameCurator(frame(invalid), schema).validate()
+
+
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize(
+    "dtype, values",
+    [
+        (
+            pl.List(pl.List(pl.Int64)),
+            [[], [[1], [2]], [[1], [None]], [[1], None], None],
+        ),
+        (
+            pl.List(pl.Struct({"x": pl.Int64, "y": pl.Int64})),
+            [
+                [],
+                [{"x": 1, "y": 3}],
+                [{"x": 1, "y": None}],
+                [None],
+                [{"x": None, "y": None}],
+                None,
+            ],
+        ),
+    ],
+)
+def test_polars_nested_list_values(as_frame, descending, dtype, values):
+    from lamindb.curators.core import _is_sorted
+
+    if descending:
+        values = [*values[1:-1], values[0], values[-1]]
+    frame = as_frame(pl.DataFrame({"value": pl.Series("value", values, dtype=dtype)}))
+    assert _is_sorted(frame, [("value", not descending)], True)
+    invalid = pl.DataFrame({"value": pl.Series("value", values[::-1], dtype=dtype)})
+    assert not _is_sorted(as_frame(invalid), [("value", not descending)], True)
+
+
+def test_list_key_after_preceding_sort_key(as_frame):
+    from lamindb.curators.core import _is_sorted
+
+    df = pl.DataFrame({"group": ["a", "a", "b", "b"], "values": [[2], [3], [0], [1]]})
+    assert _is_sorted(as_frame(df), [("group", True), ("values", True)], True)
+    invalid = df[[1, 0, 2, 3]]
+    assert not _is_sorted(as_frame(invalid), [("group", True), ("values", True)], True)
+
+
+def test_lazyframe_failed_sorted_save_does_not_leave_curator_validated():
+    schema = make_schema(
+        [("invalid_streamed_sort", int, {})], sorted_by=["invalid_streamed_sort"]
+    )
+    curator = ln.curators.DataFrameCurator(
+        pl.LazyFrame({"invalid_streamed_sort": [2, 1]}), schema
+    )
+    with pytest.raises(ValidationError, match="not sorted"):
+        curator.save_artifact()
+    assert not curator._is_validated
+    assert not curator._atomic_curator._is_validated
+    with pytest.raises(ValidationError, match="not sorted"):
+        curator.validate()
+
+
+@pytest.mark.parametrize(
+    "suffix,keyword",
+    [
+        (".parquet", "_lamindb_sorted_by"),
+        (".csv", "_lamindb_sorted_by"),
+    ],
+)
+def test_lazyframe_sorted_write_executes_source_once(tmp_path, suffix, keyword):
+    from lamindb.core.storage.objects import write_to_disk
+    from packaging.version import Version
+
+    if keyword == "_lamindb_sorted_by" and Version(pl.__version__) < Version("1.36"):
+        pytest.skip("Polars shares sink sources from 1.36")
+    rows = []
+
+    def count(batch):
+        rows.append(batch.height)
+        return batch
+
+    def source(values):
+        return pl.LazyFrame({"value": values}).map_batches(
+            count, schema={"value": pl.Int64}, streamable=True
+        )
+
+    path = tmp_path / f"sorted{suffix}"
+    write_to_disk(source([1, 2, 2, 3]), path, **{keyword: [("value", True)]})
+    assert sum(rows) == 4
+    existing = tmp_path / f"existing{suffix}"
+    existing.write_bytes(b"existing file")
+    with pytest.raises(ValidationError, match="not sorted"):
+        write_to_disk(source([1, 3, 2]), existing, **{keyword: [("value", True)]})
+    assert existing.read_bytes() == b"existing file"
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(
+        [path.name, existing.name]
+    )
+
+
+@pytest.mark.parametrize(
+    "suffix,keyword",
+    [
+        (".parquet", "_lamindb_sorted_by"),
+        (".csv", "_lamindb_sorted_by"),
+    ],
+)
+def test_lazyframe_sorted_write_requires_ordered_sink(tmp_path, suffix, keyword):
+    from lamindb.core.storage.objects import write_to_disk
+
+    path = tmp_path / f"existing{suffix}"
+    path.write_bytes(b"existing file")
+    with pytest.raises(InvalidArgument, match="maintain_order=True"):
+        write_to_disk(
+            pl.LazyFrame({"value": [1, 2, 3]}),
+            path,
+            maintain_order=False,
+            **{keyword: [("value", True)]},
+        )
+    assert path.read_bytes() == b"existing file"
+
+
+@pytest.mark.parametrize(
+    "dtype,values,lower,upper",
+    [
+        (int, [0, 5, 10, None], 0, 10),
+        (float, [0.0, 5.5, 10.0, float("nan")], 0.0, 10.0),
+        ("num", [0.0, 5.5, 10.0, None], 0, 10),
+    ],
+)
+def test_polars_numeric_feature_bounds(as_frame, dtype, values, lower, upper):
+    schema = make_schema(
+        [
+            (
+                "pl_bounded_numeric",
+                dtype,
+                {"min_value": lower, "max_value": upper},
+            )
+        ]
+    )
+    ln.curators.DataFrameCurator(
+        as_frame(pl.DataFrame({"pl_bounded_numeric": values})), schema
+    ).validate()
+    for invalid_values, match in (
+        ([lower - 1, upper], "min_value"),
+        ([lower, upper + 1], "max_value"),
+    ):
+        with pytest.raises(ValidationError, match=match):
+            ln.curators.DataFrameCurator(
+                as_frame(pl.DataFrame({"pl_bounded_numeric": invalid_values})),
+                schema,
+            ).validate()
 
 
 def test_polars_external_features(as_frame):

@@ -1,6 +1,7 @@
 """Native Pandera validation for the optional Polars backend."""
 
 import re
+from contextvars import ContextVar
 
 import polars as pl
 from pandera import polars as pandera
@@ -11,9 +12,18 @@ from pandera.errors import ParserError
 from lamindb.base.dtypes import is_utc_datetime_dtype, parse_exact_datetime_dtype
 from lamindb.models.feature import _matches_regex, _regex_error
 
+# While set, data-dependent dtype checks append `(kind, column, boolean aggregate)`
+# here instead of collecting, so that a LazyFrame is validated in one query.
+_deferred_checks: ContextVar[list | None] = ContextVar("_deferred_checks", default=None)
+
 
 def _all_missing(data) -> bool:
-    return data.lazyframe.select(pl.col(data.key).is_null().all()).collect().item()
+    missing = pl.col(data.key).is_null().all()
+    deferred = _deferred_checks.get()
+    if deferred is not None:
+        deferred.append(("dtype", data.key, missing))
+        return True
+    return data.lazyframe.select(missing).collect().item()
 
 
 class _NumericCoercion:
@@ -57,6 +67,14 @@ class AnyInt(_NumericCoercion, polars_engine.Int64):
         if dtype.is_float():
             values = pl.col(data_container.key)
             valid = values.is_null() | (values == values.floor())
+            if _deferred_checks.get() is not None:
+                # A lossy value becomes NaN, which the strict cast rejects.
+                lazyframe = data_container.lazyframe.with_columns(
+                    pl.when(valid).then(values).otherwise(float("nan"))
+                )
+                return super().coerce(
+                    polars_engine.PolarsData(lazyframe, data_container.key)
+                )
             lossless = data_container.lazyframe.select(valid.all()).collect().item()
             if not lossless:
                 raise ParserError(
@@ -149,46 +167,28 @@ def column(feature, required: bool, schema_coerce: bool = False):
         "coerce": feature.coerce or schema_coerce,
         "required": required,
     }
+    checks = []
+    for bound, lower in ((feature.min_value, True), (feature.max_value, False)):
+        if bound is not None:
+            checks.append(_numeric_bound_check(bound, lower=lower))
     if dtype_str in {"int", "float"}:
-        return pandera.Column(f"lamindb.{dtype_str}", **kwargs)
-    if (
-        dtype_str in {"bool", "num", "str", "path", "url", "dict"}
-        or dtype_str.startswith("list")
-        or dtype_str.startswith("cat")
-    ):
+        return pandera.Column(f"lamindb.{dtype_str}", checks=checks, **kwargs)
+    if _has_dtype_check(dtype_str):
         kwargs["coerce"] = False
 
         def check(data):
             dtype = data.lazyframe.collect_schema()[data.key]
-            if (
-                dtype_str.startswith("list")
-                and isinstance(dtype, pl.List)
-                and dtype.inner == pl.Null
-            ):
-                return (
-                    data.lazyframe.select(
-                        (
-                            pl.col(data.key).is_null()
-                            | (pl.col(data.key).list.len() == 0)
-                        ).all()
-                    )
-                    .collect()
-                    .item()
-                )
-            if dtype == pl.Null and (
-                dtype_str == "str" or dtype_str.startswith("list")
-            ):
-                return True
-            return _matches_dtype(dtype, dtype_str) or (
-                feature.nullable and _all_missing(data)
-            )
+            passed = _dtype_check(feature, data.key, dtype)
+            if isinstance(passed, pl.Expr):
+                return data.lazyframe.select(passed).collect().item()
+            return passed
 
-        checks = [
+        checks.append(
             pandera.Check(
                 check,
                 error=f"Column '{feature.name}' failed dtype check for '{dtype_str}'",
             )
-        ]
+        )
         return pandera.Column(dtype=None, checks=checks, **kwargs)
     if dtype_str == "datetime" or is_utc_datetime_dtype(dtype_str):
         utc = is_utc_datetime_dtype(dtype_str)
@@ -204,10 +204,105 @@ def column(feature, required: bool, schema_coerce: bool = False):
                     check,
                     error=f"Column '{feature.name}' failed dtype check for '{dtype_str}'",
                 )
-            ],
+            ]
+            + checks,
             **kwargs,
         )
-    return pandera.Column(polars_dtype(dtype_str) or dtype_str, **kwargs)
+    return pandera.Column(polars_dtype(dtype_str) or dtype_str, checks=checks, **kwargs)
+
+
+def _has_dtype_check(dtype_str: str) -> bool:
+    return (
+        dtype_str in {"bool", "num", "str", "path", "url", "dict"}
+        or dtype_str.startswith("list")
+        or dtype_str.startswith("cat")
+    )
+
+
+def _dtype_check(feature, key: str, dtype) -> "bool | pl.Expr":
+    """Whether `dtype` passes, or a boolean aggregate that decides it."""
+    dtype_str = feature._dtype_str
+    values = pl.col(key)
+    if dtype_str.startswith("list") and isinstance(dtype, pl.List):
+        if dtype.inner == pl.Null:
+            return (values.is_null() | (values.list.len() == 0)).all()
+    if dtype == pl.Null and (dtype_str == "str" or dtype_str.startswith("list")):
+        return True
+    if _matches_dtype(dtype, dtype_str):
+        return True
+    return values.is_null().all() if feature.nullable else False
+
+
+def _data_checks(feature, key: str, dtype, pattern: str | None) -> list:
+    """Boolean aggregates that all pass if the column's Pandera data checks pass."""
+    values = pl.col(key)
+    checks: list = []
+    if not feature.nullable:
+        present = values.is_not_null()
+        if dtype.is_float():
+            present = present & values.is_not_nan()
+        checks.append(("nullable", present.all()))
+    for bound, lower in ((feature.min_value, True), (feature.max_value, False)):
+        if bound is not None:
+            value = values.fill_nan(None) if dtype.is_float() else values
+            checks.append(
+                (
+                    "min_value" if lower else "max_value",
+                    (value >= bound if lower else value <= bound).all(),
+                )
+            )
+    if feature._dtype_str == "datetime" or is_utc_datetime_dtype(feature._dtype_str):
+        checks.append(
+            (
+                "dtype",
+                _matches_polars_datetime(
+                    dtype, utc=is_utc_datetime_dtype(feature._dtype_str)
+                ),
+            )
+        )
+    elif _has_dtype_check(feature._dtype_str):
+        checks.append(("dtype", _dtype_check(feature, key, dtype)))
+    if pattern is not None:
+        checks.append(("regex", _regex_expr(key, pattern, dtype).all()))
+    return checks
+
+
+def _regex_expr(key: str, pattern: re.Pattern, dtype) -> pl.Expr:
+    source = pattern.pattern
+    native_pattern = (
+        rf"\A(?:{source})\z"
+        if pattern.flags == re.UNICODE
+        and len(source) <= 128
+        and _NATIVE_REGEX_SUBSET.fullmatch(source)
+        else None
+    )
+    values = pl.col(key)
+    if native_pattern and (
+        dtype in (pl.String, pl.Null) or isinstance(dtype, (pl.Categorical, pl.Enum))
+    ):
+        strings = values if dtype == pl.String else values.cast(pl.String)
+        matches = strings.str.contains(native_pattern)
+    else:
+        matches = values.map_elements(
+            lambda value: _matches_regex(value, pattern),
+            return_dtype=pl.Boolean,
+        )
+    return matches.fill_null(True)
+
+
+def _numeric_bound_check(bound, *, lower):
+    def check(data):
+        schema = data.lazyframe.collect_schema()
+        value = pl.nth(schema.names().index(data.key))
+        if schema[data.key].is_float():
+            # Pandera's Polars bounds skip nulls but not NaN:
+            # https://github.com/unionai-oss/pandera/issues/2598
+            value = value.fill_nan(None)
+        return data.lazyframe.select(value >= bound if lower else value <= bound)
+
+    return pandera.Check(
+        check, error=f"{'min_value' if lower else 'max_value'}={bound}"
+    )
 
 
 # Allow only ASCII literals and positive ASCII classes/ranges, with simple
@@ -218,30 +313,11 @@ _NATIVE_REGEX_SUBSET = re.compile(rf"\^?(?:{_ASCII_REGEX_ATOM}[?*+]?)+\$?")
 
 
 def _regex_column(feature, pattern: re.Pattern[str]):
-    source = pattern.pattern
-    native_pattern = (
-        rf"\A(?:{source})\z"
-        if pattern.flags == re.UNICODE
-        and len(source) <= 128
-        and _NATIVE_REGEX_SUBSET.fullmatch(source)
-        else None
-    )
-
     def check_regex(data):
-        values = pl.col(data.key)
-        dtype = data.lazyframe.collect_schema()[data.key] if native_pattern else None
-        if native_pattern and (
-            dtype in (pl.String, pl.Null)
-            or isinstance(dtype, (pl.Categorical, pl.Enum))
-        ):
-            strings = values if dtype == pl.String else values.cast(pl.String)
-            matches = strings.str.contains(native_pattern)
-        else:
-            matches = values.map_elements(
-                lambda value: _matches_regex(value, pattern),
-                return_dtype=pl.Boolean,
-            )
-        return data.lazyframe.select(matches.fill_null(True).alias(CHECK_OUTPUT_KEY))
+        dtype = data.lazyframe.collect_schema()[data.key]
+        return data.lazyframe.select(
+            _regex_expr(data.key, pattern, dtype).alias(CHECK_OUTPUT_KEY)
+        )
 
     return pandera.Column(
         dtype=None,

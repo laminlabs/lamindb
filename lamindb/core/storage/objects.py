@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 from lamindb.core._compat import (
@@ -109,13 +110,25 @@ def _infer_spatialdata_suffix(format: str | dict[str, Any] | None) -> str:
 
 def write_to_disk(dmem: SupportedDataTypes, filepath: Path | str, **kwargs) -> None:
     """Writes the passed in memory data to disk to a specified path."""
+    sorted_by = kwargs.pop("_lamindb_sorted_by", None)
+    sort_order = kwargs.pop("_lamindb_sort_order", "portable")
     if is_polars_dataframe(dmem):
         import polars as pl
 
         if isinstance(dmem, pl.LazyFrame):
-            if Path(filepath).suffix == ".csv":
+            suffix = _suffix(filepath)
+            if sorted_by and suffix != ".lance":
+                _sink_sorted(dmem, filepath, sorted_by, kwargs, sort_order)
+                return
+            if sorted_by:
+                from lamindb.curators.core import _is_sorted
+                from lamindb.errors import ValidationError
+
+                if not _is_sorted(dmem, sorted_by, is_polars=True, mode=sort_order):
+                    raise ValidationError(f"Dataframe is not sorted by {sorted_by}")
+            if suffix == ".csv":
                 dmem.sink_csv(filepath, **kwargs)
-            elif Path(filepath).suffix == ".lance":
+            elif suffix == ".lance":
                 from ._lance import write_lance_table
 
                 write_lance_table(dmem.collect(), filepath, **kwargs)
@@ -159,6 +172,57 @@ def write_to_disk(dmem: SupportedDataTypes, filepath: Path | str, **kwargs) -> N
         return
 
     raise NotImplementedError
+
+
+def _collect_sorted(
+    frame: Any, sorting_keys: list[tuple[str, bool]], engine: str, mode: str
+) -> None:
+    """Check staged data without re-executing the original source."""
+    import polars as pl
+
+    from lamindb.curators.core import _polars_sorted_check
+    from lamindb.errors import ValidationError
+
+    check = _polars_sorted_check(frame, sorting_keys, mode)
+    if tuple(int(part) for part in pl.__version__.split(".")[:2]) < (1, 25):
+        ordered = check.collect(streaming=True)
+    else:
+        ordered = check.collect(engine=engine)
+    if not ordered.item():
+        raise ValidationError(f"Dataframe is not sorted by {sorting_keys}")
+
+
+def _suffix(filepath: Any) -> str:
+    return filepath.suffix if hasattr(filepath, "suffix") else Path(filepath).suffix
+
+
+def _sink_sorted(
+    frame: Any,
+    filepath: Any,
+    sorting_keys: list[tuple[str, bool]],
+    kwargs: dict[str, Any],
+    mode: str = "portable",
+) -> None:
+    """Sink a LazyFrame to a sibling temporary file and check its written order.
+
+    Rows are never reordered, and checks use a streaming scan. The file only
+    replaces `filepath` once it's validated.
+    """
+    import polars as pl
+
+    from lamindb.errors import InvalidArgument
+
+    if kwargs.pop("maintain_order", True) is False:
+        raise InvalidArgument("Sorted writes require maintain_order=True.")
+    engine = kwargs.pop("engine", "streaming")
+    path = Path(filepath)
+    sink = frame.sink_csv if path.suffix == ".csv" else frame.sink_parquet
+    scan = pl.scan_csv if path.suffix == ".csv" else pl.scan_parquet
+    with TemporaryDirectory(dir=path.parent, prefix="lamindb-sorted-") as tmp:
+        staged = Path(tmp) / f"data{path.suffix}"
+        sink(staged, maintain_order=True, **kwargs)
+        _collect_sorted(scan(staged), sorting_keys, engine, mode)
+        staged.replace(path)
 
 
 def _write_anndata(dmem: Any, filepath: Path | str, **kwargs) -> None:

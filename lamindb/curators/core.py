@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import copy
+import importlib.util
 import re
 from typing import TYPE_CHECKING, Any, Callable, cast
 
@@ -161,6 +162,902 @@ def _pandas_regex_check(feature: Feature, pattern: re.Pattern) -> pandera.Check:
         element_wise=False,
         error=_regex_error(feature),
     )
+
+
+def _pandas_scalar_sort_key(
+    item: Any, ascending: bool, nan_is_value: bool, mode: str = "ieee"
+) -> tuple:
+    if pd.api.types.is_scalar(item) and pd.isna(item):
+        if nan_is_value and isinstance(item, (float, np.floating)) and np.isnan(item):
+            bits = int(_numpy_float_sort_keys(np.asarray([item]))[0])
+            if mode != "ieee":
+                return (2, 0)
+            return (0 if np.signbit(item) else 2, bits)
+        null_high = ascending if mode == "ieee" else mode == "duckdb"
+        return (3 if null_high else -1, None)
+    if mode == "ieee" and isinstance(item, (float, np.floating)) and item == 0:
+        return (1, item, -1 if np.signbit(item) else 0)
+    return (1, item, 0)
+
+
+def _numpy_float_sort_keys(values: np.ndarray) -> np.ndarray:
+    """Map floating-point bits to signed integers ordered by IEEE totalOrder."""
+    integer_dtype = {2: np.int16, 4: np.int32, 8: np.int64}.get(values.dtype.itemsize)
+    if integer_dtype is None:
+        raise ValidationError(f"Cannot sort floating-point dtype {values.dtype}")
+    values = values.astype(values.dtype.newbyteorder("="), copy=False)
+    bits = values.view(integer_dtype)
+    return bits ^ (
+        (bits >> (values.dtype.itemsize * 8 - 1)) & np.iinfo(integer_dtype).max
+    )
+
+
+def _pandas_arrow_nested_sort_keys(
+    values: pd.Series, ascending: bool, mode: str = "ieee"
+) -> pd.Series:
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    null_high = ascending if mode == "ieee" else mode == "duckdb"
+    missing_key = (1 if null_high else -1, None)
+
+    def keys(array: Any) -> list[tuple]:
+        dtype = array.type
+        if pa.types.is_struct(dtype):
+            if not dtype.num_fields:
+                raise ValidationError("Cannot sort an empty struct")
+            fields = [
+                keys(pc.struct_field(array, [i])) for i in range(dtype.num_fields)
+            ]
+            return [
+                missing_key
+                if mode != "ieee" and not array[i].is_valid
+                else (0, tuple(row))
+                for i, row in enumerate(zip(*fields))
+            ]
+        if (
+            pa.types.is_list(dtype)
+            or pa.types.is_large_list(dtype)
+            or pa.types.is_fixed_size_list(dtype)
+            or pa.types.is_map(dtype)
+            or getattr(pa.types, "is_list_view", lambda _: False)(dtype)
+            or getattr(pa.types, "is_large_list_view", lambda _: False)(dtype)
+        ):
+            children = keys(array.values)
+            if pa.types.is_fixed_size_list(dtype):
+                offsets = [
+                    (array.offset + i) * dtype.list_size for i in range(len(array) + 1)
+                ]
+                ends = offsets[1:]
+            elif getattr(pa.types, "is_list_view", lambda _: False)(dtype) or getattr(
+                pa.types, "is_large_list_view", lambda _: False
+            )(dtype):
+                offsets = array.offsets.to_pylist()
+                ends = [
+                    offset + size
+                    for offset, size in zip(offsets, array.sizes.to_pylist())
+                ]
+            else:
+                offsets = array.offsets.to_pylist()
+                ends = offsets[1:]
+            return [
+                missing_key
+                if not scalar.is_valid
+                else (0, tuple(children[offsets[i] : ends[i]]))
+                for i, scalar in enumerate(array)
+            ]
+        if pa.types.is_nested(dtype):
+            raise ValidationError(f"Cannot sort by nested dtype {dtype}")
+        if pa.types.is_floating(dtype):
+            numbers = array.to_numpy(zero_copy_only=False)
+            if mode != "ieee":
+                numbers = numbers.copy()
+                numbers[np.isnan(numbers)] = np.nan
+                numbers[numbers == 0] = 0
+            order = _numpy_float_sort_keys(numbers)
+            return [
+                (0, int(order[i])) if scalar.is_valid else missing_key
+                for i, scalar in enumerate(array)
+            ]
+        return [
+            (0, value) if value is not None else missing_key
+            for value in array.to_pylist()
+        ]
+
+    array = pa.array(values)
+    if isinstance(array, pa.ChunkedArray):
+        array = array.combine_chunks()
+    return pd.Series(keys(array), index=values.index, dtype=object)
+
+
+def _pandas_list_sort_key(
+    value: Any, ascending: bool, nan_is_value: bool, mode: str = "ieee"
+) -> tuple:
+    def item_key(item: Any) -> tuple:
+        if isinstance(item, (list, tuple, np.ndarray)):
+            return (1, tuple(item_key(part) for part in item))
+        if not pd.api.types.is_scalar(item):
+            raise ValidationError(
+                f"Cannot sort a pandas list containing {type(item).__name__} values"
+            )
+        return _pandas_scalar_sort_key(item, ascending, nan_is_value, mode)
+
+    return tuple(item_key(item) for item in value)
+
+
+def _pandas_struct_sort_keys(
+    values: pd.Series, ascending: bool, nan_is_value: bool, mode: str = "ieee"
+) -> pd.Series:
+    fields: dict[str, Any] = {}
+
+    def collect_fields(tree: dict[str, Any], value: dict) -> None:
+        for name, item in value.items():
+            if not isinstance(name, str):
+                raise ValidationError("Struct field names must be strings")
+            if name not in tree:
+                tree[name] = None
+            if isinstance(item, dict):
+                if tree[name] is False:
+                    raise ValidationError(f"Cannot sort mixed struct field {name!r}")
+                if tree[name] is None:
+                    tree[name] = {}
+                collect_fields(tree[name], item)
+            elif not (pd.api.types.is_scalar(item) and pd.isna(item)):
+                if isinstance(tree[name], dict):
+                    raise ValidationError(f"Cannot sort mixed struct field {name!r}")
+                tree[name] = False
+
+    for value in values:
+        if isinstance(value, dict):
+            collect_fields(fields, value)
+        elif not (pd.api.types.is_scalar(value) and pd.isna(value)):
+            raise ValidationError("Cannot sort mixed struct and non-struct values")
+
+    def leaf_paths(tree: dict[str, Any], prefix: tuple[str, ...] = ()):
+        for name, child in tree.items():
+            path = (*prefix, name)
+            if isinstance(child, dict):
+                yield from leaf_paths(child, path)
+            else:
+                yield path
+
+    paths = list(leaf_paths(fields))
+    if not paths:
+        raise ValidationError("Cannot sort an empty struct")
+
+    def struct_key(value: Any, tree: dict[str, Any]) -> tuple:
+        if pd.api.types.is_scalar(value) and pd.isna(value):
+            null_high = ascending if mode == "ieee" else mode == "duckdb"
+            return (3 if null_high else -1, None)
+        if not isinstance(value, dict):
+            raise ValidationError("Cannot sort mixed struct and non-struct values")
+        result = []
+        for name, child in tree.items():
+            item = value.get(name)
+            if isinstance(child, dict):
+                result.append(struct_key(item, child))
+            elif isinstance(item, (list, tuple, np.ndarray)):
+                result.append(
+                    (1, _pandas_list_sort_key(item, ascending, nan_is_value, mode))
+                )
+            else:
+                result.append(
+                    _pandas_scalar_sort_key(item, ascending, nan_is_value, mode)
+                )
+        return (1, tuple(result))
+
+    if mode != "ieee":
+        return values.map(lambda value: struct_key(value, fields))
+
+    def sort_key(value: Any) -> tuple:
+        result: list[tuple[int, Any]] = []
+        for path in paths:
+            item = value
+            for name in path:
+                if pd.api.types.is_scalar(item) and pd.isna(item):
+                    break
+                if not isinstance(item, dict):
+                    raise ValidationError(f"Cannot sort mixed struct field {name!r}")
+                item = item.get(name)
+            if isinstance(item, (list, tuple, np.ndarray)):
+                result.append(
+                    (1, _pandas_list_sort_key(item, ascending, nan_is_value, mode))
+                )
+            elif pd.api.types.is_scalar(item):
+                result.append(
+                    _pandas_scalar_sort_key(item, ascending, nan_is_value, mode)
+                )
+            else:
+                raise ValidationError(
+                    f"Cannot sort a struct containing {type(item).__name__} values"
+                )
+        return tuple(result)
+
+    return values.map(sort_key)
+
+
+def _polars_literal_aliases(
+    columns: Iterable[str], existing_names: Iterable[str]
+) -> dict[str, str]:
+    columns = list(columns)
+    used_names = set(existing_names) | set(columns)
+    aliases = {}
+    for i, name in enumerate(dict.fromkeys(columns)):
+        if name.startswith("^") and name.endswith("$"):
+            alias = f"_lamin_literal_{i}"
+            while alias in used_names:
+                alias += "_"
+            aliases[name] = alias
+            used_names.add(alias)
+    return aliases
+
+
+def _polars_with_literal_aliases(data: Any, columns: Iterable[str]):
+    names = data.collect_schema().names()
+    aliases = _polars_literal_aliases(
+        (name for name in columns if name in names), names
+    )
+    return (data.rename(aliases) if aliases else data), aliases
+
+
+def _polars_collect_streaming(query: Any) -> Any:
+    import polars as pl
+
+    version = tuple(int(part) for part in pl.__version__.split(".")[:2])
+    if version < (1, 25):
+        return query.collect(streaming=True)
+    return query.collect(engine="streaming")
+
+
+def _polars_alias_struct_fields(value: Any, dtype: Any):
+    names = [field.name for field in dtype.fields]
+    aliases = _polars_literal_aliases(names, names)
+    if aliases:
+        value = value.struct.rename_fields([aliases.get(name, name) for name in names])
+    return value, aliases
+
+
+def _polars_has_list(dtype: Any) -> bool:
+    import polars as pl
+
+    if isinstance(dtype, pl.List):
+        return True
+    if isinstance(dtype, pl.Struct):
+        return any(_polars_has_list(field.dtype) for field in dtype.fields)
+    return False
+
+
+def _polars_first_difference(comparisons: list[Any]) -> Any:
+    import polars as pl
+
+    result = pl.lit(0)
+    for comparison in reversed(comparisons):
+        result = pl.when(comparison != 0).then(comparison).otherwise(result)
+    return result
+
+
+def _polars_float_sort_key(value: Any, dtype: Any) -> Any:
+    import inspect
+
+    import polars as pl
+
+    integer_dtype = pl.Int32 if dtype == pl.Float32 else pl.Int64
+    if "dtype" in inspect.signature(pl.Expr.reinterpret).parameters:
+        bits = value.reinterpret(dtype=integer_dtype)
+        mask = np.iinfo(np.int32 if dtype == pl.Float32 else np.int64).max
+        return bits ^ pl.when(bits < 0).then(pl.lit(mask)).otherwise(pl.lit(0))
+
+    def sort_key(batch: pl.Series) -> pl.Series:
+        return pl.Series(_numpy_float_sort_keys(batch.to_numpy()), dtype=integer_dtype)
+
+    return value.map_batches(sort_key, return_dtype=integer_dtype, is_elementwise=True)
+
+
+def _polars_null_compare(previous, current, comparison, ascending, mode, nested):
+    import polars as pl
+
+    null_after = not nested or mode == "ieee"
+    if nested and mode == "polars":
+        null_after = not ascending
+    elif nested and mode == "duckdb":
+        null_after = ascending
+    return (
+        pl.when(previous.is_null() & current.is_null())
+        .then(0)
+        .when(previous.is_null())
+        .then(1 if null_after else -1)
+        .when(current.is_null())
+        .then(-1 if null_after else 1)
+        .otherwise(comparison)
+    )
+
+
+def _polars_compare(
+    previous: Any,
+    current: Any,
+    dtype: Any,
+    ascending: bool,
+    mode: str = "ieee",
+    nested: bool = False,
+) -> Any:
+    """Return -1, 0, or 1 if `previous` sorts before, ties, or sorts after `current`."""
+    import polars as pl
+
+    # Struct keys sort by their depth-first leaves, as Parquet sorting columns
+    # do. Ancestor nulls become null leaves, matching the serialized values.
+    if isinstance(dtype, pl.Struct):
+        if not dtype.fields:
+            raise ValidationError(f"Cannot sort by nested dtype {dtype}")
+        previous, aliases = _polars_alias_struct_fields(previous, dtype)
+        if aliases:
+            current = current.struct.rename_fields(
+                [aliases.get(field.name, field.name) for field in dtype.fields]
+            )
+        comparison = _polars_first_difference(
+            [
+                _polars_compare(
+                    previous.struct.field(aliases.get(field.name, field.name)),
+                    current.struct.field(aliases.get(field.name, field.name)),
+                    field.dtype,
+                    ascending,
+                    mode,
+                    True,
+                )
+                for field in dtype.fields
+            ]
+        )
+        return (
+            comparison
+            if mode == "ieee"
+            else _polars_null_compare(
+                previous, current, comparison, ascending, mode, nested
+            )
+        )
+    if dtype.is_nested():
+        raise ValidationError(f"Cannot sort by nested dtype {dtype}")
+    previous_null, current_null = previous.is_null(), current.is_null()
+    if dtype.is_float() and mode == "ieee":
+        previous, current = (
+            _polars_float_sort_key(previous, dtype),
+            _polars_float_sort_key(current, dtype),
+        )
+    elif isinstance(dtype, (pl.Categorical, pl.Enum)) and mode != "polars":
+        previous, current = previous.cast(pl.String), current.cast(pl.String)
+    # Nulls go last in both directions.
+    null_after = not nested or mode == "ieee"
+    if nested and mode == "polars":
+        null_after = not ascending
+    elif nested and mode == "duckdb":
+        null_after = ascending
+    result = (
+        pl.when(previous_null & current_null)
+        .then(0)
+        .when(previous_null)
+        .then(1 if null_after else -1)
+        .when(current_null)
+        .then(-1 if null_after else 1)
+    )
+    if dtype != pl.Null:
+        before, after = previous < current, previous > current
+        if not ascending:
+            before, after = after, before
+        result = result.when(before).then(-1).when(after).then(1)
+    return result.otherwise(0)
+
+
+def _polars_sorted_batch(
+    batch: Any, sort_keys: list[tuple[str, bool]], previous: Any | None
+) -> tuple[bool, Any]:
+    import polars as pl
+
+    positions = {name: i for i, name in enumerate(batch.columns)}
+    keys = batch.select([pl.nth(positions[name]) for name, _ in sort_keys])
+    last = keys.tail(1)
+    if previous is not None:
+        keys = pl.concat([previous, keys])
+    comparisons = [
+        _polars_compare(pl.nth(i).shift(1), pl.nth(i), keys.schema[name], ascending)
+        for i, (name, ascending) in enumerate(sort_keys)
+    ]
+    ordered = keys.select(
+        (_polars_first_difference(comparisons).slice(1) <= 0).all()
+    ).item()
+    return ordered, last
+
+
+def _polars_compare_rows(
+    pairs: Any, dtype: Any, ascending: bool, mode: str = "ieee", nested: bool = False
+) -> Any:
+    """Compare columns `p` and `c` of a LazyFrame into column `cmp`, row by row."""
+    import polars as pl
+
+    previous, current = pl.col("p"), pl.col("c")
+    if not _polars_has_list(dtype):
+        return pairs.select(
+            _polars_compare(previous, current, dtype, ascending, mode, nested).alias(
+                "cmp"
+            )
+        )
+    if isinstance(dtype, pl.Struct):
+        previous, aliases = _polars_alias_struct_fields(previous, dtype)
+        if aliases:
+            current = current.struct.rename_fields(
+                [aliases.get(field.name, field.name) for field in dtype.fields]
+            )
+        fields = [
+            _polars_compare_rows(
+                pairs.select(
+                    previous.struct.field(aliases.get(field.name, field.name)).alias(
+                        "p"
+                    ),
+                    current.struct.field(aliases.get(field.name, field.name)).alias(
+                        "c"
+                    ),
+                ),
+                field.dtype,
+                ascending,
+                mode,
+                True,
+            ).rename({"cmp": f"cmp_{i}"})
+            for i, field in enumerate(dtype.fields)
+        ]
+        compared = pl.concat(fields, how="horizontal").select(
+            _polars_first_difference(
+                [pl.col(f"cmp_{i}") for i in range(len(fields))]
+            ).alias("cmp")
+        )
+        if mode == "ieee":
+            return compared
+        return pl.concat([pairs, compared], how="horizontal").select(
+            _polars_null_compare(
+                pl.col("p"), pl.col("c"), pl.col("cmp"), ascending, mode, nested
+            ).alias("cmp")
+        )
+    # Polars has no `<` for lists, so compare adjacent lists element by element
+    # and keep the first difference. This is linear in the number of elements.
+    empty = pl.lit([], dtype=dtype)
+    previous_len = previous.list.len().fill_null(0)
+    current_len = current.list.len().fill_null(0)
+    # Emit at least one position so that rows with empty lists survive explode.
+    positions = pl.int_ranges(0, pl.max_horizontal(previous_len, current_len, 1))
+    elements = (
+        pairs.with_row_index("row")
+        .select(
+            "row",
+            positions.alias("pos"),
+            previous.fill_null(empty).list.gather(positions, null_on_oob=True),
+            current.fill_null(empty).list.gather(positions, null_on_oob=True),
+            previous_len.alias("p_len"),
+            current_len.alias("c_len"),
+            previous.is_null().alias("p_null"),
+            current.is_null().alias("c_null"),
+        )
+        .explode(["pos", "p", "c"])
+        # Polars 1.23 drops the element dtype when exploding an empty frame.
+        .with_columns(pl.col("p", "c").cast(dtype.inner))
+    )
+    values = _polars_compare_rows(
+        elements.select("p", "c"), dtype.inner, ascending, mode, True
+    )
+    has_previous = pl.col("pos") < pl.col("p_len")
+    has_current = pl.col("pos") < pl.col("c_len")
+    # A list sorts before any longer list it prefixes; descending reverses this.
+    shorter = -1 if ascending else 1
+    step = (
+        pl.when(has_previous & has_current)
+        .then(pl.col("cmp"))
+        .when(has_current)
+        .then(shorter)
+        .when(has_previous)
+        .then(-shorter)
+        .otherwise(0)
+    )
+    first = step.filter(step != 0).first().over("row").fill_null(0)
+    null_after = not nested or mode == "ieee"
+    if nested and mode == "polars":
+        null_after = not ascending
+    elif nested and mode == "duckdb":
+        null_after = ascending
+    return (
+        pl.concat([elements, values], how="horizontal")
+        .with_columns(first.alias("cmp"))
+        .filter(pl.col("pos") == 0)
+        .select(
+            pl.when(pl.col("p_null") & pl.col("c_null"))
+            .then(0)
+            .when(pl.col("p_null"))
+            .then(1 if null_after else -1)
+            .when(pl.col("c_null"))
+            .then(-1 if null_after else 1)
+            .otherwise(pl.col("cmp"))
+            .alias("cmp")
+        )
+    )
+
+
+def _polars_compare_values(
+    previous: Any,
+    current: Any,
+    dtype: Any,
+    ascending: bool,
+    mode: str = "ieee",
+    nested: bool = False,
+) -> Any:
+    """Like `_polars_compare_rows`, but as one expression for a combined select."""
+    import polars as pl
+
+    if not _polars_has_list(dtype):
+        return _polars_compare(previous, current, dtype, ascending, mode, nested)
+    if isinstance(dtype, pl.Struct):
+        previous, aliases = _polars_alias_struct_fields(previous, dtype)
+        if aliases:
+            current = current.struct.rename_fields(
+                [aliases.get(field.name, field.name) for field in dtype.fields]
+            )
+        comparison = _polars_first_difference(
+            [
+                _polars_compare_values(
+                    previous.struct.field(aliases.get(field.name, field.name)),
+                    current.struct.field(aliases.get(field.name, field.name)),
+                    field.dtype,
+                    ascending,
+                    mode,
+                    True,
+                )
+                for field in dtype.fields
+            ]
+        )
+        return (
+            comparison
+            if mode == "ieee"
+            else _polars_null_compare(
+                previous, current, comparison, ascending, mode, nested
+            )
+        )
+    # The element-wise comparison of `_polars_compare_rows` with exploded
+    # expressions. Windows are not used, so the first difference of each row
+    # is found by back-filling the index of the next nonzero step.
+    empty = pl.lit([], dtype=dtype)
+    previous_len = previous.list.len().fill_null(0)
+    current_len = current.list.len().fill_null(0)
+    count = pl.max_horizontal(previous_len, current_len, 1)
+    positions = pl.int_ranges(0, count)
+    position = positions.explode()
+
+    def elements(value: Any) -> Any:
+        gathered = value.fill_null(empty).list.gather(positions, null_on_oob=True)
+        return gathered.explode().cast(dtype.inner)
+
+    def per_element(value: Any) -> Any:
+        return value.repeat_by(count).explode()
+
+    values = _polars_compare_values(
+        elements(previous), elements(current), dtype.inner, ascending, mode, True
+    )
+    has_previous = position < per_element(previous_len)
+    has_current = position < per_element(current_len)
+    shorter = -1 if ascending else 1
+    step = (
+        pl.when(has_previous & has_current)
+        .then(values)
+        .when(has_current)
+        .then(shorter)
+        .when(has_previous)
+        .then(-shorter)
+        .otherwise(0)
+    )
+    index = pl.int_range(0, position.len())
+    next_difference = pl.when(step != 0).then(index).otherwise(None).backward_fill()
+    first = (
+        pl.when(
+            next_difference.is_not_null()
+            & (next_difference < index + per_element(count))
+        )
+        .then(step.gather(next_difference.fill_null(0)))
+        .otherwise(0)
+        .filter(position == 0)
+    )
+    null_after = not nested or mode == "ieee"
+    if nested and mode == "polars":
+        null_after = not ascending
+    elif nested and mode == "duckdb":
+        null_after = ascending
+    return (
+        pl.when(previous.is_null() & current.is_null())
+        .then(0)
+        .when(previous.is_null())
+        .then(1 if null_after else -1)
+        .when(current.is_null())
+        .then(-1 if null_after else 1)
+        .otherwise(first)
+    )
+
+
+def _pandas_simple_nested_sorted(
+    data: pd.DataFrame, sort_keys: list[tuple[str, bool]]
+) -> bool | None:
+    """Use native comparisons only where all ordering conventions coincide."""
+    if len(sort_keys) != 1 or importlib.util.find_spec("polars") is None:
+        return None
+    name, ascending = sort_keys[0]
+    values = data[name]
+    if values.dtype != object or len(values) < 2:
+        return None
+    rows = values.to_numpy()
+    first = rows[0]
+    if isinstance(first, np.ndarray) and first.ndim == 1 and first.dtype.kind in "iu":
+        if not all(
+            isinstance(row, np.ndarray) and row.ndim == 1 and row.dtype == first.dtype
+            for row in rows
+        ):
+            return None
+    elif isinstance(first, dict) and first:
+        fields = tuple(first)
+        types = tuple(type(value) for value in first.values())
+        if not all(isinstance(field, str) for field in fields) or not all(
+            dtype in (int, str) for dtype in types
+        ):
+            return None
+        if not all(
+            isinstance(row, dict)
+            and tuple(row) == fields
+            and all(type(value) is dtype for value, dtype in zip(row.values(), types))
+            for row in rows
+        ):
+            return None
+    else:
+        return None
+
+    import polars as pl
+    import pyarrow as pa
+
+    try:
+        array = pa.array(values, from_pandas=True)
+    except (
+        pa.ArrowInvalid,
+        pa.ArrowNotImplementedError,
+        pa.ArrowTypeError,
+        OverflowError,
+    ):
+        # Arrow cannot represent every pandas object column; use the general path.
+        return None
+    frame = pl.from_arrow(pa.table({name: array}))
+    return _is_sorted(frame, [(name, ascending)], True, "ieee")
+
+
+def _is_sorted(
+    data: Any,
+    sort_keys: list[tuple[str, bool]],
+    is_polars: bool,
+    mode: str = "ieee",
+) -> bool:
+    if mode == "portable":
+        if not is_polars:
+            simple_result = _pandas_simple_nested_sorted(data, sort_keys)
+            if simple_result is not None:
+                return simple_result
+        return all(
+            _is_sorted(data, sort_keys, is_polars, convention)
+            for convention in ("ieee", "polars", "duckdb")
+        )
+    if not is_polars:
+        if len(data) < 2:
+            return True
+        # Only ties on preceding keys need to be compared on the next key.
+        tied = np.ones(len(data) - 1, dtype=bool)
+        for name, ascending in sort_keys:
+            values = data[name]
+            arrow_dtype = getattr(values.dtype, "pyarrow_dtype", None)
+            nan_is_value = arrow_dtype is not None
+            missing = values.isna().to_numpy()
+            nested_keys = False
+            if getattr(arrow_dtype, "num_fields", 0):
+                # `astype(object)` would turn nulls inside lists into NaN.
+                values = _pandas_arrow_nested_sort_keys(values, ascending, mode)
+                nested_keys = True
+                import pyarrow as pa
+
+                if pa.types.is_struct(arrow_dtype) and mode == "ieee":
+                    missing = np.zeros(len(values), dtype=bool)
+            elif pd.api.types.is_float_dtype(values.dtype):
+                float_dtype = getattr(values.dtype, "numpy_dtype", values.dtype)
+                numbers = values.to_numpy(dtype=float_dtype, na_value=0.0)
+                if mode != "ieee":
+                    numbers = numbers.copy()
+                    numbers[np.isnan(numbers)] = np.nan
+                    numbers[numbers == 0] = 0
+                values = pd.Series(_numpy_float_sort_keys(numbers), index=values.index)
+            is_struct = False
+            if values.dtype == object and not nested_keys:
+                non_null = values[~missing]
+                if len(non_null) and isinstance(non_null.iloc[0], dict):
+                    values = _pandas_struct_sort_keys(
+                        values, ascending, nan_is_value, mode
+                    )
+                    if mode == "ieee":
+                        missing = np.zeros(len(values), dtype=bool)
+                    is_struct = True
+                elif len(non_null) and pd.api.types.infer_dtype(
+                    non_null, skipna=True
+                ) in {"floating", "mixed-integer-float"}:
+                    numbers = pd.to_numeric(values).to_numpy(
+                        dtype=np.float64, na_value=0.0
+                    )
+                    if mode != "ieee":
+                        numbers = numbers.copy()
+                        numbers[np.isnan(numbers)] = np.nan
+                        numbers[numbers == 0] = 0
+                    values = pd.Series(
+                        _numpy_float_sort_keys(numbers), index=values.index
+                    )
+            if (tied & missing[:-1] & ~missing[1:]).any():
+                return False
+            present = tied & ~missing[:-1] & ~missing[1:]
+            if isinstance(values.dtype, pd.CategoricalDtype):
+                # Compare values, as they are written, not category positions.
+                values = values.astype(object)
+            elif values.dtype == object and not is_struct and not nested_keys:
+                non_null = values[~missing]
+                if len(non_null) and isinstance(
+                    non_null.iloc[0], (list, tuple, np.ndarray)
+                ):
+                    values = values.map(
+                        lambda value,
+                        ascending=ascending,
+                        nan_is_value=nan_is_value,
+                        mode=mode: _pandas_list_sort_key(
+                            value, ascending, nan_is_value, mode
+                        )
+                        if isinstance(value, (list, tuple, np.ndarray))
+                        else value
+                    )
+            left = values.iloc[:-1].reset_index(drop=True)[present]
+            right = values.iloc[1:].reset_index(drop=True)[present]
+            greater = left.gt(right).to_numpy(dtype=bool)
+            less = left.lt(right).to_numpy(dtype=bool)
+            equal = left.eq(right).to_numpy(dtype=bool)
+            if (greater if ascending else less).any():
+                return False
+            tied &= missing[:-1] & missing[1:]
+            tied[present] = equal
+            if not tied.any():
+                break
+        return True
+
+    check = _polars_sorted_check(data, sort_keys, mode)
+    return True if check is None else check.collect().item()
+
+
+def _polars_sorted_check(
+    data: Any, sort_keys: list[tuple[str, bool]], mode: str = "ieee"
+) -> Any:
+    """Return a lazy one-row boolean check, or `None` without sort keys."""
+    import polars as pl
+
+    if mode == "portable":
+        checks = [
+            _polars_sorted_check(data, sort_keys, convention).rename(
+                {"__ordered": f"__ordered_{convention}"}
+            )
+            for convention in ("ieee", "polars", "duckdb")
+        ]
+        return pl.concat(checks, how="horizontal").select(pl.all_horizontal(pl.all()))
+
+    frame = data
+    if isinstance(frame, pl.DataFrame):
+        frame = frame.lazy()
+    frame, aliases = _polars_with_literal_aliases(
+        frame, [name for name, _ in sort_keys]
+    )
+    schema = frame.collect_schema()
+    positions = {name: i for i, name in enumerate(schema.names())}
+    # Compare each row with the previous one; this needs no extra sort.
+    comparisons = []
+    for i, (name, ascending) in enumerate(sort_keys):
+        selected_name = aliases.get(name, name)
+        column = pl.nth(positions[selected_name])
+        pairs = frame.select(
+            column.shift(1).slice(1).alias("p"),
+            column.slice(1).alias("c"),
+        )
+        comparisons.append(
+            _polars_compare_rows(pairs, schema[selected_name], ascending, mode).rename(
+                {"cmp": f"__cmp_{i}"}
+            )
+        )
+    if not comparisons:
+        return None
+    first = _polars_first_difference(
+        [pl.col(f"__cmp_{i}") for i in range(len(comparisons))]
+    )
+    return pl.concat(comparisons, how="horizontal").select(
+        (first <= 0).all().alias("__ordered")
+    )
+
+
+def _pandas_hashable_unique_value(value: Any, nan_key: Any | None = None) -> Any:
+    if isinstance(value, dict):
+        return frozenset(
+            (key, _pandas_hashable_unique_value(item, nan_key))
+            for key, item in value.items()
+        )
+    if isinstance(value, (list, tuple, np.ndarray)):
+        return tuple(_pandas_hashable_unique_value(item, nan_key) for item in value)
+    if pd.api.types.is_scalar(value) and pd.isna(value):
+        if nan_key is not None and isinstance(value, (float, np.floating)):
+            return nan_key
+        return None
+    return value
+
+
+def _validate_dataframe_rule_columns(names, unique_groups, sort_keys):
+    for columns in [*unique_groups, [name for name, _ in sort_keys]]:
+        missing = [name for name in columns if name not in names]
+        if missing:
+            raise ValidationError(f"Missing dataframe rule columns: {missing}")
+
+
+def _validate_dataframe_rules(data, unique_groups, sort_keys, is_polars, mode="ieee"):
+    schema = data.collect_schema() if is_polars else None
+    names = schema.names() if is_polars else data.columns
+    _validate_dataframe_rule_columns(names, unique_groups, sort_keys)
+    if is_polars:
+        frame, aliases = _polars_with_literal_aliases(
+            data, [name for columns in unique_groups for name in columns]
+        )
+        schema = frame.collect_schema()
+        positions = {name: i for i, name in enumerate(schema.names())}
+    for columns in unique_groups:
+        if is_polars:
+            import polars as pl
+
+            expressions = []
+            for i, name in enumerate(columns):
+                selected_name = aliases.get(name, name)
+                column = pl.nth(positions[selected_name])
+                expressions.append(column.alias(f"key_{i}"))
+            duplicated = frame.select(pl.struct(expressions).is_duplicated().any())
+            if isinstance(duplicated, pl.LazyFrame):
+                duplicated = duplicated.collect()
+            has_duplicates = duplicated.item()
+        else:
+            keys = data.loc[:, columns]
+            copied = False
+            for name in columns:
+                values = keys[name]
+                arrow_dtype = getattr(values.dtype, "pyarrow_dtype", None)
+                if getattr(arrow_dtype, "num_fields", 0):
+                    import pyarrow as pa
+
+                    values = pd.Series(
+                        pa.array(values).to_pylist(), index=values.index, dtype=object
+                    )
+                if values.dtype == object:
+                    nested = any(
+                        isinstance(value, (dict, list, tuple, np.ndarray))
+                        for value in values
+                    )
+                    missing = values.isna()
+                    if nested or missing.sum() > 1:
+                        if not copied:
+                            keys = keys.copy()
+                            copied = True
+                        nan_key = object() if arrow_dtype is not None else None
+                        keys[name] = (
+                            values.map(
+                                lambda value,
+                                nan_key=nan_key: _pandas_hashable_unique_value(
+                                    value, nan_key
+                                )
+                            )
+                            if nested
+                            else values.mask(missing, None)
+                        )
+            has_duplicates = keys.duplicated().any()
+        if has_duplicates:
+            raise ValidationError(f"Columns {columns} must be unique")
+    if sort_keys and not _is_sorted(data, sort_keys, is_polars, mode):
+        raise ValidationError(f"Dataframe is not sorted by {sort_keys}")
 
 
 # Registered with no "int"/"float" equivalents, so pandera's fixed-width
@@ -358,6 +1255,7 @@ Args:
     description: A description.
     revises: Previous version of the artifact. Is an alternative way to passing `key` to trigger a new version.
     run: The run that creates the artifact.
+    **kwargs: Additional arguments forwarded to the matching `Artifact.from_*` constructor, such as `parquet_kwargs`, `csv_kwargs`, `h5ad_kwargs`, or `zarr_kwargs`. These cannot be passed when curating an existing artifact.
 
 Returns:
     A saved artifact record.
@@ -599,6 +1497,7 @@ class Curator:
         description: str | None = None,
         revises: Artifact | None = None,
         run: Run | None = None,
+        **kwargs: Any,
     ) -> Artifact:
         """{}"""  # noqa: D415
         # Note that this docstring has to be consistent with the Artifact()
@@ -707,6 +1606,8 @@ class SlotsCurator(Curator):
     @doc_args(VALIDATE_DOCSTRING)
     def validate(self) -> None:
         """{}"""  # noqa: D415
+        self._is_validated = False
+        self._refresh_rule_slots()
         slot_schema = external_slot_schema(self._schema)
         external_members = self._external_members
         if slot_schema is not None:
@@ -727,6 +1628,109 @@ class SlotsCurator(Curator):
         # set _is_validated to True as no slot raised an error
         self._is_validated = True
 
+    def _refresh_rule_slots(self) -> None:
+        if isinstance(
+            self,
+            (
+                DataFrameCurator,
+                AnnDataCurator,
+                MuDataCurator,
+                SpatialDataCurator,
+                TiledbsomaExperimentCurator,
+            ),
+        ):
+            for slot, curator in self._slots.items():
+                if not curator._has_dataframe_rules:
+                    continue
+                curator._set_dataset(self._read_current_rule_slot(slot, curator))
+
+    def _read_current_rule_slot(
+        self, slot: str, curator: ComponentCurator
+    ) -> pd.DataFrame:
+        if isinstance(self, DataFrameCurator):
+            attrs = self._dataset.attrs
+            parts = slot.split(":")
+            data = (
+                attrs
+                if len(parts) == 1
+                else _resolve_schema_slot_path(attrs, parts[1:], slot, "attrs")
+            )
+            return convert_dict_to_dataframe_for_validation(data, curator._schema)
+
+        dataset = self._dataset
+        if (
+            (isinstance(self, AnnDataCurator) and slot.startswith("uns"))
+            or (isinstance(self, MuDataCurator) and "uns" in slot)
+            or (isinstance(self, SpatialDataCurator) and slot.startswith("attrs"))
+        ):
+            frame, _, _ = _handle_dict_slots(dataset, slot)
+            if frame is None:
+                raise InvalidArgument(f"Cannot resolve schema slot '{slot}'.")
+            return frame
+
+        if isinstance(self, TiledbsomaExperimentCurator):
+            if slot.startswith("ms:"):
+                _, modality_slot = slot.split(":")
+                frame = (
+                    dataset.ms[modality_slot.removesuffix(".T")]
+                    .var.read()
+                    .concat()
+                    .to_pandas()
+                    .drop("soma_joinid", axis=1, errors="ignore")
+                )
+                return frame.T if modality_slot == "var.T" else frame
+            return (
+                dataset.obs.read()
+                .concat()
+                .to_pandas()
+                .drop(["soma_joinid", "obs_id"], axis=1, errors="ignore")
+            )
+
+        slot_type = slot
+        if isinstance(self, MuDataCurator):
+            parts = slot.split(":")
+            if len(parts) == 2:
+                modality, slot_type = parts
+                try:
+                    dataset = dataset[modality]
+                except KeyError:
+                    raise InvalidArgument(
+                        f"Modality '{modality}' not found in MuData"
+                    ) from None
+        elif isinstance(self, SpatialDataCurator):
+            parts = slot.split(":")
+            if len(parts) == 3 and parts[0] == "tables":
+                table, slot_type = parts[1:]
+                try:
+                    dataset = dataset.tables[table]
+                except KeyError:
+                    raise InvalidArgument(
+                        f"Table '{table}' not found in sdata.tables"
+                    ) from None
+            elif len(parts) == 1 and parts[0] != "attrs":
+                try:
+                    return pd.DataFrame([dataset.attrs[slot]])
+                except KeyError:
+                    raise InvalidArgument(
+                        f"Slot '{slot}' not found in sdata.attrs"
+                    ) from None
+            else:
+                raise InvalidArgument(f"Unrecognized slot format: {slot}")
+
+        try:
+            frame = getattr(dataset, slot_type.removesuffix(".T"))
+        except AttributeError:
+            raise InvalidArgument(
+                f"Attribute '{slot_type}' not found for schema slot '{slot}'"
+            ) from None
+        if slot_type == "var.T" or (
+            slot_type == "var"
+            and curator._schema.itype is not None
+            and not curator._schema.itype.startswith("Feature")
+        ):
+            frame = frame.T
+        return frame
+
     @doc_args(SAVE_ARTIFACT_DOCSTRING)
     def save_artifact(
         self,
@@ -735,10 +1739,39 @@ class SlotsCurator(Curator):
         description: str | None = None,
         revises: Artifact | None = None,
         run: Run | None = None,
+        **kwargs: Any,
     ) -> Artifact:
         """{}"""  # noqa: D415
-        if not self._is_validated:
+        if not self._is_validated or any(
+            curator._has_dataframe_rules for curator in self._slots.values()
+        ):
             self.validate()
+        return self._save_artifact(
+            key=key,
+            description=description,
+            revises=revises,
+            run=run,
+            **kwargs,
+        )
+
+    def _save_artifact(
+        self,
+        *,
+        key: str | None = None,
+        description: str | None = None,
+        revises: Artifact | None = None,
+        run: Run | None = None,
+        **kwargs: Any,
+    ) -> Artifact:
+        if "schema" in kwargs or "features" in kwargs:
+            raise InvalidArgument(
+                "Pass schema and features to the curator, not to save_artifact."
+            )
+        if kwargs and self._artifact is not None:
+            raise InvalidArgument(
+                "Artifact constructor options cannot be used when curating an "
+                "existing artifact."
+            )
 
         if self._artifact is None:
             type_mapping = [
@@ -767,12 +1800,14 @@ class SlotsCurator(Curator):
             ]
             for type_check, af_constructor in type_mapping:
                 if type_check(self._dataset):
+                    artifact_kwargs = kwargs.copy()
                     self._artifact = af_constructor(  # type: ignore
                         self._dataset,
                         key=key,
                         description=description,
                         revises=revises,
                         run=run,
+                        **artifact_kwargs,
                     )
                     break
         cat_vectors = {}
@@ -1103,6 +2138,12 @@ class ComponentCurator(Curator):
         else:
             assert schema.itype is not None  # noqa: S101
 
+        self._polars_column_aliases: dict[str, str] = {}
+        if self._is_polars:
+            self._polars_column_aliases = _polars_literal_aliases(
+                (feature.name for feature in features), dataset_columns
+            )
+
         # Pandera coerces when the schema or the feature requests it.
         self._coercion_requested = bool(schema.coerce) or any(
             feature.coerce for feature in features
@@ -1112,16 +2153,40 @@ class ComponentCurator(Curator):
 
         pandera_columns = {}
         polars_regex_columns = {}
+        self._polars_column_checks: list[tuple[str, Feature, str | None]] = []
         self._pandera_schema: pandera.DataFrameSchema | PolarsDataFrameSchema | None = (
             None
         )
         self._polars_regex_schema: PolarsDataFrameSchema | None = None
+        self._feature_unique_columns = {
+            feature.name for feature in features if feature.unique
+        }
+        self._has_feature_rules = bool(
+            self._feature_unique_columns
+            or any(
+                feature.min_value is not None or feature.max_value is not None
+                for feature in features
+            )
+            or (
+                index_feature is not None
+                and (
+                    index_feature.unique
+                    or index_feature.min_value is not None
+                    or index_feature.max_value is not None
+                )
+            )
+        )
         if features or schema._index_feature_uid is not None:
             # populate features
             if schema.minimal_set:
                 optional_feature_uids = set(schema.optionals.get_uids())
             for feature in features:
                 header = getattr(feature, self._feature_key)
+                feature_checks = []
+                if feature.min_value is not None:
+                    feature_checks.append(pandera.Check.ge(feature.min_value))
+                if feature.max_value is not None:
+                    feature_checks.append(pandera.Check.le(feature.max_value))
                 if schema.minimal_set:
                     required = feature.uid not in optional_feature_uids
                 else:
@@ -1130,9 +2195,11 @@ class ComponentCurator(Curator):
                 dtype_str = feature._dtype_str
                 pattern = feature._validate_regex()
                 if self._is_polars:
-                    pandera_columns[header] = polars_column(
+                    name = self._polars_column_aliases.get(header, header)
+                    pandera_columns[name] = polars_column(
                         feature, required, schema.coerce
                     )
+                    self._polars_column_checks.append((name, feature, pattern))
                 elif (
                     dtype_str.startswith("list[cat")
                     or self._dataset.attrs.get(header) == "list_of_categories"
@@ -1156,6 +2223,7 @@ class ComponentCurator(Curator):
                         nullable=feature.nullable,
                         coerce=feature.coerce,
                         required=required,
+                        checks=feature_checks,
                     )
                 # "str" via check_dtype/check_pandera_str: keep pandas 2
                 # Column("str") results on pandas 3 (see check_pandera_str).
@@ -1177,11 +2245,14 @@ class ComponentCurator(Curator):
                         dtype = None
                     pandera_columns[header] = pandera.Column(
                         dtype=None,
-                        checks=pandera.Check(
-                            check_dtype(dtype_str, feature.nullable),
-                            element_wise=False,
-                            error=f"Column '{header}' failed dtype check for '{dtype_str}': got {dtype}",
-                        ),
+                        checks=[
+                            pandera.Check(
+                                check_dtype(dtype_str, feature.nullable),
+                                element_wise=False,
+                                error=f"Column '{header}' failed dtype check for '{dtype_str}': got {dtype}",
+                            ),
+                            *feature_checks,
+                        ],
                         nullable=feature.nullable,
                         coerce=feature.coerce,
                         required=required,
@@ -1234,7 +2305,8 @@ class ComponentCurator(Curator):
                     pandera_columns[header] = column
                 if pattern is not None:
                     if self._is_polars:
-                        polars_regex_columns[header] = _polars_regex_column(
+                        name = self._polars_column_aliases.get(header, header)
+                        polars_regex_columns[name] = _polars_regex_column(
                             feature, pattern
                         )
                     else:
@@ -1301,10 +2373,29 @@ class ComponentCurator(Curator):
                         )
                 else:
                     pandera_index = pandera.Index(index_dtype)
+                pandera_index.unique = index_feature.unique
+                if index_feature.min_value is not None:
+                    pandera_index.checks.append(
+                        pandera.Check.ge(index_feature.min_value)
+                    )
+                if index_feature.max_value is not None:
+                    pandera_index.checks.append(
+                        pandera.Check.le(index_feature.max_value)
+                    )
                 if index_pattern is not None:
                     pandera_index.checks.append(
                         _pandas_regex_check(index_feature, index_pattern)
                     )
+                if index_feature.min_value is not None:
+                    pandera_index.checks.append(
+                        pandera.Check.ge(index_feature.min_value)
+                    )
+                if index_feature.max_value is not None:
+                    pandera_index.checks.append(
+                        pandera.Check.le(index_feature.max_value)
+                    )
+                if index_feature.unique:
+                    pandera_index.unique = True
             else:
                 pandera_index = None
             if schema.maximal_set:
@@ -1354,6 +2445,12 @@ class ComponentCurator(Curator):
             schema=schema,
             dataset_setter=self._set_dataset if self._is_polars else None,
             member_key=self._feature_key,
+        )
+
+    @property
+    def _has_dataframe_rules(self) -> bool:
+        return bool(
+            self._has_feature_rules or self._schema.unique or self._schema.sorted_by
         )
 
     def _set_dataset(self, dataset) -> None:
@@ -1408,11 +2505,18 @@ class ComponentCurator(Curator):
                         f"added column {header} with fill value {feature.default_value}"
                     )
                 elif feature.default_value is not None:
-                    self._set_dataset(
-                        self._dataset.with_columns(
-                            pl.col(header).fill_null(feature.default_value)
-                        )
+                    frame, aliases = _polars_with_literal_aliases(
+                        self._dataset, [header]
                     )
+                    name = aliases.get(header, header)
+                    frame = frame.with_columns(
+                        pl.col(name).fill_null(feature.default_value)
+                    )
+                    if aliases:
+                        frame = frame.rename(
+                            {alias: name for name, alias in aliases.items()}
+                        )
+                    self._set_dataset(frame)
                 continue
             if header not in self._dataset.columns:
                 if feature.default_value is not None or feature.nullable:
@@ -1461,24 +2565,270 @@ class ComponentCurator(Curator):
     @doc_args(VALIDATE_DOCSTRING)
     def validate(self) -> None:
         """{}"""  # noqa: D415
+        self._validate()
+
+    def _unique_groups(self, names) -> list[list[str]]:
+        unique_groups = [
+            [name] for name in sorted(self._feature_unique_columns) if name in names
+        ]
+        if self._schema.unique:
+            unique_groups.append(self._schema.unique)
+        return unique_groups
+
+    def _validate_lazyframe(self, *, skip_sorted: bool) -> bool:
+        """Validate a LazyFrame with one combined query.
+
+        Only failed checks are queried again, to report them in the usual
+        format. Returns `False` for a reserved column-name collision.
+        """
+        import polars as pl
+        from pandera.config import ValidationDepth, config_context
+
+        from ._polars import _data_checks, _deferred_checks
+
+        names = self._dataset.collect_schema().names()
+        if set(self._polars_column_aliases.values()) & set(names):
+            return False
+        aliases = {
+            name: alias
+            for name, alias in self._polars_column_aliases.items()
+            if name in names
+        }
+        dataset = self._dataset.rename(aliases) if aliases else self._dataset
+        # Each aggregate records the specific check needed for error reporting.
+        checks: list = []
+        token = _deferred_checks.set(checks)
+        try:
+            # Coerces lazily and checks the schema; data checks are added below.
+            with config_context(validation_depth=ValidationDepth.SCHEMA_ONLY):
+                validated = self._pandera_schema.validate(dataset, lazy=True)
+        except (pandera.errors.SchemaError, pandera.errors.SchemaErrors) as err:
+            raise self._pandera_validation_error(err) from err
+        finally:
+            _deferred_checks.reset(token)
+        schema = validated.collect_schema()
+        positions = {name: i for i, name in enumerate(schema.names())}
+        coerced = []
+        for key, feature, pattern in self._polars_column_checks:
+            if key in positions:
+                checks.extend(
+                    (kind, key, check)
+                    for kind, check in _data_checks(feature, key, schema[key], pattern)
+                )
+                if self._pandera_schema.columns[key].coerce:
+                    coerced.append(key)
+                    # Read the values so that a failed lazy cast raises; Polars
+                    # skips the cast if only null counts are requested.
+                    value = pl.col(key)
+                    checks.append(
+                        (
+                            "coerce",
+                            key,
+                            value.max().is_not_null() | value.is_null().all(),
+                        )
+                    )
+
+        def column(name: str) -> tuple[Any, Any]:
+            key = aliases.get(name, name)
+            return pl.nth(positions[key]), schema[key]
+
+        unique_groups = self._unique_groups(names)
+        sort_keys = [] if skip_sorted else self._schema.sorted_by
+        _validate_dataframe_rule_columns(names, unique_groups, sort_keys)
+        for columns in unique_groups:
+            keys = []
+            for i, name in enumerate(columns):
+                value, _ = column(name)
+                keys.append(value.alias(f"key_{i}"))
+            checks.append(
+                ("unique", tuple(columns), ~pl.struct(keys).is_duplicated().any())
+            )
+        if sort_keys:
+            modes = (
+                ("ieee", "polars", "duckdb")
+                if self._schema.sort_order == "portable"
+                else (self._schema.sort_order,)
+            )
+            for mode in modes:
+                comparisons = []
+                for name, ascending in sort_keys:
+                    value, dtype = column(name)
+                    comparisons.append(
+                        _polars_compare_values(
+                            value.shift(1), value, dtype, ascending, mode
+                        )
+                    )
+                # The first row has no predecessor. Slicing it off instead yields a
+                # wrong result on Polars 1.33.
+                first = pl.int_range(0, pl.len()) == 0
+                difference = _polars_first_difference(comparisons)
+                checks.append(
+                    (
+                        "sorted",
+                        None,
+                        (pl.when(first).then(0).otherwise(difference) <= 0).all(),
+                    )
+                )
+        failed = [(kind, key) for kind, key, check in checks if check is False]
+        cat_keys = [
+            feature.name
+            for feature in self._cat_manager._categoricals
+            if feature.name in names
+        ]
+        expressions = [
+            check.alias(f"__check_{i}")
+            for i, (_, _, check) in enumerate(checks)
+            if isinstance(check, pl.Expr)
+        ]
+        expressions.extend(
+            DataFrameCatManager._unique_values_expression(*column(key)).alias(
+                f"__cat_{i}"
+            )
+            for i, key in enumerate(cat_keys)
+        )
+        result = None
+        if expressions and not failed:
+            try:
+                result = _polars_collect_streaming(validated.select(expressions))
+            except (pl.exceptions.InvalidOperationError, pl.exceptions.ComputeError):
+                # A lazy cast failed; report the coerced columns.
+                self._raise_failed_coercions(dataset, coerced)
+                raise
+            failed = [
+                (kind, key)
+                for i, (kind, key, check) in enumerate(checks)
+                if isinstance(check, pl.Expr) and not result[f"__check_{i}"].item()
+            ]
+        if failed:
+            # Pandera column checks precede regex and dataframe-wide rules.
+            for kind, key in sorted(
+                failed,
+                key=lambda item: {"regex": 1, "unique": 2, "sorted": 3}.get(item[0], 0),
+            ):
+                if kind == "unique":
+                    raise ValidationError(f"Columns {list(key)} must be unique")
+                if kind == "sorted":
+                    raise ValidationError(f"Dataframe is not sorted by {sort_keys}")
+                self._raise_failed_column_check(validated, kind, key)
+                raise RuntimeError(
+                    f"Combined {kind} check failed for {key!r}, but its "
+                    "targeted validation passed"
+                )
+        if aliases:
+            validated = validated.rename(
+                {alias: name for name, alias in aliases.items()}
+            )
+        self._set_dataset(validated)
+        if cat_keys:
+            self._cat_manager._unique_values = {
+                key: pd.Series(result[f"__cat_{i}"][0].to_list(), name=key)
+                for i, key in enumerate(cat_keys)
+            }
+        return True
+
+    def _raise_failed_column_check(self, dataset: Any, kind: str, key: str) -> None:
+        """Report one failed check using the corresponding Pandera check."""
+        from pandera.config import ValidationDepth, config_context
+
+        if kind == "regex":
+            schema = self._polars_regex_schema.select_columns([key])
+        else:
+            schema = self._pandera_schema.select_columns([key])
+            column = schema.columns[key]
+            if kind == "dtype":
+                checks = [
+                    check
+                    for check in column.checks
+                    if check.error and "failed dtype check" in check.error
+                ]
+                dtype = column.dtype
+            else:
+                checks = [
+                    check
+                    for check in column.checks
+                    if check.error and check.error.startswith(f"{kind}=")
+                ]
+                dtype = None
+            schema = schema.update_column(
+                key,
+                dtype=dtype,
+                checks=checks,
+                nullable=kind != "nullable",
+                coerce=False,
+            )
+        try:
+            with config_context(validation_depth=ValidationDepth.SCHEMA_AND_DATA):
+                schema.validate(dataset.select([key]), lazy=True)
+        except (pandera.errors.SchemaError, pandera.errors.SchemaErrors) as err:
+            raise self._pandera_validation_error(err) from err
+
+    def _raise_failed_coercions(self, dataset: Any, keys: list[str]) -> None:
+        from pandera.config import ValidationDepth, config_context
+
+        for key in keys:
+            schema = self._pandera_schema.select_columns([key]).update_column(
+                key, checks=[], nullable=True
+            )
+            try:
+                with config_context(validation_depth=ValidationDepth.SCHEMA_AND_DATA):
+                    schema.validate(dataset.select([key]), lazy=True)
+            except (pandera.errors.SchemaError, pandera.errors.SchemaErrors) as err:
+                raise self._pandera_validation_error(err) from err
+
+    def _pandera_validation_error(self, err: Exception) -> ValidationError:
+        self._is_validated = False
+        has_dtype_error = "WRONG_DATATYPE" in str(err)
+        error_msg = str(err)
+        for name, alias in self._polars_column_aliases.items():
+            error_msg = error_msg.replace(alias, name)
+        if has_dtype_error:
+            error_msg += "   ▶ Hint: Consider setting `feature.coerce = True` to attempt coercing values during validation to the required dtype."
+        return ValidationError(error_msg)
+
+    def _validate(self, *, skip_sorted: bool = False) -> None:
+        self._is_validated = False
+        if (
+            self._is_polars
+            and self._pandera_schema is not None
+            and type(self._dataset).__name__ == "LazyFrame"
+        ):
+            if self._validate_lazyframe(skip_sorted=skip_sorted):
+                self._cat_manager_validate()
+                return
         if self._pandera_schema is not None:
             try:
                 # first validate through pandera
                 if self._is_polars:
                     from pandera.config import ValidationDepth, config_context
 
+                    names = self._dataset.collect_schema().names()
+                    aliases = {
+                        name: alias
+                        for name, alias in self._polars_column_aliases.items()
+                        if name in names
+                    }
+                    collisions = set(self._polars_column_aliases.values()) & set(names)
+                    if collisions:
+                        raise InvalidArgument(
+                            f"Dataframe contains reserved validation column names: {sorted(collisions)}"
+                        )
+                    dataset = (
+                        self._dataset.rename(aliases) if aliases else self._dataset
+                    )
                     with config_context(
                         validation_depth=ValidationDepth.SCHEMA_AND_DATA
                     ):
-                        validated = self._pandera_schema.validate(
-                            self._dataset, lazy=True
-                        )
+                        validated = self._pandera_schema.validate(dataset, lazy=True)
                         if self._polars_regex_schema is not None:
                             # Pandera cannot combine scalar dtype failures with
                             # row-level regex failures in one error report.
                             validated = self._polars_regex_schema.validate(
                                 validated, lazy=True
                             )
+                    if aliases:
+                        validated = validated.rename(
+                            {alias: name for name, alias in aliases.items()}
+                        )
                     self._set_dataset(validated)
                 else:
                     validated = self._pandera_schema.validate(self._dataset, lazy=True)
@@ -1500,17 +2850,24 @@ class ComponentCurator(Curator):
                         )
                     ):
                         self._set_dataset(validated)
-                # then validate lamindb categoricals
-                self._cat_manager_validate()
             except (pandera.errors.SchemaError, pandera.errors.SchemaErrors) as err:
-                self._is_validated = False
-                has_dtype_error = "WRONG_DATATYPE" in str(err)
-                error_msg = str(err)
-                if has_dtype_error:
-                    error_msg += "   ▶ Hint: Consider setting `feature.coerce = True` to attempt coercing values during validation to the required dtype."
-                raise ValidationError(error_msg) from err
-        else:
-            self._cat_manager_validate()
+                raise self._pandera_validation_error(err) from err
+        if (
+            self._feature_unique_columns
+            or self._schema.unique
+            or self._schema.sorted_by
+        ):
+            data = self._dataset
+            names = data.collect_schema().names() if self._is_polars else data.columns
+            _validate_dataframe_rules(
+                data,
+                self._unique_groups(names),
+                [] if skip_sorted else self._schema.sorted_by,
+                self._is_polars,
+                self._schema.sort_order,
+            )
+        # then validate lamindb categoricals
+        self._cat_manager_validate()
 
 
 class DataFrameCurator(SlotsCurator):
@@ -1519,7 +2876,8 @@ class DataFrameCurator(SlotsCurator):
 
     Args:
         dataset: A pandas or Polars DataFrame, a Polars LazyFrame, or an Artifact.
-            LazyFrames remain lazy; value checks execute queries as needed.
+            LazyFrames remain lazy; value checks run in one combined query, and
+            only a failure re-runs them one by one to report errors.
             The validated/coerced frame is available through `dataset`.
         schema: A :class:`~lamindb.Schema` object that defines the validation constraints.
         slot: Indicate the slot in a composite curator for a composite data structure.
@@ -1572,6 +2930,7 @@ class DataFrameCurator(SlotsCurator):
             external_members=external_members,
         )
         self._using = using
+        self._sort_validated_artifact: tuple[Artifact, Any] | None = None
         # uses open dataset at self._dataset
         self._atomic_curator = ComponentCurator(
             dataset=self._dataset,
@@ -1637,26 +2996,119 @@ class DataFrameCurator(SlotsCurator):
     @doc_args(VALIDATE_DOCSTRING)
     def validate(self) -> None:
         """{}."""
+        self._validate()
+
+    def _validate(self, *, skip_sorted: bool = False) -> None:
         self._is_validated = False
-        self._atomic_curator.validate()
+        if skip_sorted:
+            self._atomic_curator._validate(skip_sorted=True)
+        else:
+            self._atomic_curator.validate()
         self._dataset = self.dataset
         self._is_validated = self._atomic_curator._is_validated
         super().validate()
 
     @doc_args(SAVE_ARTIFACT_DOCSTRING)
     def save_artifact(
-        self, *, key=None, description=None, revises=None, run=None
+        self,
+        *,
+        key: str | None = None,
+        description: str | None = None,
+        revises: Artifact | None = None,
+        run: Run | None = None,
+        parquet_kwargs: dict[str, Any] | None = None,
+        **kwargs: Any,
     ) -> Artifact:
-        """{}."""
-        if not self._is_validated or not self._atomic_curator._is_validated:
-            self.validate()
+        """{}.
+
+        Args:
+            parquet_kwargs: Parquet writer options.
+        """
+        snapshot = kwargs.pop("_lamindb_snapshot", False)
+        if not snapshot and self._artifact is None and self._atomic_curator._is_polars:
+            from pathlib import Path
+            from tempfile import TemporaryDirectory
+
+            import polars as pl
+
+            original = self.dataset
+            if isinstance(original, pl.LazyFrame):
+                with TemporaryDirectory(prefix="lamindb-validation-") as tmp:
+                    path = Path(tmp) / "snapshot.parquet"
+                    original.sink_parquet(path, maintain_order=True)
+                    self._atomic_curator._set_dataset(pl.scan_parquet(path))
+                    self._dataset = self.dataset
+                    try:
+                        artifact = self.save_artifact(
+                            key=key,
+                            description=description,
+                            revises=revises,
+                            run=run,
+                            parquet_kwargs=parquet_kwargs,
+                            _lamindb_snapshot=True,
+                            **kwargs,
+                        )
+                        artifact._memory_rep = None
+                        return artifact
+                    finally:
+                        self._atomic_curator._set_dataset(original)
+                        self._dataset = original
+                        self._is_validated = False
+        if parquet_kwargs is not None:
+            kwargs["parquet_kwargs"] = parquet_kwargs
+        deferred_sort = False
+        if (
+            self._artifact is None
+            and self._atomic_curator._is_polars
+            and self._schema.sorted_by
+        ):
+            import polars as pl
+
+            from lamindb.core.storage.objects import _infer_dataframe_suffix
+
+            if isinstance(self.dataset, pl.LazyFrame):
+                if _infer_dataframe_suffix(kwargs.get("format")) != ".lance" and not (
+                    key or ""
+                ).endswith(".lance"):
+                    # the writer validates the order while writing
+                    deferred_sort = True
+                    kwargs["_lamindb_sorted_by"] = self._schema.sorted_by
+                    kwargs["_lamindb_sort_order"] = self._schema.sort_order
+        validated_artifact = self._sort_validated_artifact
+        reuse_validated = False
+        if validated_artifact is not None:
+            self._sort_validated_artifact = None
+            reuse_validated = (
+                self._artifact is validated_artifact[0]
+                and self.dataset is validated_artifact[1]
+            )
+        if not reuse_validated and (
+            not self._is_validated
+            or not self._atomic_curator._is_validated
+            or self._atomic_curator._has_dataframe_rules
+            or any(curator._has_dataframe_rules for curator in self._slots.values())
+        ):
+            if deferred_sort:
+                self._validate(skip_sorted=True)
+            else:
+                self.validate()
         self._dataset = self.dataset
         self._slots["columns"] = self._atomic_curator
+        succeeded = False
         try:
-            return super().save_artifact(
-                key=key, description=description, revises=revises, run=run
+            artifact = self._save_artifact(
+                key=key,
+                description=description,
+                revises=revises,
+                run=run,
+                **kwargs,
             )
+            succeeded = True
+            return artifact
         finally:
+            if deferred_sort and not succeeded:
+                self._is_validated = False
+                self._atomic_curator._is_validated = False
             del self._slots["columns"]
 
 
@@ -1680,7 +3132,7 @@ class DictCurator(DataFrameCurator):
             raise InvalidArgument("The dataset must be a dict or dict-like artifact.")
         if isinstance(dataset, Artifact):
             assert dataset.otype == "dict", "Artifact must be of otype 'dict'."  # noqa: S101
-            d = cast(dict, dataset.load(is_run_input=False))
+            d = cast("dict", dataset.load(is_run_input=False))
         else:
             d = dataset
         if members is None:
@@ -2606,18 +4058,18 @@ class CatVector:
                     and self._schema.n_members
                 ):
                     schema_members = cast(
-                        list[Feature],
+                        "list[Feature]",
                         self._schema.members.to_list(),  # type: ignore
                     )
                     schema_feature_by_name = {f.name: f.id for f in schema_members}
                     filtered_records: list[Any] = [
                         r
-                        for r in cast(list[Feature], records)
+                        for r in cast("list[Feature]", records)
                         if r.name not in schema_feature_by_name
                         or r.id == schema_feature_by_name[r.name]
                     ]
                     records = cast(
-                        SQLRecordList[Any],
+                        "SQLRecordList[Any]",
                         SQLRecordList(filtered_records),
                     )
                 try:
@@ -2906,15 +4358,6 @@ class DataFrameCatManager:
         self._is_polars = is_polars_dataframe(self._dataset)
         self._dataset_setter = dataset_setter
         self._unique_values: dict[str, pd.Series] | None = None
-        columns = (
-            self._dataset.collect_schema().names()
-            if self._is_polars
-            else self._dataset.keys()
-        )
-        if maximal_set:
-            columns = [
-                col for col in columns if not re.match(LAMINDB_COLUMN_PREFIX_REGEX, col)
-            ]
         # Feature-type schemas store itype as Feature[<uid>]. Column names must
         # resolve inside that type, otherwise a same-named feature under another
         # type is an ambiguous match.
@@ -2927,9 +4370,7 @@ class DataFrameCatManager:
         ):
             type_uid = schema.itype[len("Feature[") : -1]
         self._cat_vectors["columns"] = CatVector(
-            values_getter=lambda: (
-                self._get_polars_columns() if self._is_polars else columns
-            ),
+            values_getter=self._get_columns,
             values_setter=self._set_columns,
             field=columns_field,
             key="columns"
@@ -2952,7 +4393,7 @@ class DataFrameCatManager:
             result = parse_dtype(index._dtype_str)[0]
             key = "index"
             self._cat_vectors[key] = CatVector(
-                values_getter=self._dataset.index,
+                values_getter=lambda: self._dataset.index,
                 values_setter=lambda new_values: setattr(
                     self._dataset, "index", new_values
                 ),
@@ -2997,6 +4438,16 @@ class DataFrameCatManager:
         if self._dataset_setter is not None:
             self._dataset_setter(dataset)
 
+    def _get_columns(self):
+        if self._is_polars:
+            return self._get_polars_columns()
+        columns = self._dataset.keys()
+        if self._maximal_set:
+            return [
+                col for col in columns if not re.match(LAMINDB_COLUMN_PREFIX_REGEX, col)
+            ]
+        return columns
+
     def _get_polars_columns(self) -> pd.Index:
         return pd.Index(
             [
@@ -3034,15 +4485,33 @@ class DataFrameCatManager:
             keys = self._cat_vectors_keys()
             if not keys:
                 return {}
-            query = self._dataset.select(
-                [pl.col(key).unique().implode().alias(key) for key in keys]
-            )
+            frame, aliases = _polars_with_literal_aliases(self._dataset, keys)
+            schema = frame.collect_schema()
+            expressions = []
+            for key in keys:
+                name = aliases.get(key, key)
+                expressions.append(
+                    self._unique_values_expression(pl.col(name), schema[name]).alias(
+                        key
+                    )
+                )
+            query = frame.select(expressions)
             if isinstance(query, pl.LazyFrame):
-                query = query.collect(engine="streaming")
+                query = _polars_collect_streaming(query)
             self._unique_values = {
                 key: pd.Series(query[key][0].to_list(), name=key) for key in keys
             }
         return self._unique_values
+
+    @staticmethod
+    def _unique_values_expression(column: Any, dtype: Any) -> Any:
+        import polars as pl
+
+        if isinstance(dtype, pl.List):
+            column = pl.struct(column.alias("value")).unique().struct.field("value")
+        else:
+            column = column.unique()
+        return column.implode()
 
     def _cat_vectors_keys(self) -> list[str]:
         columns = set(self._dataset.collect_schema().names())
@@ -3069,9 +4538,11 @@ class DataFrameCatManager:
                     return enum_dtype
                 return pl.Enum(categories)
 
-            dtype = self._dataset.collect_schema()[key]
+            frame, aliases = _polars_with_literal_aliases(self._dataset, [key])
+            name = aliases.get(key, key)
+            dtype = frame.collect_schema()[name]
             synonyms = self._cat_vectors[key]._synonyms or {}
-            expression = pl.col(key)
+            expression = pl.col(name)
             if isinstance(dtype, pl.List):
                 if isinstance(dtype.inner, pl.Enum):
                     dtype = pl.List(enum_including(dtype.inner, synonyms))
@@ -3087,7 +4558,10 @@ class DataFrameCatManager:
                 expression = expression.cast(pl.String).replace(synonyms)
             else:
                 expression = expression.replace(synonyms)
-            self._update_dataset(self._dataset.with_columns(expression.cast(dtype)))
+            frame = frame.with_columns(expression.cast(dtype).alias(name))
+            if aliases:
+                frame = frame.rename({alias: key for key, alias in aliases.items()})
+            self._update_dataset(frame)
         else:
             self._dataset[key] = values
 
