@@ -1112,7 +1112,8 @@ def _missing_artifact_key_error(
     return ValidationError(
         f"Cannot export feature {feature_name!r} because Artifact.key is missing or blank "
         f"for linked Artifact ID {artifact_id} on row ID {row_id}. "
-        "Assign a key to the artifact or select an Artifact.uid feature."
+        "Set the artifact's `key` and save it, or link it through a feature with "
+        "dtype `Artifact.uid`."
     )
 
 
