@@ -2055,6 +2055,13 @@ class Record(SQLRecord, HasType, HasParents, CanCurate, TracksRun, TracksUpdates
 
         `to_dataframe()` ensures that the columns are ordered according to the schema of the type and encodes fields like `uid` and `name`.
 
+        Because features are included by default, viewing or exporting a record frame
+        raises `ValidationError` if an exported feature links artifacts by key, as with
+        `dtype=ln.Artifact`, and a linked artifact has no key. The error names the
+        feature, the artifact and the row. Set the key and save the artifact, or link it
+        through a feature with dtype `Artifact.uid`. Features that read reverse links
+        with `values_through` export the UID of an artifact without a key instead.
+
         When the record frame schema defines :attr:`~lamindb.Schema.index`, the index feature is
         placed on `df.index` (named after the feature) and encoded metadata columns
         (`__lamindb_record_id__`, `__lamindb_record_uid__`, `__lamindb_record_name__`, etc.)

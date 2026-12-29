@@ -1,3 +1,4 @@
+import ast
 import os
 import re
 from datetime import UTC, date, datetime
@@ -793,6 +794,16 @@ def test_record_from_dataframe_bulk_save_paths():
         "from-df-kind": "from-df-alpha",
         "from-df-kinds": ["from-df-alpha", "from-df-beta"],
     }
+    supplied_kinds = {
+        "from-df-a": ["from-df-beta", "from-df-alpha"],
+        "from-df-b": ["from-df-alpha", "from-df-beta"],
+    }
+    exported = sheet.to_dataframe().set_index("__lamindb_record_name__")
+    assert exported["from-df-kinds"].to_dict() == supplied_kinds
+    csv_artifact = sheet.to_artifact()
+    csv = pd.read_csv(csv_artifact.cache(), index_col="__lamindb_record_name__")
+    assert csv["from-df-kinds"].map(ast.literal_eval).to_dict() == supplied_kinds
+    csv_artifact.delete(permanent=True)
 
     df2 = pd.DataFrame(
         {
@@ -1365,6 +1376,178 @@ def test_set_values_ignores_artifact_label_links(ccaplog):
         labeled.delete(permanent=True)
         label_feature.delete(permanent=True)
         score.delete(permanent=True)
+
+
+def test_record_export_keeps_links_of_replaced_feature_with_same_name():
+    feature_types = [
+        ln.Feature(name=f"replaced_type_{i}", is_type=True).save() for i in range(2)
+    ]
+    old, new = [
+        ln.Feature(name="replaced", dtype=dtype, type=feature_type).save()
+        for dtype, feature_type in zip(
+            [ln.ULabel, "list[cat[ULabel|Record]]"], feature_types
+        )
+    ]
+    schemas = [ln.Schema([feature]).save() for feature in [old, new]]
+    parent = ln.Record(name="replaced_parent", is_type=True).save()
+    sheet, other_sheet = [
+        ln.Record(name=name, is_type=True, schema=schema, type=parent).save()
+        for name, schema in zip(["replaced_sheet", "replaced_other_sheet"], schemas)
+    ]
+    labels = [ln.ULabel(name=f"replaced_label_{i}").save() for i in range(3)]
+    linked_record = ln.Record(name="replaced_record").save()
+    rows = [
+        ln.Record(name="old_row", type=sheet, features={old: labels[0]}).save(),
+        ln.Record(name="edited_row", type=sheet, features={old: labels[0]}).save(),
+        ln.Record(name="moved_row", type=sheet, features={old: labels[0]}).save(),
+        ln.Record(
+            name="other_row", type=other_sheet, features={new: [labels[1]]}
+        ).save(),
+    ]
+    artifact = None
+
+    def exported(record_type, **kwargs):
+        df = record_type.to_dataframe(**kwargs)
+        return df.set_index("__lamindb_record_name__")[new.name].dropna().to_dict()
+
+    try:
+        assert exported(parent, recurse=True) == {
+            "old_row": labels[0].name,
+            "edited_row": labels[0].name,
+            "moved_row": labels[0].name,
+            "other_row": labels[1].name,
+        }
+
+        sheet.schema = schemas[1]
+        sheet.save()
+        rows.append(
+            ln.Record(name="new_row", type=sheet, features={new: [labels[2]]}).save()
+        )
+        rows[1].features.add_values({new: [labels[2], labels[0], labels[1]]})
+        rows[2].features.add_values({new: [linked_record]})
+        expected = {
+            "old_row": [labels[0].name],
+            "edited_row": [labels[2].name, labels[0].name, labels[1].name],
+            "moved_row": [linked_record.name],
+            "new_row": [labels[2].name],
+        }
+        artifact = sheet.to_artifact()
+        csv = pd.read_csv(artifact.cache(), index_col="__lamindb_record_name__")
+        assert csv[new.name].map(ast.literal_eval).to_dict() == expected
+
+        old.delete()
+        assert exported(sheet) == expected
+    finally:
+        if artifact is not None:
+            artifact.delete(permanent=True)
+        for record in [*rows, sheet, other_sheet, parent, *schemas]:
+            record.delete(permanent=True)
+        for record in [old, new, *feature_types, *labels, linked_record]:
+            record.delete(permanent=True)
+
+
+@pytest.mark.parametrize(
+    ("old_dtype", "new_dtype", "is_exported_alone", "is_exported_with_new_value"),
+    [
+        (ln.ULabel, ln.Record, False, False),
+        (ln.Record, str, True, False),
+        (str, str, True, True),
+    ],
+)
+def test_record_export_uses_schema_feature_over_replaced_one(
+    old_dtype, new_dtype, is_exported_alone, is_exported_with_new_value
+):
+    feature_types = [
+        ln.Feature(name=f"superseded_type_{i}", is_type=True).save() for i in range(2)
+    ]
+    old, new = [
+        ln.Feature(name="superseded", dtype=dtype, type=feature_type).save()
+        for dtype, feature_type in zip([old_dtype, new_dtype], feature_types)
+    ]
+    other = ln.Feature(name="superseded_other", dtype=ln.ULabel).save()
+    schemas = [ln.Schema([feature, other]).save() for feature in [old, new]]
+    sheet = ln.Record(name="superseded_sheet", is_type=True, schema=schemas[0]).save()
+    label = ln.ULabel(name="superseded_ulabel").save()
+    record = ln.Record(name="superseded_record").save()
+    values = {ln.ULabel: label.name, ln.Record: record.name, str: "text"}
+    old_values = {"old_row": values[old_dtype]}
+    rows = [
+        ln.Record(
+            name="old_row",
+            type=sheet,
+            features={old: values[old_dtype], other: label.name},
+        ).save()
+    ]
+
+    def exported():
+        artifact = sheet.to_artifact()
+        csv = pd.read_csv(artifact.cache(), index_col="__lamindb_record_name__")
+        artifact.delete(permanent=True)
+        return csv[new.name].dropna().to_dict()
+
+    try:
+        sheet.schema = schemas[1]
+        sheet.save()
+        assert exported() == (old_values if is_exported_alone else {})
+
+        rows.append(
+            ln.Record(
+                name="new_row",
+                type=sheet,
+                features={new: values[new_dtype], other: label.name},
+            ).save()
+        )
+        new_values = {"new_row": values[new_dtype]}
+        if is_exported_with_new_value:
+            new_values |= old_values
+        assert exported() == new_values
+
+        old.delete()
+        assert exported() == {"new_row": values[new_dtype]}
+    finally:
+        for obj in [*rows, sheet, *schemas, old, new, other, *feature_types]:
+            obj.delete(permanent=True)
+        for obj in [label, record]:
+            obj.delete(permanent=True)
+
+
+def test_record_export_rejects_linked_artifact_without_key():
+    feature_types = [
+        ln.Feature(name=f"keyless_type_{i}", is_type=True).save() for i in range(2)
+    ]
+    old, new = [
+        ln.Feature(name="keyless", dtype=dtype, type=feature_type).save()
+        for dtype, feature_type in zip(
+            [ln.Artifact.uid, "list[cat[ULabel|Artifact]]"], feature_types
+        )
+    ]
+    schemas = [ln.Schema([feature]).save() for feature in [old, new]]
+    sheet = ln.Record(name="keyless_sheet", is_type=True, schema=schemas[0]).save()
+    label = ln.ULabel(name="keyless_label").save()
+    artifact = ln.Artifact(".gitignore", description="keyless").save()
+    keyed = ln.Artifact("README.md", key="keyless_sheet_keyed.md").save()
+    row = ln.Record(type=sheet, features={old: artifact}).save()
+    n_runs = ln.Run.objects.count()
+
+    try:
+        assert sheet.to_dataframe()[old.name].tolist() == [artifact.uid]
+
+        sheet.schema = schemas[1]
+        sheet.save()
+        message = f"'keyless' because .* ID {artifact.id}, linked on row ID {row.id},"
+        with pytest.raises(ln.errors.ValidationError, match=message):
+            sheet.to_artifact(key="keyless_sheet.csv")
+        assert not ln.Artifact.objects.filter(key="keyless_sheet.csv").exists()
+        assert ln.Run.objects.count() == n_runs
+
+        row.features.add_values({new: [label, keyed]})
+        exported = sheet.to_dataframe()[new.name].item()
+        assert sorted(exported) == [label.name, keyed.key]
+    finally:
+        for obj in [row, sheet, *schemas, old, new, *feature_types]:
+            obj.delete(permanent=True)
+        for obj in [artifact, keyed, label]:
+            obj.delete(permanent=True)
 
 
 def test_record_schema_index_with_name_feature_export():
