@@ -4372,3 +4372,38 @@ def test_feature_rejects_builtin_scalar_for_record_dtype():
     schema.delete(permanent=True)
     foo_feature.delete(permanent=True)
     foo_type.delete(permanent=True)
+
+
+def test_sheet_with_linked_artifact_without_key():
+    file = ln.Feature(name="sheet_file", dtype=ln.Artifact).save()
+    note = ln.Feature(name="sheet_note", dtype=str).save()
+    schema = ln.Schema(features=[file.with_config(optional=True), note]).save()
+    sheet = ln.Record(name="keyless-sheet", is_type=True, schema=schema).save()
+    artifact = ln.Artifact(".gitignore", description="keyless sheet file").save()
+    records = [
+        ln.Record(name=name, type=sheet, features=features).save()
+        for name, features in [
+            ("linked", {note: "linked", file: artifact}),
+            ("empty", {note: "empty"}),
+        ]
+    ]
+    n_runs = ln.Run.objects.count()
+
+    try:
+        for export in [
+            sheet.to_dataframe,
+            lambda: sheet.to_artifact(key="keyless-sheet.csv"),
+        ]:
+            with pytest.raises(ln.errors.ValidationError, match="has no key"):
+                export()
+        assert not ln.Artifact.objects.filter(key="keyless-sheet.csv").exists()
+        assert ln.Run.objects.count() == n_runs
+
+        artifact.key = "keyless-sheet-file"
+        artifact.save()
+        df = sheet.to_dataframe().set_index("__lamindb_record_name__")
+        assert df.loc["linked", file.name] == artifact.key
+        assert pd.isna(df.loc["empty", file.name])
+    finally:
+        for item in [*records, sheet, artifact, schema, file, note]:
+            item.delete(permanent=True)
