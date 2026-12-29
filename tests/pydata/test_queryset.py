@@ -316,7 +316,7 @@ def test_to_dataframe_exports_links_of_features_with_same_name():
 
         second.features.add_values({record_feature: linked_record})
         for feature, dtype in [
-            (replacement, "cat"),
+            (replacement, "cat ? str"),
             (other_registry, "cat[Run|removed.Type]"),
         ]:
             ln.Feature.filter(id=feature.id).update(_dtype_str=dtype)
@@ -540,29 +540,6 @@ def test_to_dataframe_keeps_text_feature_named_like_feature_linking_artifacts(
             record.delete(permanent=True)
         for feature in [text_feature, linking_feature, feature_type]:
             feature.delete(permanent=True)
-
-
-def test_to_dataframe_skips_linked_feature_with_outdated_dtype():
-    outdated = ln.Feature(name="outdated_dtype", dtype=str).save()
-    ln.Feature.filter(id=outdated.id).update(_dtype_str="cat ? str")
-    feature = ln.Feature(name="outdated_dtype_label", dtype=ln.ULabel).save()
-    label = ln.ULabel(name="outdated_dtype_label").save()
-    artifact = ln.Artifact(".gitignore", key="outdated_dtype").save()
-    transform = ln.Transform(key="outdated_dtype").save()
-    run = ln.Run(transform=transform).save()
-
-    try:
-        artifact.features.set_values({feature: label})
-        artifact.links_ulabel.create(ulabel=label, feature=outdated)
-        artifact.links_run.create(run=run, feature=outdated)
-
-        df = ln.Artifact.filter(id=artifact.id).to_dataframe(include="features")
-
-        assert df[feature.name].tolist() == [label.name]
-        assert outdated.name not in df.columns
-    finally:
-        for record in [artifact, run, transform, feature, outdated, label]:
-            record.delete(permanent=True)
 
 
 def test_to_dataframe_features_accepting_several_registries():
