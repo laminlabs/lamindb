@@ -945,7 +945,7 @@ def test_bulk_resave_trashed_records():
     ethnicities.delete(permanent=True)
 
 
-def test_failed_cleanup_keeps_and_reports_pending_artifacts(tmp_path):
+def test_failed_cleanup_keeps_and_reports_pending_artifacts(tmp_path, monkeypatch):
     from django.db import OperationalError, connection
 
     artifacts = []
@@ -956,15 +956,21 @@ def test_failed_cleanup_keeps_and_reports_pending_artifacts(tmp_path):
     uploaded, failed, later = artifacts
     (tmp_path / "failed.txt").unlink()
 
-    def refuse_delete(execute, sql, params, many, context):
-        if sql.startswith("DELETE"):
-            raise OperationalError("cannot delete")
-        return execute(sql, params, many, context)
+    def lock():
+        raise OperationalError("database is locked")
 
-    with connection.execute_wrapper(refuse_delete):
-        with pytest.raises(RuntimeError) as error:
-            ln.save(artifacts)
+    abort = ln.Artifact._abort_upload
+
+    def fail_to_commit(self, **kwargs):
+        with monkeypatch.context() as locked:
+            locked.setattr(connection, "commit", lock)
+            abort(self, **kwargs)
+
+    monkeypatch.setattr(ln.Artifact, "_abort_upload", fail_to_commit)
+    with pytest.raises(RuntimeError) as error:
+        ln.save(artifacts)
     assert isinstance(error.value.__cause__, FileNotFoundError)
+    assert "undoes database writes but not files" in str(error.value)
     finished, pending = str(error.value).split("did not finish saving")
     assert uploaded.uid in finished
     for artifact in [failed, later]:
