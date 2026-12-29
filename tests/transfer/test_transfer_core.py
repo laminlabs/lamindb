@@ -1,3 +1,5 @@
+import os
+
 import lamindb as ln
 import pandas as pd
 import pytest
@@ -1296,3 +1298,48 @@ def test_artifact_transfer_requires_type_of_linked_record():
         db1.Artifact.get(uid=source.uid).save(transfer="annotations")
     # the dtype of the feature must not create the sheet without its schema
     assert ln.Record.filter(uid=sheet.uid).one_or_none() is None
+
+
+def _execute_on(instance: str, *statements: str) -> None:
+    ln.connect(instance)
+    # `ln.connect()` reloads Django, which makes an earlier import stale
+    from django.db import connection
+
+    with connection.cursor() as cursor:
+        for statement in statements:
+            cursor.execute(statement)
+
+
+@pytest.mark.skipif(
+    os.getenv("LAMINDB_TEST_DB_VENDOR") == "postgresql",
+    reason="public clones are SQLite databases",
+)
+def test_artifact_transfer_from_public_clone():
+    ln.connect("testdb1")
+    record = ln.Record(name="transfer_ci_clone").save()
+    feature = ln.Feature(name="transfer_ci_clone", dtype=ln.Record).save()
+    source = ln.Artifact.from_dataframe(
+        pd.DataFrame({"a": [4]}), key="transfer-ci-clone.parquet"
+    ).save()
+    source.links_record.create(record=record, feature=feature)
+    # `import_db()` builds a clone with nullable foreign keys stored as text
+    _execute_on(
+        "testdb1",
+        "ALTER TABLE lamindb_artifactrecord RENAME TO original_links",
+        "CREATE TABLE lamindb_artifactrecord AS SELECT id, artifact_id, record_id,"
+        " CAST(feature_id AS TEXT) AS feature_id, created_at, created_by_id, run_id"
+        " FROM original_links",
+    )
+    try:
+        ln.connect("testdb2")
+        db1 = ln.DB(f"{ln.setup.settings.user.handle}/testdb1")
+        transferred = db1.Artifact.get(uid=source.uid).save(transfer="annotations")
+        link = transferred.links_record.get()
+        assert (link.record.uid, link.feature.uid) == (record.uid, feature.uid)
+    finally:
+        _execute_on(
+            "testdb1",
+            "DROP TABLE lamindb_artifactrecord",
+            "ALTER TABLE original_links RENAME TO lamindb_artifactrecord",
+        )
+        ln.connect("testdb2")

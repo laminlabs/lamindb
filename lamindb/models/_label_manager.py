@@ -187,8 +187,14 @@ def _read_links(labels) -> list[tuple[int, int | None]]:
     label_key = f"{labels.target_field_name}_id"
     if not hasattr(labels.through, "feature_id"):
         return [(id, None) for id in links.values_list(label_key, flat=True)]
+    # public SQLite clones store nullable foreign keys as text
+    to_id = Feature._meta.pk.to_python
     return sorted(
-        links.values_list(label_key, "feature_id"), key=lambda link: link[1] is None
+        (
+            (label_id, to_id(feature_id))
+            for label_id, feature_id in links.values_list(label_key, "feature_id")
+        ),
+        key=lambda link: link[1] is None,
     )
 
 
