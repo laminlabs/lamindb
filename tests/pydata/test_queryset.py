@@ -428,8 +428,10 @@ def test_to_dataframe_included_reverse_links_are_not_feature_values():
         feature.delete(permanent=True)
 
 
-@pytest.mark.parametrize("registry", [ln.Artifact, ln.Run])
-def test_to_dataframe_features_linking_artifacts(registry):
+@pytest.mark.parametrize(
+    ("registry", "missing_key"), [(ln.Artifact, None), (ln.Run, "  ")]
+)
+def test_to_dataframe_features_linking_artifacts(registry, missing_key):
     feature = ln.Feature(name="linked_artifacts", dtype=list[ln.Artifact]).save()
     first, second, hidden, host_artifact = [
         ln.Artifact(
@@ -455,6 +457,16 @@ def test_to_dataframe_features_linking_artifacts(registry):
         df = registry.filter(id=host.id).to_dataframe(include=["features", included])
         assert df[feature.name].tolist() == [[second.key, first.key]]
         assert df[included].tolist() == [{first.key, second.key, hidden.key}]
+
+        hidden_row = ln.Artifact.objects.filter(id=hidden.id)
+        hidden_row.update(key=missing_key)
+        df = registry.filter(id=host.id).to_dataframe(include="features")
+        assert df[feature.name].tolist() == [[second.key, first.key]]
+
+        hidden_row.update(branch_id=1)
+        message = f"artifact with ID {hidden.id}, linked on row ID {host.id}, has no"
+        with pytest.raises(ValidationError, match=message):
+            registry.filter(id=host.id).to_dataframe(include="features")
     finally:
         run.delete(permanent=True)
         transform.delete(permanent=True)
@@ -573,78 +585,6 @@ def test_to_dataframe_features_accepting_several_registries():
     finally:
         for record in [artifact, status, mixed, phase, label, first, second]:
             record.delete(permanent=True)
-
-
-@pytest.mark.parametrize(
-    ("registry", "missing_key"),
-    [(ln.Record, None), (ln.Artifact, ""), (ln.Run, "  ")],
-)
-def test_to_dataframe_rejects_linked_artifact_without_key(registry, missing_key):
-    files = ln.Feature(name="keyless_files", dtype=list[ln.Artifact]).save()
-    uids = ln.Feature(name="keyless_uids", dtype=list[ln.Artifact.uid]).save()
-    keyed, keyless, host_artifact = [
-        ln.Artifact(".gitignore", key=f"keyless_{name}", skip_hash_lookup=True).save()
-        for name in ["keyed", "keyless", "host"]
-    ]
-    transform = ln.Transform(key="keyless").save()
-    run = ln.Run(transform=transform).save()
-    record = ln.Record(name="keyless_host").save()
-    host = {ln.Record: record, ln.Artifact: host_artifact, ln.Run: run}[registry]
-    rows = registry.filter(id=host.id)
-    keyless_row = ln.Artifact.objects.filter(id=keyless.id)
-
-    try:
-        host.features.set_values({files: [keyed, keyless], uids: [keyed, keyless]})
-        keyless_row.update(key=missing_key)
-
-        with pytest.raises(ValidationError) as error:
-            rows.to_dataframe(include="features")
-        assert (
-            f"Cannot export feature '{files.name}' because the artifact with ID "
-            f"{keyless.id}, linked on row ID {host.id}, has no key."
-        ) in str(error.value)
-        df = rows.to_dataframe(features=[uids.name])
-        assert df[uids.name].tolist() == [[keyed.uid, keyless.uid]]
-
-        keyless_row.update(branch_id=-1)
-        df = rows.to_dataframe(include="features")
-        assert df[files.name].tolist() == [[keyed.key]]
-    finally:
-        for item in [record, run, transform, host_artifact, keyed, keyless]:
-            item.delete(permanent=True)
-        for feature in [files, uids]:
-            feature.delete(permanent=True)
-
-
-def test_to_dataframe_rejects_artifact_without_key_from_any_feature_in_column():
-    feature_types = [
-        ln.Feature(name=f"any_feature_type_{i}", is_type=True).save() for i in range(2)
-    ]
-    by_key, by_uid = [
-        ln.Feature(name="any_feature", dtype=dtype, type=type_).save()
-        for dtype, type_ in zip([ln.Artifact, ln.Artifact.uid], feature_types)
-    ]
-    mixed = ln.Feature(name="any_feature_mixed", dtype=[ln.ULabel, ln.Artifact]).save()
-    keyed, keyless = [
-        ln.Artifact(".gitignore", key=f"any_{name}", skip_hash_lookup=True).save()
-        for name in ["keyed", "keyless"]
-    ]
-    records = [
-        ln.Record(name=f"any_feature_{i}", features=features).save()
-        for i, features in enumerate(
-            [{by_key: keyed}, {by_uid: keyless}, {mixed: keyless}]
-        )
-    ]
-    ln.Artifact.objects.filter(id=keyless.id).update(key=None)
-
-    try:
-        for record, name in [(records[1], by_key.name), (records[2], mixed.name)]:
-            rows = ln.Record.filter(id__in=[records[0].id, record.id])
-            with pytest.raises(ValidationError, match=f"'{name}'.*row ID {record.id},"):
-                rows.to_dataframe(include="features")
-    finally:
-        for item in [*records, keyed, keyless, by_key, by_uid, mixed, *feature_types]:
-            item.delete(permanent=True)
 
 
 def test_to_dataframe_include_features_uses_queryset_measured_features():

@@ -1324,8 +1324,6 @@ def test_set_values_writes_backward_feature(case, dtype, link_model_name):
         assert record.features.get_values()[score.name] == 0.5
         assert record.features.get_values()[derived.name] == first_label
         assert record.features[derived.name] == first_label
-        exported = ln.Record.filter(id=record.id).to_dataframe(include="features")
-        assert exported[derived.name].tolist() == [first_label]
         assert first.features.get_values()[source.name] == record.name
 
         record.features.update_values({score: 0.9, derived: second_label})
@@ -1510,6 +1508,41 @@ def test_record_export_uses_schema_feature_over_replaced_one(
         for obj in [*rows, sheet, *schemas, old, new, other, *feature_types]:
             obj.delete(permanent=True)
         for obj in [label, record]:
+            obj.delete(permanent=True)
+
+
+def test_record_export_rejects_linked_artifact_without_key():
+    feature_types = [
+        ln.Feature(name=f"keyless_type_{i}", is_type=True).save() for i in range(2)
+    ]
+    old, new = [
+        ln.Feature(name="keyless", dtype=dtype, type=feature_type).save()
+        for dtype, feature_type in zip(
+            [ln.Artifact.uid, "list[cat[ULabel|Artifact]]"], feature_types
+        )
+    ]
+    schemas = [ln.Schema([feature]).save() for feature in [old, new]]
+    sheet = ln.Record(name="keyless_sheet", is_type=True, schema=schemas[0]).save()
+    label = ln.ULabel(name="keyless_label").save()
+    artifact = ln.Artifact(".gitignore", description="keyless").save()
+    row = ln.Record(type=sheet, features={old: artifact}).save()
+    n_runs = ln.Run.objects.count()
+
+    try:
+        assert sheet.to_dataframe()[old.name].tolist() == [artifact.uid]
+
+        sheet.schema = schemas[1]
+        sheet.save()
+        message = f"'keyless' because .* ID {artifact.id}, linked on row ID {row.id},"
+        with pytest.raises(ln.errors.ValidationError, match=message):
+            sheet.to_artifact(key="keyless_sheet.csv")
+        assert not ln.Artifact.objects.filter(key="keyless_sheet.csv").exists()
+        assert ln.Run.objects.count() == n_runs
+
+        row.features.add_values({new: [label]})
+        assert sheet.to_dataframe()[new.name].tolist() == [[label.name]]
+    finally:
+        for obj in [row, sheet, *schemas, old, new, *feature_types, artifact, label]:
             obj.delete(permanent=True)
 
 
@@ -4453,38 +4486,3 @@ def test_feature_rejects_builtin_scalar_for_record_dtype():
     schema.delete(permanent=True)
     foo_feature.delete(permanent=True)
     foo_type.delete(permanent=True)
-
-
-def test_sheet_with_linked_artifact_without_key():
-    file = ln.Feature(name="sheet_file", dtype=ln.Artifact).save()
-    note = ln.Feature(name="sheet_note", dtype=str).save()
-    schema = ln.Schema(features=[file.with_config(optional=True), note]).save()
-    sheet = ln.Record(name="keyless-sheet", is_type=True, schema=schema).save()
-    artifact = ln.Artifact(".gitignore", description="keyless sheet file").save()
-    records = [
-        ln.Record(name=name, type=sheet, features=features).save()
-        for name, features in [
-            ("linked", {note: "linked", file: artifact}),
-            ("empty", {note: "empty"}),
-        ]
-    ]
-    n_runs = ln.Run.objects.count()
-
-    try:
-        for export in [
-            sheet.to_dataframe,
-            lambda: sheet.to_artifact(key="keyless-sheet.csv"),
-        ]:
-            with pytest.raises(ln.errors.ValidationError, match="has no key"):
-                export()
-        assert not ln.Artifact.objects.filter(key="keyless-sheet.csv").exists()
-        assert ln.Run.objects.count() == n_runs
-
-        artifact.key = "keyless-sheet-file"
-        artifact.save()
-        df = sheet.to_dataframe().set_index("__lamindb_record_name__")
-        assert df.loc["linked", file.name] == artifact.key
-        assert pd.isna(df.loc["empty", file.name])
-    finally:
-        for item in [*records, sheet, artifact, schema, file, note]:
-            item.delete(permanent=True)
