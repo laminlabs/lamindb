@@ -667,41 +667,17 @@ def inject_index_into_feature_dict(record: Record, dictionary: dict[str, Any]) -
                 dictionary[target_feature.name] = value
 
 
-def _export_row_records(
-    df: pd.DataFrame,
-    records: list[Record],
-    *,
-    encoded_id: str,
-    encoded_name: str,
-) -> list[Record | None]:
-    records_by_id = {record.id: record for record in records}
-    records_by_name = {
-        record.name: record for record in records if record.name is not None
-    }
-    if df.index.name in {encoded_id, "id"}:
-        return [records_by_id.get(record_id) for record_id in df.index]
-    if encoded_id in df.columns:
-        return [records_by_id.get(record_id) for record_id in df[encoded_id]]
-    if "id" in df.columns:
-        return [records_by_id.get(record_id) for record_id in df["id"]]
-    if "name" in df.columns:
-        return [records_by_name.get(name) for name in df["name"]]
-    if encoded_name in df.columns:
-        return [records_by_name.get(name) for name in df[encoded_name]]
-    if df.index.name == "name":
-        return [records_by_name.get(name) for name in df.index]
-    return [records_by_name.get(name) for name in df.index]
-
-
 def fill_values_through_in_export_dataframe(
     df: pd.DataFrame,
     records: Iterable[Record],
     features: Iterable[Feature],
     *,
-    encoded_id: str,
-    encoded_name: str,
+    record_ids: Iterable[int],
 ) -> pd.DataFrame:
-    """Fill `values_through` columns from Record fields and reverse links."""
+    """Fill `values_through` columns from Record fields and reverse links.
+
+    `record_ids` names the exported record of each row, in row order.
+    """
     import pandas as pd
 
     feature_list = list(features)
@@ -717,16 +693,14 @@ def fill_values_through_in_export_dataframe(
     ]
     if not field_features and not reverse_features:
         return df
-    if df.empty:
+    if len(df) == 0:
         for feature, _ in (*field_features, *reverse_features):
             if feature.name not in df.columns:
                 df[feature.name] = pd.Series(dtype="object")
         return df
 
-    records_list = list(records)
-    row_records = _export_row_records(
-        df, records_list, encoded_id=encoded_id, encoded_name=encoded_name
-    )
+    records_by_id = {record.id: record for record in records}
+    row_records = [records_by_id[record_id] for record_id in record_ids]
     for feature, field_name in field_features:
         values = [
             _feature_value_from_mapped_record_field(record, feature, field_name)
@@ -737,7 +711,7 @@ def fill_values_through_in_export_dataframe(
     if reverse_features:
         source_features = {
             feature.uid: feature
-            for feature in Feature.objects.filter(
+            for feature in Feature.objects.using(row_records[0]._state.db).filter(
                 uid__in={source_uid for _, source_uid in reverse_features}
             )
         }

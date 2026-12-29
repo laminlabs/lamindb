@@ -142,14 +142,11 @@ class RecordSet(Iterable):
             limit=limit_arg,
             order_by=order_by_arg,
             record_metadata=include_record_metadata,
+            _index_by_id=True,
         )
-        if not include_record_metadata and record_type.schema is not None:
-            schema_feature_names = set(
-                record_type.schema.members.values_list("name", flat=True)
-            )
-            pk_name = record_type._meta.pk.name
-            if pk_name in df.columns and pk_name not in schema_feature_names:
-                df = df.drop(columns=[pk_name])
+        record_ids = df.index
+        if len(df) == 0 and not include_record_metadata:
+            df = df.drop(columns=[record_type._meta.pk.name])
         encoded_id = encode_lamindb_fields_as_columns(record_type.__class__, "id")
         assert isinstance(encoded_id, str)  # noqa: S101
         encoded_uid = encode_lamindb_fields_as_columns(record_type.__class__, "uid")
@@ -206,10 +203,9 @@ class RecordSet(Iterable):
             fill_features = load_values_through_features(using=qs.db)
         df = fill_values_through_in_export_dataframe(
             df,
-            qs,
+            qs.all(),
             fill_features,
-            encoded_id=encoded_id,
-            encoded_name=encoded_name,
+            record_ids=record_ids,
         )
         df = reorder_subset_columns_in_df(df, desired_order, position=0)  # type: ignore
         if schema_features is not None and record_type.schema is not None:
