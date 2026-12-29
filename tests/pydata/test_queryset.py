@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import bionty as bt
 import lamindb as ln
+import pandas as pd
 import pytest
 from django.core.exceptions import FieldError
 from django.db import connections
@@ -404,6 +405,82 @@ def test_to_dataframe_run_ignores_features_of_linking_artifacts():
     finally:
         for record in [owned, used, run, transform, owners, inputs]:
             record.delete(permanent=True)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "is_artifact_value_exported"),
+    [("cat[Run.uid|Artifact.uid]", True), ("cat[Artifact.uid|Run.uid]", False)],
+)
+def test_to_dataframe_feature_accepting_runs_and_artifacts(
+    dtype, is_artifact_value_exported
+):
+    either = ln.Feature(name="run_or_artifact", dtype=dtype).save()
+    inputs = ln.Feature(name="run_or_artifact_inputs", dtype=ln.Artifact.uid).save()
+    owner = ln.Feature(name="run_or_artifact_owner", dtype=ln.Run.uid).save()
+    transform = ln.Transform(key="run_or_artifact").save()
+    run = ln.Run(transform=transform).save()
+    artifact, source = [
+        ln.Artifact(
+            ".gitignore", key=f"run_or_artifact_{name}", skip_hash_lookup=True
+        ).save()
+        for name in ["artifact", "source"]
+    ]
+
+    try:
+        artifact.features.set_values({either: run, owner: run})
+        source.features.set_values({either: artifact})
+        run.features.add_values({inputs: source})
+
+        run_df = ln.Run.filter(id=run.id).to_dataframe(include="features")
+        assert run_df[inputs.name].tolist() == [source.uid]
+        assert either.name not in run_df.columns
+
+        df = ln.Artifact.filter(id__in=[artifact.id, source.id]).to_dataframe(
+            features=[either.name, owner.name]
+        )
+        assert df.loc[source.id, either.name] == artifact.uid
+        assert df.loc[artifact.id, owner.name] == run.uid
+        if is_artifact_value_exported:
+            assert df.loc[artifact.id, either.name] == run.uid
+        else:
+            assert pd.isna(df.loc[artifact.id, either.name])
+    finally:
+        for record in [artifact, source, run, transform, either, inputs, owner]:
+            record.delete(permanent=True)
+
+
+@pytest.mark.parametrize(
+    ("registry", "dtype"),
+    [
+        (ln.Run, "cat[Run.uid]"),
+        (ln.Run, "cat[Run.uid|Artifact.uid]"),
+    ],
+)
+def test_to_dataframe_keeps_text_feature_named_like_feature_of_linking_object(
+    registry, dtype
+):
+    feature_type = ln.Feature(name="linking_type", is_type=True).save()
+    text_feature = ln.Feature(name="linking_note", dtype=str).save()
+    linking_feature = ln.Feature(
+        name=text_feature.name, dtype=dtype, type=feature_type
+    ).save()
+    transform = ln.Transform(key="linking_note").save()
+    run = ln.Run(transform=transform).save()
+    artifact = ln.Artifact(".gitignore", key="linking_note").save()
+    host, linking = (run, artifact) if registry is ln.Run else (artifact, run)
+
+    try:
+        host.features.add_values({text_feature: "note"})
+        linking.features.add_values({linking_feature: host})
+
+        df = registry.filter(id=host.id).to_dataframe(include="features")
+
+        assert df[text_feature.name].tolist() == ["note"]
+    finally:
+        for record in [artifact, run, transform]:
+            record.delete(permanent=True)
+        for feature in [text_feature, linking_feature, feature_type]:
+            feature.delete(permanent=True)
 
 
 def test_to_dataframe_features_accepting_several_registries():

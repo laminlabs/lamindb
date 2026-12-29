@@ -501,6 +501,22 @@ def feature_value_column(link_attr: str, registry_str: str, field: str) -> str:
     return f"{link_attr}__{registry_str.replace('.', '_')}_value__{field}"
 
 
+def get_exported_dtypes(registry: Registry, feature: Feature) -> list[dict[str, Any]]:
+    """Components of the feature dtype whose linked values `registry` exports."""
+    from lamindb.models import Artifact, Run
+    from lamindb.models.feature import parse_dtype
+
+    dtypes = parse_dtype(feature._dtype_str)
+    registries = [dtype["registry"] for dtype in dtypes]
+    if Artifact in registries and Run in registries:
+        # `ArtifactRun` doesn't store whether a value was set on the artifact or the run
+        if registry is Run:
+            return [dtype for dtype in dtypes if dtype["registry"] is not Artifact]
+        if registry is Artifact and registries[0] is not Run:
+            return [dtype for dtype in dtypes if dtype["registry"] is not Run]
+    return dtypes
+
+
 def get_feature_annotate_kwargs(
     registry: Registry,
     features: list[str] | str | None,
@@ -509,7 +525,6 @@ def get_feature_annotate_kwargs(
     from lamindb.models import (
         Artifact,
         ArtifactJsonValue,
-        ArtifactRun,
         Feature,
         Record,
         RecordJson,
@@ -517,7 +532,6 @@ def get_feature_annotate_kwargs(
         RunJsonValue,
         ULabel,
     )
-    from lamindb.models.feature import parse_dtype
 
     registry = concrete_model(registry)
     assert registry in {Artifact, Record, Run}, (
@@ -557,14 +571,19 @@ def get_feature_annotate_kwargs(
                 .filter(run_id__in=ids_list)
                 .values_list("jsonvalue__feature_id", flat=True)
             )
-            feature_ids += (
-                ArtifactRun.objects.using(qs.db)
+            feature_ids += [
+                feature.id
+                for feature in Feature.connect(qs.db)
                 .filter(
-                    run_id__in=ids_list,
-                    feature___dtype_str__contains="Artifact",
+                    links_artifactrun__run_id__in=ids_list,
+                    _dtype_str__contains="Artifact",
                 )
-                .values_list("feature_id", flat=True)
-            )
+                .distinct()
+                if any(
+                    dtype["registry"] is Artifact
+                    for dtype in get_exported_dtypes(registry, feature)
+                )
+            ]
         elif registry is Record:
             # this request is not strictly necessary, but it makes the resulting reshaped
             # dataframe consistent
@@ -641,7 +660,7 @@ def get_feature_annotate_kwargs(
     for feature in feature_qs:
         dtype_str = feature._dtype_str
         if dtype_str.startswith("cat[") or dtype_str.startswith("list[cat["):
-            for dtype in parse_dtype(dtype_str):
+            for dtype in get_exported_dtypes(registry, feature):
                 cat_feature_fields[dtype["registry_str"]].add(dtype["field_str"])
     # Get relationships of labels and features
     link_models_on_models = {
@@ -934,6 +953,7 @@ def reshape_annotate_result(
 
     if links_features:
         result_encoded = process_links_features(
+            registry,
             df_encoded,
             result_encoded,
             links_features,
@@ -1068,6 +1088,7 @@ def reshape_annotate_result(
 
 
 def process_links_features(
+    registry: Registry,
     df: pd.DataFrame,
     result: pd.DataFrame,
     feature_id_cols: list[str],
@@ -1077,12 +1098,10 @@ def process_links_features(
     """Process links_XXX feature columns."""
     import pandas as pd
 
-    from lamindb.models.feature import parse_dtype
-
     for feature in feature_qs:
         if feature.name in result.columns:
             continue
-        dtypes = parse_dtype(feature._dtype_str)
+        dtypes = get_exported_dtypes(registry, feature)
         linked_values = []
         # a feature can link values from several registries
         for feature_id_col in feature_id_cols:
