@@ -151,23 +151,29 @@ def save(
             _prepare_cross_instance_create(record, using)
         _ensure_using_connection(Artifact, using)
         in_transaction = connections[using or "default"].in_atomic_block
-        # A copy without an upload would overwrite the reservation of the same artifact.
         upload_uids = {r.uid for r in artifacts if _has_upload(r) or r._storage_ongoing}
-        copies_first = sorted(
-            artifacts,
-            key=lambda r: (
-                _has_upload(r) or r._storage_ongoing or r.uid not in upload_uids
-            ),
-        )
+
+        def is_older_copy(r: Artifact) -> bool:
+            return r.uid in upload_uids and not (_has_upload(r) or r._storage_ongoing)
+
         with transaction.atomic(using=using):
-            for record in copies_first:
+            # An older copy would overwrite the reservation of the same artifact.
+            for record in sorted(artifacts, key=is_older_copy, reverse=True):
                 if _has_upload(record):
                     record._reserve(using=using)
                     # `_reserve()` counts the block above as the caller's transaction
                     record._is_reserved_in_transaction = in_transaction
                 else:
                     record._check_upload_owner()
+                    token = None
+                    if is_older_copy(record):
+                        row = Artifact.objects.using(using).filter(uid=record.uid)
+                        aux = row.select_for_update().values_list("_aux", flat=True)
+                        token = (aux.first() or {}).get("so")
                     super(Artifact, record).save(using=using)
+                    if token is not None:
+                        # `_reserve()` has to see that an earlier upload stopped
+                        row.update(_aux={**(record._aux or {}), "so": token})
         store_artifacts(artifacts, using=using)
 
     # this function returns None as potentially 10k records might be saved
