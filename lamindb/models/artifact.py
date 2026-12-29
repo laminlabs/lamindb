@@ -2639,15 +2639,18 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         token = None if committed is None else (committed["_aux"] or {}).get("so")
         if token is not None and not self._storage_ongoing:
             _raise_upload_in_progress()
-        published_values = None
         if token is None:
-            published_values = committed
-        elif token == self._upload_token and not self._storage_changed:
-            published_values = self._published_values
-        self._owns_storage = False
-        # Without published values, a pending row was left by a stopped upload.
-        self._storage_changed = token is not None and published_values is None
-        self._published_values = published_values
+            self._published_values = committed
+            self._owns_storage = False
+            self._storage_changed = False
+        elif token != self._upload_token or self._storage_changed:
+            # a stopped upload, which may have replaced published content
+            self._published_values = None
+            self._owns_storage = False
+            self._storage_changed = True
+        elif self._owns_storage:
+            # the content at the path is from the last attempt of this object
+            self._owns_storage = not self._has_published_storage(using)
         self._assign_storage_ongoing()
         super().save(**kwargs)
         self._check_upload_owner()
@@ -2739,7 +2742,6 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
             )
             if row is None:
                 return
-            is_published = self._published_values is not None
             if self._owns_storage:
                 storage_key = paths.auto_storage_key_from_artifact(self)
                 try:
@@ -2748,7 +2750,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
                     )
                 except Exception as error:
                     logger.warning(f"clean up of {storage_key} failed: {error}")
-                    if not is_published:
+                    if self._published_values is None:
                         return
             self._release_reservation(using=using)
 

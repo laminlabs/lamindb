@@ -548,7 +548,7 @@ def upload_artifact(
         previous = None
         try:
             previous = paths.stat_uncached(storage_path)
-            artifact._owns_storage = previous is None
+            artifact._owns_storage = artifact._owns_storage or previous is None
         except PermissionError:
             logger.debug(f"no permission to check whether {storage_path} exists")
         is_recovery = artifact._storage_changed
