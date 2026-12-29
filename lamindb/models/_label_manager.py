@@ -176,7 +176,9 @@ def save_validated_records(
     return _save_validated_records(records)
 
 
-def _read_links(labels) -> list[tuple[int, int | None]]:
+def _read_links(
+    labels, label_ids: set[int] | None = None
+) -> list[tuple[int, int | None]]:
     """Read label and feature ids in stored order, links with a feature first."""
     links = (
         labels.through.objects.using(labels.instance._state.db)
@@ -184,6 +186,8 @@ def _read_links(labels) -> list[tuple[int, int | None]]:
         .order_by("pk")
     )
     label_key = f"{labels.target_field_name}_id"
+    if label_ids is not None:
+        links = links.filter(**{f"{label_key}__in": label_ids})
     if not hasattr(labels.through, "feature_id"):
         return [(id, None) for id in links.values_list(label_key, flat=True)]
     # public SQLite clones store nullable foreign keys as text
@@ -378,9 +382,10 @@ class LabelManager:
             ]
             # a collection stores one link per ulabel, whatever its feature
             one_per_label = {source_field, label_field} in map(set, unique_fields)
+            copied_ids = {label_ids[related_name, id] for id, _ in source_links}
             stored = {
                 label_id if one_per_label else (label_id, feature_id)
-                for label_id, feature_id in _read_links(manager)
+                for label_id, feature_id in _read_links(manager, copied_ids)
             }
             links = []
             for source_label_id, source_feature_id in source_links:
