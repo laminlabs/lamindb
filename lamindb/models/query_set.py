@@ -1199,20 +1199,23 @@ def process_links_features(
         if feature.name in result.columns:
             continue
         name_links = feature_links.get(feature.name, [])
+        # public SQLite clones store nullable foreign keys as text
+        link_feature_ids = {
+            link.prefix: pd.to_numeric(df[f"{link.prefix}__feature_id"])
+            for link in name_links
+        }
         schema_feature_rows: set[int] = set()
         for link in name_links:
             if link.is_schema_feature:
-                is_linked = df[f"{link.prefix}__feature_id"] == feature.id
+                is_linked = link_feature_ids[link.prefix] == feature.id
                 schema_feature_rows |= set(df[pk_name][is_linked])
         linked_values = []
         # a feature can link values from several registries
         for prefix, value_col, feature_ids, _ in name_links:
-            # public SQLite clones store nullable foreign keys as text
-            link_feature_ids = pd.to_numeric(df[f"{prefix}__feature_id"])
             links = df[
-                link_feature_ids.isin(feature_ids)
+                link_feature_ids[prefix].isin(feature_ids)
                 & (
-                    (link_feature_ids == feature.id)
+                    (link_feature_ids[prefix] == feature.id)
                     | ~df[pk_name].isin(schema_feature_rows)
                 )
             ]
