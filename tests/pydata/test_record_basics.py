@@ -1,3 +1,4 @@
+import ast
 import os
 import re
 from datetime import UTC, date, datetime
@@ -822,7 +823,6 @@ def test_record_from_dataframe_bulk_save_paths():
 def test_record_schema_index_stored_on_name():
     """Schema.index is stored on Record.name and surfaced on df.index / get_values."""
     from lamindb.models.record import (
-        _export_row_records,
         apply_schema_index_to_export_dataframe,
         coerce_index_value_to_record_name,
         pop_index_from_feature_dictionary,
@@ -929,40 +929,6 @@ def test_record_schema_index_stored_on_name():
     )
     assert exported.index.tolist() == ["S-001"]
     assert exported.loc["S-001", "score"] == 1.5
-
-    encoded_id = "__lamindb_record_id__"
-    encoded_name = "__lamindb_record_name__"
-    export_records = [record]
-    assert _export_row_records(
-        pd.DataFrame({encoded_id: [record.id]}),
-        export_records,
-        encoded_id=encoded_id,
-        encoded_name=encoded_name,
-    ) == [record]
-    assert _export_row_records(
-        pd.DataFrame({"id": [record.id]}),
-        export_records,
-        encoded_id=encoded_id,
-        encoded_name=encoded_name,
-    ) == [record]
-    assert _export_row_records(
-        pd.DataFrame({"name": [record.name]}),
-        export_records,
-        encoded_id=encoded_id,
-        encoded_name=encoded_name,
-    ) == [record]
-    assert _export_row_records(
-        pd.DataFrame({encoded_name: [record.name]}),
-        export_records,
-        encoded_id=encoded_id,
-        encoded_name=encoded_name,
-    ) == [record]
-    assert _export_row_records(
-        pd.DataFrame({"score": [1.5]}, index=pd.Index([record.name], name="name")),
-        export_records,
-        encoded_id=encoded_id,
-        encoded_name=encoded_name,
-    ) == [record]
 
     # artifact export/load round-trip with index in CSV
     artifact = sheet.to_artifact()
@@ -1367,34 +1333,97 @@ def test_set_values_ignores_artifact_label_links(ccaplog):
         score.delete(permanent=True)
 
 
-def test_record_schema_index_with_name_feature_export():
-    """Keep a regular name feature separate from the schema index on Record.name."""
-    sample_id = ln.Feature(name="name_export_sample_id", dtype=str).save()
-    name_feature = ln.Feature(name="name", dtype=str).save()
+@pytest.mark.parametrize(
+    "label_name, dtype, labels",
+    [
+        ("name", str, ["sample-2", "sample-1"]),
+        ("name", str, ["sample-1", "sample-1"]),
+        ("id", int, [1101, 1102]),
+        ("id", int, [None, None]),
+    ],
+)
+def test_record_schema_index_with_field_named_feature_export(label_name, dtype, labels):
+    """A feature named like a Record field never decides which record fills a row."""
+    sample_id = ln.Feature(name="row_identity_sample_id", dtype=str).save()
+    label = ln.Feature(name=label_name, dtype=dtype).save()
+    reference = ln.Feature(
+        name="row_identity_reference", dtype=str, values_through="reference"
+    ).save()
+    source = ln.Feature(name="row_identity_source", dtype=ln.Record).save()
+    assays = ln.Feature(
+        name="row_identity_assays", dtype=list[ln.Record], values_through=source
+    ).save()
     schema = ln.Schema(
-        features=[name_feature], index=sample_id, name="name-feature-export-schema"
+        features=[
+            label.with_config(optional=True),
+            reference,
+            assays.with_config(optional=True),
+        ],
+        index=sample_id,
+        name="row-identity-schema",
     ).save()
-    sheet = ln.Record(
-        name="name-feature-export-sheet", is_type=True, schema=schema
+    sheet = ln.Record(name="row-identity-sheet", is_type=True, schema=schema).save()
+    samples = ln.Record.from_dataframe(
+        pd.DataFrame(
+            {reference.name: ["ref-1", "ref-2"]}
+            | ({} if labels == [None, None] else {label_name: labels}),
+            index=pd.Index(["sample-1", "sample-2"], name=sample_id.name),
+        ),
+        type=sheet,
     ).save()
-    expected = pd.DataFrame(
-        {"name": ["antibody-A", "antibody-B"]},
-        index=pd.Index(["sample-1", "sample-2"], name=sample_id.name),
-    )
-    records = ln.Record.from_dataframe(expected, type=sheet)
-    records.save()
-
-    try:
-        pd.testing.assert_frame_equal(sheet.to_dataframe(), expected)
-        pd.testing.assert_frame_equal(
-            ln.Record.filter(type=sheet).to_dataframe(include="features"), expected
+    assay_records = [
+        ln.Record(name=name, features={source: sample}).save()
+        for name, sample in (
+            ("Alpha", samples[0]),
+            ("Beta", samples[0]),
+            ("Gamma", samples[1]),
         )
+    ]
+    expected = {
+        "sample-1": [labels[0], "ref-1", ["Alpha", "Beta"]],
+        "sample-2": [labels[1], "ref-2", ["Gamma"]],
+    }
+
+    def rows(df):
+        assert df.index.name == sample_id.name
+        assert df.columns.tolist() == [label_name, reference.name, assays.name]
+        return {
+            sample: [None if pd.isna(row[0]) else row[0], *row[1:]]
+            for sample, row in zip(df.index, df.values.tolist(), strict=True)
+        }
+
+    artifacts = []
+
+    def csv_rows(artifact):
+        artifacts.append(artifact)
+        df = pd.read_csv(artifact.path, index_col=sample_id.name)
+        df[assays.name] = df[assays.name].map(ast.literal_eval)
+        return rows(df)
+
+    records = ln.Record.filter(type=sheet)
+    try:
+        assert dict(records.values_list("name", "reference")) == {
+            "sample-1": "ref-1",
+            "sample-2": "ref-2",
+        }
+        assert rows(sheet.to_dataframe()) == expected
+        assert rows(records.to_dataframe(include="features")) == expected
+        assert csv_rows(sheet.to_artifact()) == expected
+        for sample, artifact in (
+            ("sample-1", records.to_artifact(limit=1)),
+            ("sample-2", records.filter(name="sample-2").to_artifact()),
+        ):
+            assert csv_rows(artifact) == {sample: expected[sample]}
     finally:
-        ln.Record.filter(type=sheet).delete(permanent=True)
+        for artifact in artifacts:
+            artifact.delete(permanent=True)
+        for record in assay_records:
+            record.delete(permanent=True)
+        records.delete(permanent=True)
         sheet.delete(permanent=True)
-        schema.delete(permanent=True)
-        sample_id.delete(permanent=True)
-        name_feature.delete(permanent=True)
+        ln.Schema.filter(features=reference).delete(permanent=True)
+        for feature in (assays, source, reference, label, sample_id):
+            feature.delete(permanent=True)
 
 
 def test_record_schema_index_stored_on_name_with_link_feature_export_bug():
