@@ -366,6 +366,7 @@ def test_to_dataframe_features_linking_artifacts(registry):
 
     try:
         host.features.set_values({feature: [second, hidden, first]})
+        first.features.set_values({feature: [host_artifact]})
         hidden.branch_id = 0
         hidden.save()
 
