@@ -280,27 +280,44 @@ def test_to_dataframe_linked_lists_follow_link_order(registry):
             record.delete(permanent=True)
 
 
-def test_to_dataframe_linked_list_ignores_other_feature_with_same_name():
+def test_to_dataframe_exports_links_of_features_with_same_name():
     feature_types = [
-        ln.Feature(name=f"linked_list_type_{i}", is_type=True).save() for i in range(2)
+        ln.Feature(name=f"same_name_type_{i}", is_type=True).save() for i in range(3)
     ]
-    list_feature, scalar_feature = [
-        ln.Feature(name="linked_list_shared_name", dtype=dtype, type=type_).save()
-        for dtype, type_ in zip([list[ln.ULabel], ln.ULabel], feature_types)
+    chosen, replacement, unrelated = [
+        ln.Feature(name="same_name", dtype=dtype, type=type_).save()
+        for dtype, type_ in zip(
+            [list[ln.ULabel], list[ln.ULabel.uid], ln.Record], feature_types
+        )
     ]
-    labels = [ln.ULabel(name=f"linked_list_label_{i}").save() for i in range(2)]
-    artifact = ln.Artifact(".gitignore", key="linked_list_shared_name").save()
+    record_feature = ln.Feature(name="same_name_record", dtype=ln.Record).save()
+    labels = [ln.ULabel(name=f"same_name_label_{i}").save() for i in range(3)]
+    linked_record = ln.Record(name="same_name_record").save()
+    first, second = [
+        ln.Artifact(".gitignore", key=f"same_name_{name}", skip_hash_lookup=True).save()
+        for name in ["first", "second"]
+    ]
 
     try:
-        artifact.features.set_values({list_feature: [labels[0]]})
-        artifact.features.add_values({scalar_feature: labels[1]})
+        first.features.set_values({chosen: [labels[1], labels[0]]})
+        first.features.add_values({replacement: [labels[2], labels[1]]})
+        first.features.add_values({unrelated: linked_record})
+        second.features.set_values(
+            {replacement: [labels[2], labels[0]], record_feature: linked_record}
+        )
 
-        df = ln.Artifact.filter(id=artifact.id).to_dataframe(include="features")
+        df = ln.Artifact.filter(id__in=[first.id, second.id]).to_dataframe(
+            include="features"
+        )
 
-        assert df[list_feature.name].tolist() == [[labels[0].name]]
+        assert df[chosen.name].to_dict() == {
+            first.id: [labels[1].name, labels[0].name, labels[2].name],
+            second.id: [labels[2].name, labels[0].name],
+        }
     finally:
-        artifact.delete(permanent=True)
-        for record in [list_feature, scalar_feature, *feature_types, *labels]:
+        for record in [first, second, chosen, replacement, unrelated]:
+            record.delete(permanent=True)
+        for record in [record_feature, *feature_types, *labels, linked_record]:
             record.delete(permanent=True)
 
 
@@ -393,8 +410,11 @@ def test_to_dataframe_feature_accepting_runs_and_artifacts(
     dtype, is_artifact_value_exported
 ):
     either = ln.Feature(name="run_or_artifact", dtype=dtype).save()
-    inputs = ln.Feature(name="run_or_artifact_inputs", dtype=ln.Artifact.uid).save()
-    owner = ln.Feature(name="run_or_artifact_owner", dtype=ln.Run.uid).save()
+    owner_type = ln.Feature(name="run_or_artifact_owner", is_type=True).save()
+    inputs, owner = [
+        ln.Feature(name="run_or_artifact_link", dtype=dtype, type=type_).save()
+        for dtype, type_ in [(ln.Artifact.uid, None), (ln.Run.uid, owner_type)]
+    ]
     transform = ln.Transform(key="run_or_artifact").save()
     run = ln.Run(transform=transform).save()
     artifact, source = [
@@ -409,24 +429,26 @@ def test_to_dataframe_feature_accepting_runs_and_artifacts(
         source.features.set_values({either: artifact})
         run.features.add_values({inputs: source})
 
-        run_df = ln.Run.filter(id=run.id).to_dataframe(
-            features=[inputs.name, either.name, owner.name]
-        )
+        run_df = ln.Run.filter(id=run.id).to_dataframe(include="features")
         assert run_df[inputs.name].tolist() == [source.uid]
-        assert {either.name, owner.name}.isdisjoint(run_df.columns)
+        run_df = ln.Run.filter(id=run.id).to_dataframe(features=[either.name])
+        assert either.name not in run_df.columns
 
         df = ln.Artifact.filter(id__in=[artifact.id, source.id]).to_dataframe(
-            features=[either.name, owner.name]
+            include="features"
         )
         assert df.loc[source.id, either.name] == artifact.uid
         assert df.loc[artifact.id, owner.name] == run.uid
+        assert pd.isna(df.loc[source.id, owner.name])
         if is_artifact_value_exported:
             assert df.loc[artifact.id, either.name] == run.uid
         else:
             assert pd.isna(df.loc[artifact.id, either.name])
     finally:
-        for record in [artifact, source, run, transform, either, inputs, owner]:
+        for record in [artifact, source, run, transform]:
             record.delete(permanent=True)
+        for feature in [either, inputs, owner, owner_type]:
+            feature.delete(permanent=True)
 
 
 @pytest.mark.parametrize(

@@ -662,11 +662,20 @@ def get_feature_annotate_kwargs(
         feature_qs = feature_qs.filter(id__in=unique_feature_ids)
     # Get the categorical features and the fields to annotate
     cat_feature_fields = defaultdict(set)
-    cat_feature_ids = defaultdict(list)
+    cat_feature_names = defaultdict(set)
     for feature in feature_qs:
         for dtype in get_exported_dtypes(registry, feature):
             cat_feature_fields[dtype["registry_str"]].add(dtype["field_str"])
-            cat_feature_ids[dtype["registry_str"]].append(feature.id)
+            cat_feature_names[dtype["registry_str"]].add(feature.name)
+    # Links of any feature with the same name fill the column. A sheet can have rows
+    # from before its schema feature was replaced, and that feature can be in the trash.
+    linked_feature_ids = defaultdict(list)
+    for feature in Feature.objects.using(qs.db).filter(
+        name__in=set().union(*cat_feature_names.values()), _dtype_str__isnull=False
+    ):
+        for dtype in get_exported_dtypes(registry, feature):
+            if feature.name in cat_feature_names[dtype["registry_str"]]:
+                linked_feature_ids[dtype["registry_str"]].append(feature.id)
     # Get relationships of labels and features
     link_models_on_models = {
         getattr(
@@ -729,7 +738,7 @@ def get_feature_annotate_kwargs(
         filtered_relations[filtered_link_name] = FilteredRelation(
             link_attr,
             condition=Q(
-                **{f"{link_attr}__feature_id__in": cat_feature_ids[feature_type]}
+                **{f"{link_attr}__feature_id__in": linked_feature_ids[feature_type]}
             ),
         )
 
@@ -754,9 +763,14 @@ def get_feature_annotate_kwargs(
                 value_relation_path
             )
 
-        for field in ["feature_id", "id"]:
-            link_col = f"{filtered_link_name}__{field}"
-            annotate_kwargs[link_col] = F(link_col)
+        for col, field in [
+            ("feature_id", "feature_id"),
+            ("id", "id"),
+            ("value_id", f"{field_name}_id"),
+        ]:
+            annotate_kwargs[f"{filtered_link_name}__{col}"] = F(
+                f"{filtered_link_name}__{field}"
+            )
 
         # Add annotations for categorical feature fields using the filtered relation
         for field in cat_feature_fields[feature_type]:
@@ -1109,8 +1123,14 @@ def process_links_features(
     """Process links_XXX feature columns."""
     import pandas as pd
 
+    from lamindb.models import Feature
     from lamindb.models.feature import parse_dtype
 
+    feature_names = dict(
+        Feature.objects.using(feature_qs.db)
+        .filter(name__in=[feature.name for feature in feature_qs])
+        .values_list("id", "name")
+    )
     for feature in feature_qs:
         if feature.name in result.columns:
             continue
@@ -1118,8 +1138,7 @@ def process_links_features(
         # a feature can link values from several registries
         for feature_id_col in feature_id_cols:
             link_attr = feature_id_col.removesuffix("__feature_id")
-            link_id_col = f"{link_attr}__id"
-            links = df[df[feature_id_col] == feature.id]
+            links = df[df[feature_id_col].map(feature_names) == feature.name]
             if links.empty:
                 continue
             value_cols = [
@@ -1132,7 +1151,9 @@ def process_links_features(
                 )
                 in df.columns
             ]
-            links = links.drop_duplicates(link_id_col).sort_values(link_id_col)
+            links = links.sort_values(f"{link_attr}__id").drop_duplicates(
+                [pk_name, f"{link_attr}__value_id"]
+            )
             linked_values.append(links.set_index(pk_name)[value_cols[0]].dropna())
         if not linked_values:
             continue
@@ -1300,7 +1321,7 @@ class BasicQuerySet(models.QuerySet):
             subset, include_input, features_input, record_metadata=record_metadata
         )
 
-        annotate_kwargs = {}
+        annotate_kwargs: dict[str, Any] = {}
         filtered_relations = {}  # type: ignore
         feature_qs = None
         if features:

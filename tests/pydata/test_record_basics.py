@@ -1378,6 +1378,58 @@ def test_set_values_ignores_artifact_label_links(ccaplog):
         score.delete(permanent=True)
 
 
+def test_record_export_keeps_links_of_replaced_feature_with_same_name():
+    feature_types = [
+        ln.Feature(name=f"replaced_type_{i}", is_type=True).save() for i in range(2)
+    ]
+    old, new = [
+        ln.Feature(name="replaced", dtype=ln.ULabel, type=feature_type).save()
+        for feature_type in feature_types
+    ]
+    schemas = [ln.Schema([feature]).save() for feature in [old, new]]
+    parent = ln.Record(name="replaced_parent", is_type=True).save()
+    sheet, other_sheet = [
+        ln.Record(name=name, is_type=True, schema=schema, type=parent).save()
+        for name, schema in zip(["replaced_sheet", "replaced_other_sheet"], schemas)
+    ]
+    labels = [ln.ULabel(name=f"replaced_label_{i}").save() for i in range(3)]
+    rows = [
+        ln.Record(name="old_row", type=sheet, features={old: labels[0]}).save(),
+        ln.Record(name="other_row", type=other_sheet, features={new: labels[1]}).save(),
+    ]
+    artifact = None
+
+    def exported(record_type, **kwargs):
+        df = record_type.to_dataframe(**kwargs)
+        return df.set_index("__lamindb_record_name__")[new.name].dropna().to_dict()
+
+    try:
+        assert exported(parent, recurse=True) == {
+            "old_row": labels[0].name,
+            "other_row": labels[1].name,
+        }
+
+        sheet.schema = schemas[1]
+        sheet.save()
+        rows.append(
+            ln.Record(name="new_row", type=sheet, features={new: labels[2]}).save()
+        )
+        expected = {"old_row": labels[0].name, "new_row": labels[2].name}
+        artifact = sheet.to_artifact()
+        csv = pd.read_csv(artifact.cache(), index_col="__lamindb_record_name__")
+        assert csv[new.name].to_dict() == expected
+
+        old.delete()
+        assert exported(sheet) == expected
+    finally:
+        if artifact is not None:
+            artifact.delete(permanent=True)
+        for record in [*rows, sheet, other_sheet, parent, *schemas]:
+            record.delete(permanent=True)
+        for record in [old, new, *feature_types, *labels]:
+            record.delete(permanent=True)
+
+
 def test_record_schema_index_with_name_feature_export():
     """Keep a regular name feature separate from the schema index on Record.name."""
     sample_id = ln.Feature(name="name_export_sample_id", dtype=str).save()
