@@ -449,7 +449,6 @@ def _resolve_record_categorical_from_sheet_export(
     branch_ids = get_default_branch_ids(db=cat_vector._using)
     links = RecordRecord.objects.filter(
         **row_filter,
-        record__branch_id__in=branch_ids,
         feature_id=cat_vector.feature.id,
         value__branch_id__in=branch_ids,
     ).select_related("value", "value__type")

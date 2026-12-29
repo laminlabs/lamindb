@@ -522,6 +522,18 @@ def test_export_links_only_records_of_exported_rows(plates):
     assert filtered.records.to_list("uid") == [kits["kit-c"].uid]
 
 
+def test_export_resolves_same_named_records_of_archived_rows(plates):
+    left, _, kits = plates
+    kits["kit-c"].name = "kit-a"
+    kits["kit-c"].save()
+    row = ln.Record.filter(type=left).order_by("id").last()
+    row.branch_id = 0
+    row.save()
+
+    artifact = ln.Record.filter(type=left, branch_id=0).to_artifact(key="archived.csv")
+    assert artifact.records.to_list("uid") == [kits["kit-c"].uid]
+
+
 @pytest.mark.parametrize(
     "rows",
     [
