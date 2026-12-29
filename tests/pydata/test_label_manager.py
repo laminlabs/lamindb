@@ -456,26 +456,32 @@ def test_add_from_artifact_to_collection(get_test_artifacts):
         sqlrecord.delete(permanent=True)
 
 
-@pytest.mark.parametrize("unreadable", ["feature", "label", "label without feature"])
-def test_add_from_unreadable_link(get_test_artifacts, unreadable):
+@pytest.mark.parametrize("unreadable", ["label", "feature"])
+def test_add_from_unreadable_row(get_test_artifacts, unreadable, ccaplog):
     target, source = get_test_artifacts
-    record = ln.Record(name="add-from-unreadable").save()
-    feature = ln.Feature(name="add-from-unreadable", dtype=ln.Record).save()
-    source.links_record.create(
-        record=record,
-        feature=None if unreadable == "label without feature" else feature,
-    )
-    hidden = feature if unreadable == "feature" else record
+    records = [ln.Record(name=f"add-from-{i}").save() for i in range(2)]
+    ulabel = ln.ULabel(name="add-from-ulabel").save()
+    feature = ln.Feature(name="add-from-records", dtype=list[ln.Record]).save()
+    for record in records:
+        source.links_record.create(record=record, feature=feature)
+    source.links_ulabel.create(ulabel=ulabel)
+    hidden = {"label": records[0], "feature": feature}[unreadable]
     with transaction.atomic():
-        # the foreign key of the link is only checked on commit
+        # the foreign keys of the links are only checked on commit
         type(hidden).objects.filter(id=hidden.id)._raw_delete("default")
-        with pytest.raises(NoReadAccess, match=rf"links a Record \(id={record.id}\)"):
+        if unreadable == "label":
             LabelManager(target).add_from(source)
+            assert target.records.get() == records[1]
+            assert "did not copy 1 of 2 linked Record labels" in ccaplog.text
+        else:
+            with pytest.raises(NoReadAccess, match=rf"feature ids: {feature.id}\)"):
+                LabelManager(target).add_from(source)
+            assert not target.ulabels.exists()
         transaction.set_rollback(True)
-    assert not target.links_record.exists()
 
     source.links_record.all().delete()
-    for sqlrecord in [feature, record]:
+    source.links_ulabel.all().delete()
+    for sqlrecord in [feature, ulabel, *records]:
         sqlrecord.delete(permanent=True)
 
 

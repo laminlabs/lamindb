@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from collections import defaultdict
 from typing import TYPE_CHECKING
 
 from django.db import connections
+from lamindb_setup import logger
 from lamindb_setup.errors import NoReadAccess
 from rich.table import Column, Table
 from rich.text import Text
@@ -14,8 +14,6 @@ from lamindb.models import CanCurate, Feature
 from lamindb.models._from_values import _format_values
 from lamindb.models._transfer import (
     REGISTRY_UNIQUE_FIELD,
-    AnnotationGap,
-    _blocked_annotation_message,
     transfer_fk_to_default_db_bulk,
     transfer_to_default_db,
 )
@@ -201,41 +199,6 @@ def _stores_one_link_per_label(labels) -> bool:
     )
 
 
-def _check_links_readable(
-    host: Artifact | Collection,
-    links: list[tuple[int, int | None]],
-    labels: QuerySet,
-    features: list[Feature],
-) -> None:
-    """Raise `NoReadAccess` if this account cannot read a linked label or feature."""
-    readable_label_ids = {label.id for label in labels}
-    readable_features = {feature.id: feature for feature in features}
-    label_ids_by_feature = defaultdict(list)
-    for label_id, feature_id in links:
-        label_ids_by_feature[feature_id].append(label_id)
-    gaps = []
-    for feature_id, label_ids in label_ids_by_feature.items():
-        feature = readable_features.get(feature_id)
-        if feature is None and feature_id is not None:
-            hidden_ids = label_ids
-        else:
-            hidden_ids = [id for id in label_ids if id not in readable_label_ids]
-        if hidden_ids:
-            gaps.append(
-                AnnotationGap(
-                    feature_id=feature_id,
-                    feature_name=feature.name if feature is not None else None,
-                    feature_uid=feature.uid if feature is not None else None,
-                    value_model=labels.model.__name__,
-                    hidden_value_ids=hidden_ids,
-                    n_total=len(label_ids),
-                    n_hidden=len(hidden_ids),
-                )
-            )
-    if gaps:
-        raise NoReadAccess(_blocked_annotation_message(host, gaps))
-
-
 class LabelManager:
     """Label manager.
 
@@ -314,7 +277,8 @@ class LabelManager:
         host_relations = dict_related_model_to_related_name(
             self._host.__class__
         ).values()
-        for related_name, labels in _get_labels(data, instance=data._state.db).items():
+        links_by_relation = {}
+        for related_name in _get_labels(data, instance=data._state.db):
             source = getattr(data, related_name)
             if (
                 related_name not in host_relations
@@ -324,16 +288,58 @@ class LabelManager:
             ):
                 continue
             source_links = _read_links(source)
-            if not source_links:
-                continue
-            labels = labels.distinct()
-            features = list(
-                Feature.objects.using(data._state.db).filter(
-                    id__in={id for _, id in source_links if id is not None}
-                )
+            linked_ids = {label_id for label_id, _ in source_links}
+            # not read through `source`, which may hold a filtered prefetch
+            labels = list(
+                source.model.objects.using(data._state.db).filter(id__in=linked_ids)
             )
-            _check_links_readable(data, source_links, labels, features)
-            feature_uids = {feature.id: feature.uid for feature in features}
+            if len(labels) < len(linked_ids):
+                logger.warning(
+                    f"did not copy {len(linked_ids) - len(labels)} of {len(linked_ids)}"
+                    f" linked {source.model.__name__} labels of {data.__class__.__name__}"
+                    f" {data.uid!r} because this account cannot read them"
+                )
+            readable_ids = {label.id for label in labels}
+            links_by_relation[related_name] = (
+                labels,
+                [link for link in source_links if link[0] in readable_ids],
+            )
+        linked_feature_ids = {
+            feature_id
+            for _, source_links in links_by_relation.values()
+            for _, feature_id in source_links
+            if feature_id is not None
+        }
+        features = list(
+            Feature.objects.using(data._state.db).filter(id__in=linked_feature_ids)
+        )
+        feature_uids = {feature.id: feature.uid for feature in features}
+        if unreadable_ids := linked_feature_ids - feature_uids.keys():
+            raise NoReadAccess(
+                f"Cannot copy the labels of {data.__class__.__name__} {data.uid!r}"
+                " because they are linked through features that this account cannot"
+                f" read (feature ids: {', '.join(map(str, sorted(unreadable_ids)))})."
+            )
+        new_features = save_validated_records(features)
+        if len(new_features) > 0:
+            transfer_fk_to_default_db_bulk(
+                new_features, using, transfer_logs=transfer_logs
+            )
+            for feature in new_features:
+                transfer_to_default_db(
+                    feature,  # type: ignore
+                    using,
+                    transfer_logs=transfer_logs,
+                    transfer_fk=False,
+                )
+            save(new_features)  # type: ignore
+        feature_ids: dict[int | None, int | None] = {None: None}
+        for id, uid in feature_uids.items():
+            feature_ids[id] = Feature.get(uid).id
+
+        for related_name, (labels, source_links) in links_by_relation.items():
+            if not labels:
+                continue
             label_ids = {}
             new_labels = save_validated_records(labels)
             if len(new_labels) > 0:
@@ -353,23 +359,6 @@ class LabelManager:
                 if label_returned is not None:
                     label = label_returned
                 label_ids[source_id] = label.id
-            # treat features
-            new_features = save_validated_records(features)
-            if len(new_features) > 0:
-                transfer_fk_to_default_db_bulk(
-                    new_features, using, transfer_logs=transfer_logs
-                )
-                for feature in new_features:
-                    transfer_to_default_db(
-                        feature,  # type: ignore
-                        using,
-                        transfer_logs=transfer_logs,
-                        transfer_fk=False,
-                    )
-                save(new_features)  # type: ignore
-            feature_ids: dict[int | None, int | None] = {None: None}
-            for id, uid in feature_uids.items():
-                feature_ids[id] = Feature.get(uid).id
             manager = getattr(self._host, related_name)
             has_feature = hasattr(manager.through, "feature_id")
             one_per_label = _stores_one_link_per_label(manager)
