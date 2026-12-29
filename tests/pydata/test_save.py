@@ -376,10 +376,18 @@ def test_failed_publication_reports_completed_writes(tmp_path, monkeypatch):
     "owner, cleanup",
     [(paths, "delete_storage_using"), (ln.Artifact, "_delete_skip_storage")],
 )
-def test_failed_cleanup_reports_remaining_artifact(
+def test_failed_cleanup_keeps_and_reports_later_artifacts(
     tmp_path, monkeypatch, owner, cleanup
 ):
-    artifact = _missing_upload(tmp_path)
+    source = tmp_path / "published.txt"
+    source.write_text(f"published {tmp_path.name}")
+    published = ln.Artifact(source, key=f"{tmp_path.name}/published.txt").save()
+    published_path = published.path
+    content = published_path.read_text()
+    replacement = tmp_path / "replacement.txt"
+    replacement.write_text(f"replacement {tmp_path.name}")
+    published.replace(replacement)
+    failed = _missing_upload(tmp_path)
 
     def fail(*args, **kwargs):
         raise OSError("cannot delete")
@@ -387,15 +395,16 @@ def test_failed_cleanup_reports_remaining_artifact(
     with monkeypatch.context() as patch:
         patch.setattr(owner, cleanup, fail)
         with pytest.raises(RuntimeError) as error:
-            ln.save([artifact])
+            ln.save([failed, published])
 
-    message = str(error.value)
     assert isinstance(error.value.__cause__, FileNotFoundError)
-    assert "Completed database writes are committed" in message
-    assert artifact.uid in message.split("did not finish saving:")[1]
-    pending = ln.Artifact.objects.get(uid=artifact.uid)
-    assert pending._storage_ongoing
-    pending.delete(permanent=True, storage=False)
+    unfinished = str(error.value).split("did not finish saving:")[1]
+    for artifact in [failed, published]:
+        assert artifact.uid in unfinished
+        assert ln.Artifact.objects.filter(uid=artifact.uid).exists()
+    assert published_path.read_text() == content
+    for artifact in [failed, published]:
+        artifact.delete(permanent=True)
 
 
 def test_failed_artifact_row_reports_saved_records(tmp_path):

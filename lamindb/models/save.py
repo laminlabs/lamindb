@@ -530,12 +530,13 @@ def store_artifacts(
 
     if exception is not None:
         # Clear storage before dropping the row. A failed cleanup keeps the uid.
-        for artifact in artifacts:
-            if artifact not in stored_artifacts:
-                try:
+        try:
+            for artifact in artifacts:
+                if artifact not in stored_artifacts:
                     artifact._abort_upload(using=using)
-                except Exception as error:
-                    logger.warning(f"clean up of {artifact.uid} failed: {error}")
+        except Exception as error:
+            # Stop here: the next artifact would lose its file and keep its row.
+            logger.warning(f"clean up after the failed upload stopped: {error}")
         raise RuntimeError(
             prepare_error_message(
                 artifacts, stored_artifacts, exception, saved_records, using
