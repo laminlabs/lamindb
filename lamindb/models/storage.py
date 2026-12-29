@@ -14,6 +14,7 @@ from lamindb_setup.core._hub_core import (
     delete_storage_record,
     get_storage_records_for_instance,
     select_space,
+    select_storage,
     update_storage_with_space,
 )
 from lamindb_setup.core._settings_storage import (
@@ -306,11 +307,40 @@ class Storage(SQLRecord, TracksRun, TracksUpdates):
         return create_path(self.root, access_token=access_token)
 
     def _apply_init_storage(self) -> None:
-        """Validate the root and register it on the hub when this record is new."""
+        """Validate new storage and retry Hub registration for existing storage."""
         self._created_hub_record = False
         init_args = getattr(self, "_init_storage_args", None)
-        if init_args is None or not self._state.adding:
+        if not self._state.adding:
+            # A referenced storage owned elsewhere must not be registered to the
+            # currently connected instance. Local-only instances need no repair.
+            if (
+                self._state.db != "default"
+                or self.instance_uid not in (None, setup_settings.instance.uid)
+                or not setup_settings.instance.is_on_hub
+            ):
+                return
+            # A root migration updates the instance before Central. Do not
+            # register the same UID at its new root, including after a reload.
+            hub_storage_record = select_storage(self.uid)
+            if (
+                hub_storage_record is not None
+                and hub_storage_record["root"] != self.root
+            ):
+                return
+            space_uuid = None
+            if self.space_id != 1:
+                hub_space_record = select_space(self.space.uid)
+                if hub_space_record is None:
+                    raise ValueError(
+                        "Please first create a space on the hub: https://docs.lamin.ai/access"
+                    )
+                space_uuid = UUID(hub_space_record["id"])
+            skip_mark_storage_root = False
+        elif init_args is None:
             return
+        else:
+            space_uuid = init_args["space_uuid"]
+            skip_mark_storage_root = init_args["skip_mark_storage_root"]
         # instance_id won't take effect if
         # - there is no write access
         # - the storage location is already managed by another instance
@@ -322,11 +352,17 @@ class Storage(SQLRecord, TracksRun, TracksUpdates):
             instance_slug=setup_settings.instance.slug,
             register_hub=setup_settings.instance.is_on_hub,
             region=self.region,
-            space_uuid=init_args["space_uuid"],
-            skip_mark_storage_root=init_args["skip_mark_storage_root"],
+            space_uuid=space_uuid,
+            skip_mark_storage_root=skip_mark_storage_root,
+            uid=None if self._state.adding else self.uid,
         )
         self._inited_storage = ssettings
         self._created_hub_record = hub_record_status == "hub-record-created"
+        if not self._state.adding:
+            # Keep the instance record's identity even if Central has a different
+            # UID for this root after migration. Only its management status changes.
+            self.instance_uid = ssettings.instance_uid
+            return
         # ssettings performed validation and normalization of the root path
         self.root = ssettings.root_as_str
         if init_args["instance_uid_passed"]:
@@ -390,9 +426,13 @@ class Storage(SQLRecord, TracksRun, TracksUpdates):
         self.__dict__["space_id"] = assigned_space_id
 
     def save(self, *args, **kwargs):
-        """Save the storage record."""
+        """Save the storage record, retrying Hub registration on full saves."""
+        # Django also accepts update_fields as the fourth positional argument.
+        update_fields = kwargs.get("update_fields", args[3] if len(args) > 3 else None)
         try:
-            self._apply_init_storage()
+            # Partial updates must not register ownership that they won't persist.
+            if self._state.adding or update_fields is None:
+                self._apply_init_storage()
             self._remember_deferred_space_id()
             # check_is_saved=False so a space change before the first save still updates the hub
             if self._field_changed("space_id", check_is_saved=False):
