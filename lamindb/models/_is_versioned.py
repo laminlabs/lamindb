@@ -193,7 +193,9 @@ def set_version(version: str | None = None, previous_version: str | None = None)
     return version
 
 
-def max_version_uid_in_family(record: IsVersioned) -> str | None:
+def max_version_uid_in_family(
+    record: IsVersioned, using: str | None = None
+) -> str | None:
     """Return the uid with the maximum base62 version suffix in the version family.
 
     The max is computed in Python via base62 decoding rather than ordering by `uid`
@@ -205,9 +207,9 @@ def max_version_uid_in_family(record: IsVersioned) -> str | None:
     a derived new uid never collides with an existing one.
     """
     return max(
-        record.__class__.objects.filter(uid__startswith=record.stem_uid).values_list(
-            "uid", flat=True
-        ),
+        record.__class__.objects.using(using)
+        .filter(uid__startswith=record.stem_uid)
+        .values_list("uid", flat=True),
         key=lambda uid: base62_to_int(uid[-4:]),
         default=None,
     )

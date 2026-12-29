@@ -23,7 +23,17 @@ To prevent dangling metadata or orphaned files, LaminDB executes a save operatio
 2. **Phase 2:** The actual file bytes are uploaded to storage.
 3. **Phase 3:** LaminDB removes `so`, so `_storage_ongoing` is false.
 
-If an upload process is externally killed during Phase 2, `so` stays set and `_storage_ongoing` remains true. This is visible in the UI, and the system knows the data is incomplete. You can then re-run `lamin save` or `artifact.save()` to attempt uploading the artifact a second time.
+If an upload process is externally killed during Phase 2, `so` stays set and `_storage_ongoing` remains true. This is visible in the UI, and the system knows the data is incomplete. To complete the artifact, upload its file again with `ln.Artifact("./myfile.csv", key="myfile.csv", recover_upload=True).save()`, or load it with `artifact = ln.Artifact.get(uid)` and call `artifact.replace("./myfile.csv")` and `artifact.save()`. Only `replace()` accepts other content. Calling `save()` on a loaded artifact without `replace()` uploads nothing.
+
+`artifact.replace()` followed by `artifact.save()` goes through the same phases. If the database refuses the new metadata in Phase 1, the published file is not touched. If the upload fails in Phase 2, LaminDB puts back the previous metadata and the previous content. The artifact stays marked as incomplete if LaminDB cannot confirm that the previous content is in place, for example because the process was killed, or because cloud storage returned an error although it may have stored the new file. It also stays incomplete if the database fails in Phase 3, after the new file is stored. If the process is still running, call `save()` again on the same object. Otherwise, complete the artifact as described above.
+
+All versions of a folder share one storage path by default, as do versions of a file that is stored under its key. If saving a new version there is interrupted, or the database fails after the upload, the new version stays incomplete. The older version stays published although its files may be missing or may already be the new ones.
+
+If you call `save()` inside your own database transaction, a database error after the upload has the same effect as a killed process: the rollback restores the metadata but not the stored file. To complete the artifact, call `save()` again on the same object.
+
+If a second process replaces an artifact while the first is still uploading it, the second takes over and `save()` fails in the first. If the first process may have overwritten the new content, it marks the artifact as incomplete again. It cannot do so if it is killed after it wrote its file. The artifact then stays published with the wrong content.
+
+When LaminDB overwrites a local file or any folder, it keeps the previous content next to it as `.<id>.backup` until the upload is done. Appending to a Lance dataset needs no backup, and a folder that the credentials cannot read is overwritten without one. A killed process can leave a backup behind. Pressing Ctrl+C during an upload to cloud storage leaves the artifact incomplete because the transfer can continue in the background.
 
 ### ACID guarantees for collections
 
@@ -85,7 +95,7 @@ assert not ln.Artifact.filter(key="acid.fasta").exists()
 
 Atomicity is guaranteed at the _individual artifact_ level. If a list of data objects is passed to `ln.save()` and the upload of one of these data objects fails, the successful uploads up to that point are maintained, and a `RuntimeError` reports them. Writes that need no upload are completed before the first upload and are also maintained: records other than artifacts, metadata edits to existing artifacts, and files registered in place. If you called `ln.save()` inside your own transaction, rolling it back undoes all of these database writes but not the files written to storage.
 
-If the failure happens before any uploads begin (e.g., due to a validation error), no file is uploaded and, on the default database, no artifact is saved:
+If the failure happens before any uploads begin (e.g., due to a validation error), no artifact is saved:
 
 ```python
 artifacts = [artifact, "this is not a record"]
