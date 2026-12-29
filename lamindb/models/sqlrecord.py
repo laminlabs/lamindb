@@ -1040,6 +1040,9 @@ class Registry(ModelBase):
                 If `"privates"`, includes private fields (fields starting with `_`).
             features: Configure the features to include. Can be a feature name or a list of such names.
                 Only available for `Artifact`, `Record`, and `Run`.
+                If a selected feature uses `Artifact.key` and a linked key is missing or blank,
+                export raises `ValidationError` with the feature and row ID. Use a feature
+                defined with `Artifact.uid` to export links to keyless artifacts.
             limit: Maximum number of rows to display. Defaults to 20. If `None`,
                 includes all results.
             order_by: Field name to order the records by. Prefix with '-' for descending order.

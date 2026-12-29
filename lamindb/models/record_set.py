@@ -60,6 +60,7 @@ class RecordSet(Iterable):
         from .feature import convert_to_pandas_dtype
         from .query_set import (
             BasicQuerySet,
+            _explicit_feature_names,
             encode_lamindb_fields_as_columns,
             reorder_subset_columns_in_df,
         )
@@ -204,6 +205,11 @@ class RecordSet(Iterable):
             fill_features = schema_features
         else:
             fill_features = load_values_through_features(using=qs.db)
+        selected = _explicit_feature_names(features_arg)
+        if selected is not None:
+            fill_features = [
+                feature for feature in fill_features if feature.name in selected
+            ]
         df = fill_values_through_in_export_dataframe(
             df,
             qs,

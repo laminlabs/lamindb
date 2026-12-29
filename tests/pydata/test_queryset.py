@@ -798,3 +798,83 @@ def test_encode_lamindb_fields_as_columns():
 #         login_testuser2(session=None)
 #         login_testuser1(session=None)
 #         ln_setup.connect("lamindb-unit-tests-core")
+
+
+@pytest.mark.parametrize("host_kind", ["artifact", "run"])
+@pytest.mark.parametrize("is_list", [False, True])
+def test_artifact_feature_export_uses_outgoing_values(tmp_path, host_kind, is_list):
+    import pandas as pd
+    from lamindb.errors import ValidationError
+
+    files = []
+    for index in range(4):
+        path = tmp_path / f"outgoing-{index}.txt"
+        path.write_text(f"outgoing artifact content {index}")
+        options = (
+            {"description": "keyless outgoing value"}
+            if index == 2
+            else {"key": path.name}
+        )
+        files.append(ln.Artifact(path, **options).save())
+    artifact_host, keyed, keyless, incoming = files
+    transform = None
+    if host_kind == "run":
+        transform = ln.Transform(key="outgoing-artifact-export").save()
+        host = ln.Run(transform).save()
+    else:
+        host = artifact_host
+    key_feature = ln.Feature(
+        name="outgoing_files", dtype=list[ln.Artifact] if is_list else ln.Artifact.key
+    ).save()
+    uid_feature = ln.Feature(
+        name="outgoing_file_uids",
+        dtype=list[ln.Artifact.uid] if is_list else ln.Artifact.uid,
+    ).save()
+    try:
+        if host_kind == "artifact":
+            incoming.features.set_values({key_feature: [host] if is_list else host})
+            empty = type(host).filter(id=host.id).to_dataframe(include="features")
+            assert key_feature.name not in empty.columns
+        host.features.set_values(
+            {
+                key_feature: [keyed] if is_list else keyed,
+                uid_feature: [keyed] if is_list else keyed,
+            }
+        )
+        connections.close_all()
+        host = type(host).get(host.uid)
+        subset = type(host).filter(id=host.id)
+        valid = subset.to_dataframe(include="features")
+        assert valid[key_feature.name].iloc[0] == (
+            [keyed.key] if is_list else keyed.key
+        )
+        assert valid[uid_feature.name].iloc[0] == (
+            [keyed.uid] if is_list else keyed.uid
+        )
+        values = [keyed, keyless] if is_list else keyless
+        host.features.set_values({key_feature: values, uid_feature: values})
+        connections.close_all()
+        for options in ({"include": "features"}, {"features": [key_feature.name]}):
+            with pytest.raises(ValidationError, match="Artifact.key") as error:
+                subset.to_dataframe(**options)
+            assert key_feature.name in str(error.value)
+            assert str(host.id) in str(error.value)
+        selected = subset.to_dataframe(features=[uid_feature.name])
+        expected_uids = {keyed.uid, keyless.uid} if is_list else {keyless.uid}
+        observed = selected[uid_feature.name].iloc[0]
+        assert (set(observed) if is_list else {observed}) == expected_uids
+        ln.Artifact.objects.filter(id=keyless.id).update(branch_id=-1)
+        filtered = subset.to_dataframe(include="features")
+        observed = filtered[key_feature.name].iloc[0]
+        if is_list:
+            assert observed == [keyed.key]
+        else:
+            assert pd.isna(observed)
+    finally:
+        if host_kind == "run":
+            host.delete(permanent=True)
+            transform.delete(permanent=True)
+        for artifact in files:
+            artifact.delete(permanent=True)
+        key_feature.delete(permanent=True)
+        uid_feature.delete(permanent=True)

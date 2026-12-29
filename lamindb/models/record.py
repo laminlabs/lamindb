@@ -29,6 +29,8 @@ from .feature import Feature, _normalize_feature_value, parse_dtype
 from .has_parents import HasParents, _query_relatives
 from .query_set import (
     QuerySet,
+    _is_missing_artifact_key,
+    _missing_artifact_key_error,
     encode_lamindb_fields_as_columns,
     get_default_branch_ids,
 )
@@ -594,7 +596,11 @@ def _backward_link_fields(registry: str) -> tuple[type[SQLRecord], str, str]:
 
 
 def _backward_related_objects(
-    record: Record, feature: Feature, source_feature: Feature
+    record: Record,
+    feature: Feature,
+    source_feature: Feature,
+    *,
+    for_export: bool = False,
 ) -> list[SQLRecord]:
     """Objects that point at `record` through `source_feature`."""
     registry = parse_dtype(feature._dtype_str)[0]["registry_str"]
@@ -605,6 +611,10 @@ def _backward_related_objects(
         .select_related(related_field)
         .order_by("id")
     )
+    if for_export and registry == "Artifact":
+        links = links.filter(
+            artifact__branch_id__in=get_default_branch_ids(db=record._state.db)
+        )
     return [getattr(link, related_field) for link in links]
 
 
@@ -617,13 +627,23 @@ def _backward_label(related: Any, field_name: str) -> Any:
 
 
 def _feature_value_from_backward_record_links(
-    record: Record, feature: Feature, source_feature: Feature
+    record: Record,
+    feature: Feature,
+    source_feature: Feature,
+    *,
+    for_export: bool = False,
 ) -> Any:
-    related_objects = _backward_related_objects(record, feature, source_feature)
+    related_objects = _backward_related_objects(
+        record, feature, source_feature, for_export=for_export
+    )
     dtype_str = feature.dtype_as_str or ""
     if not related_objects:
         return [] if dtype_str.startswith("list[cat") else None
     field_name = parse_dtype(feature._dtype_str)[0]["field_str"]
+    if for_export and field_name == "key":
+        for related in related_objects:
+            if isinstance(related, Artifact) and _is_missing_artifact_key(related.key):
+                raise _missing_artifact_key_error(feature.name, related.id, record.id)
     values = [_backward_label(related, field_name) for related in related_objects]
     if dtype_str.startswith("list[cat"):
         return values
@@ -745,7 +765,7 @@ def fill_values_through_in_export_dataframe(
             source_feature = source_features[source_uid]
             values = [
                 _feature_value_from_backward_record_links(
-                    record, feature, source_feature
+                    record, feature, source_feature, for_export=True
                 )
                 for record in row_records
             ]
@@ -2054,6 +2074,10 @@ class Record(SQLRecord, HasType, HasParents, CanCurate, TracksRun, TracksUpdates
             ln.Record.filter(type=sample_type).to_dataframe(include="features")
 
         `to_dataframe()` ensures that the columns are ordered according to the schema of the type and encodes fields like `uid` and `name`.
+
+        When a selected feature uses `Artifact.key`, a missing or blank key
+        raises `ValidationError` before the DataFrame or CSV is created. A feature
+        defined with `Artifact.uid` can represent these links.
 
         When the record frame schema defines :attr:`~lamindb.Schema.index`, the index feature is
         placed on `df.index` (named after the feature) and encoded metadata columns

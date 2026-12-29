@@ -38,7 +38,7 @@ from ..base.types import (
     RUN_STATUS_TO_CODE,
 )
 from ..base.utils import concrete_model, get_registry_name
-from ..errors import DoesNotExist, MultipleResultsFound
+from ..errors import DoesNotExist, MultipleResultsFound, ValidationError
 from ._is_versioned import IsVersioned, _adjust_is_latest_when_deleting_is_versioned
 from .can_curate import CanCurate, _inspect, _standardize, _validate
 from .query_manager import SEARCH_QUERY_DEFAULT_LIMIT, _lookup, _search
@@ -498,6 +498,14 @@ def get_basic_field_names(
     return field_names
 
 
+def _explicit_feature_names(features: list[str] | str | None) -> list[str] | None:
+    if isinstance(features, list):
+        return features
+    if isinstance(features, str) and features != "queryset":
+        return [features]
+    return None
+
+
 def get_feature_annotate_kwargs(
     registry: Registry,
     features: list[str] | str | None,
@@ -513,21 +521,32 @@ def get_feature_annotate_kwargs(
         RunJsonValue,
         ULabel,
     )
+    from lamindb.models._feature_manager import get_categorical_link_info
     from lamindb.models.feature import parse_dtype
 
     registry = concrete_model(registry)
     assert registry in {Artifact, Record, Run}, (
         f'include="features" is only applicable for Artifact, Record, and Run, not {registry.__name__}'
     )
+    artifact_link_model, artifact_value_field, artifact_link_attr = (
+        get_categorical_link_info(registry, Artifact, instance=qs.db)
+    )
 
     feature_ids = []
     if features == "queryset":
         ids_list = qs.values_list("id", flat=True)
+        feature_ids += (
+            artifact_link_model.objects.using(qs.db)
+            .filter(**{f"{get_registry_name(registry).lower()}_id__in": ids_list})
+            .values_list("feature_id", flat=True)
+        )
         for obj in registry._meta.related_objects:
             related_name_attr = getattr(registry, obj.related_name, None)
             if related_name_attr is None or not hasattr(related_name_attr, "through"):
                 continue
             link_model = related_name_attr.through
+            if link_model is artifact_link_model:
+                continue
             if (
                 not hasattr(link_model, "feature")
                 or link_model.__name__ == "Record_parents"
@@ -564,11 +583,8 @@ def get_feature_annotate_kwargs(
         feature_ids = list(set(feature_ids))  # remove duplicates
 
     feature_qs = Feature.connect(qs.db).filter(_dtype_str__isnull=False)
-    explicit_feature_names = None
-    if isinstance(features, list) or (
-        isinstance(features, str) and features != "queryset"
-    ):
-        explicit_feature_names = features if isinstance(features, list) else [features]
+    explicit_feature_names = _explicit_feature_names(features)
+    if explicit_feature_names is not None:
         feature_qs = feature_qs.filter(name__in=explicit_feature_names)
         if len(explicit_feature_names) != feature_qs.count():
             logger.warning(
@@ -647,6 +663,7 @@ def get_feature_annotate_kwargs(
         ).through.__get_name_with_module__(): obj.related_model
         for obj in registry._meta.related_objects
         if obj.related_model.__get_name_with_module__() in cat_feature_types
+        and obj.related_model is not Artifact
         and hasattr(getattr(registry, obj.related_name), "through")
         and hasattr(getattr(registry, obj.related_name).through, "feature_id")
     }
@@ -675,6 +692,8 @@ def get_feature_annotate_kwargs(
             )
         )
     }
+    if "Artifact" in cat_feature_types:
+        link_attributes_on_models[artifact_link_attr] = Artifact
     # Prepare Django's annotate for features with filtering
     filtered_relations = {}
     annotate_kwargs = {}
@@ -683,7 +702,9 @@ def get_feature_annotate_kwargs(
         feature_type = feature_type_model.__get_name_with_module__()
 
         # Determine field name
-        if registry in {Artifact, Run}:
+        if feature_type_model is Artifact:
+            field_name = artifact_value_field
+        elif registry in {Artifact, Run}:
             field_name = (
                 feature_type.split(".")[1] if "." in feature_type else feature_type
             ).lower()
@@ -724,6 +745,10 @@ def get_feature_annotate_kwargs(
         for field in cat_feature_fields[feature_type]:
             annotate_kwargs[f"{link_attr}__{field_name}__{field}"] = F(
                 f"{filtered_value_relation_name}__{field}"
+            )
+        if feature_type_model is Artifact and "key" in cat_feature_fields[feature_type]:
+            annotate_kwargs[f"{link_attr}__{field_name}__id"] = F(
+                f"{filtered_value_relation_name}__id"
             )
 
     # Handle JSON values (no branch filtering needed)
@@ -1063,6 +1088,20 @@ def reshape_annotate_result(
     )
 
 
+def _is_missing_artifact_key(key: object) -> bool:
+    return not isinstance(key, str) or not key.strip()
+
+
+def _missing_artifact_key_error(
+    feature_name: str, artifact_id: int, row_id: int
+) -> ValidationError:
+    return ValidationError(
+        f"Cannot export feature {feature_name!r} because Artifact.key is missing or blank "
+        f"for linked Artifact ID {artifact_id} on row ID {row_id}. "
+        "Assign a key to the artifact or select an Artifact.uid feature."
+    )
+
+
 def process_links_features(
     df: pd.DataFrame,
     result: pd.DataFrame,
@@ -1094,6 +1133,7 @@ def process_links_features(
         value_col = value_cols[0]
         feature_names = df[feature_col].unique()
         feature_names = feature_names[~pd.isna(feature_names)]
+        unkeyed_artifacts = None
 
         for feature in feature_qs:
             if feature.name not in feature_names:
@@ -1102,6 +1142,17 @@ def process_links_features(
                 continue
             field_name = parse_dtype(feature._dtype_str)[0]["field_str"]
             value_col = [c for c in value_cols if c.endswith(f"__{field_name}")][0]
+            if prefix == "artifact" and field_name == "key":
+                artifact_id_col = f"{value_col.removesuffix('__key')}__id"
+                if unkeyed_artifacts is None:
+                    unkeyed_artifacts = df[artifact_id_col].notna() & df[value_col].map(
+                        _is_missing_artifact_key
+                    )
+                missing_key = (df[feature_col] == feature.name) & unkeyed_artifacts
+                if missing_key.any():
+                    row_id = int(df.loc[missing_key, pk_name].iloc[0])
+                    artifact_id = int(df.loc[missing_key, artifact_id_col].iloc[0])
+                    raise _missing_artifact_key_error(feature.name, artifact_id, row_id)
             mask = (df[feature_col] == feature.name) & df[value_col].notna()
             feature_values = df[mask].groupby(pk_name)[value_col].agg(set)
             insert_loc = min(3, len(result.columns))
