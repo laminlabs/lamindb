@@ -711,7 +711,7 @@ def fill_values_through_in_export_dataframe(
     if reverse_features:
         source_features = {
             feature.uid: feature
-            for feature in Feature.objects.filter(
+            for feature in Feature.objects.using(row_records[0]._state.db).filter(
                 uid__in={source_uid for _, source_uid in reverse_features}
             )
         }

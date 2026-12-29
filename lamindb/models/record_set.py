@@ -205,7 +205,7 @@ class RecordSet(Iterable):
             fill_features = load_values_through_features(using=qs.db)
         df = fill_values_through_in_export_dataframe(
             df,
-            qs,
+            qs.all(),
             fill_features,
             record_ids=record_ids,
         )
