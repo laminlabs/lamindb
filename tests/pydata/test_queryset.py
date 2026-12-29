@@ -522,7 +522,7 @@ def test_to_dataframe_features_accepting_several_registries():
     status, mixed, phase = [
         ln.Feature(name=f"several_registries_{name}", dtype=dtype).save()
         for name, dtype in [
-            ("status", "cat[ULabel|Record]"),
+            ("status", "cat[Collection|Record]"),
             ("mixed", "list[cat[ULabel|Record]]"),
             ("phase", "cat[Record]"),
         ]

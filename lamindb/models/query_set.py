@@ -673,7 +673,7 @@ def get_feature_annotate_kwargs(
         ).through.__get_name_with_module__(): obj.related_model
         for obj in registry._meta.related_objects
         if obj.related_model.__get_name_with_module__() in cat_feature_fields
-        and hasattr(getattr(registry, obj.related_name), "through")
+        and hasattr(getattr(registry, obj.related_name, None), "through")
         and hasattr(getattr(registry, obj.related_name).through, "feature_id")
     }
     if registry is Artifact:
