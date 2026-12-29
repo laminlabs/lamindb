@@ -595,3 +595,21 @@ def test_from_dataframe_bulk_save_using_type_not_on_target_raises():
         assert ln.DB(using).Record.filter(name__in=rec_names).count() == 0
     finally:
         _clean()
+
+
+def test_bulk_save_rolls_back_artifact_rows_on_target(tmp_path):
+    from django.db import IntegrityError
+
+    using = f"{ln.setup.settings.user.handle}/testdb1"
+    existing = ln.DB(using).Artifact.get(key="README.md")
+    description = existing.description
+    existing.description = "edited"
+    source = tmp_path / "refused.txt"
+    source.write_text("refused")
+    refused = ln.Artifact(source, key="refused.txt")
+    refused.is_locked = None
+
+    with pytest.raises(IntegrityError):
+        ln.save([existing, refused], using=using)
+
+    assert ln.DB(using).Artifact.get(key="README.md").description == description

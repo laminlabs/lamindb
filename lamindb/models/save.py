@@ -152,7 +152,7 @@ def save(
             for record in artifacts:
                 _prepare_cross_instance_create(record, using)
             _ensure_using_connection(Artifact, using)
-            with transaction.atomic():
+            with transaction.atomic(using=using):
                 for record in artifacts:
                     if getattr(record, "_local_filepath", None) is not None and getattr(
                         record, "_to_store", False
