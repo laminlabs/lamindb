@@ -1,3 +1,4 @@
+import itertools
 import re
 import textwrap
 from contextlib import contextmanager
@@ -6,6 +7,7 @@ from unittest.mock import patch
 
 import bionty as bt
 import lamindb as ln
+import pandas as pd
 import pytest
 from django.core.exceptions import FieldError
 from django.db import connections
@@ -206,6 +208,341 @@ def test_run_to_dataframe_includes_json_features():
     score.delete(permanent=True)
     dict_feature.delete(permanent=True)
     dict_as_string_feature.delete(permanent=True)
+
+
+@pytest.mark.parametrize("registry", [ln.Artifact, ln.Run])
+def test_to_dataframe_linked_lists_follow_link_order(registry):
+    step_type = ln.Record(name="linked_list_step", is_type=True).save()
+    steps = [
+        ln.Record(name=f"linked_list_{name}", type=step_type).save()
+        for name in ["capture", "wash", "read"]
+    ]
+    sample_types = [
+        ln.Record(name=f"linked_list_sample_type_{i}", is_type=True).save()
+        for i in range(2)
+    ]
+    same_name_samples = [
+        ln.Record(name="linked_list_same_name", type=sample_type).save()
+        for sample_type in sample_types
+    ]
+    steps_feature = ln.Feature(name="linked_list_steps", dtype=list[step_type]).save()
+    unrelated_type = ln.Feature(name="linked_list_unrelated", is_type=True).save()
+    unrelated_feature = ln.Feature(
+        name=steps_feature.name, dtype=str, type=unrelated_type
+    ).save()
+    samples_feature = ln.Feature(
+        name="linked_list_samples", dtype=list[ln.Record]
+    ).save()
+    json_features = [
+        ln.Feature(name=f"linked_list_json_{i}", dtype=int).save() for i in range(2)
+    ]
+    transform = ln.Transform(key="linked_list_order").save()
+    supplied = {}
+    objects = []
+
+    try:
+        for i, permutation in enumerate(itertools.permutations(steps)):
+            if registry is ln.Run:
+                obj = ln.Run(transform=transform).save()
+            else:
+                obj = ln.Artifact(
+                    ".gitignore", key=f"linked_list_order_{i}", skip_hash_lookup=True
+                ).save()
+            objects.append(obj)
+            obj.features.set_values(
+                {
+                    steps_feature: list(permutation),
+                    samples_feature: same_name_samples,
+                    **dict.fromkeys(json_features, i),
+                }
+            )
+            supplied[obj.id] = [step.name for step in permutation]
+
+        df = registry.filter(id__in=list(supplied)).to_dataframe(include="features")
+
+        assert df[steps_feature.name].to_dict() == supplied
+        assert {
+            obj.id: [step.name for step in obj.features[steps_feature.name]]
+            for obj in objects
+        } == supplied
+        assert df[samples_feature.name].tolist() == [["linked_list_same_name"] * 2] * 6
+    finally:
+        for obj in objects:
+            obj.delete(permanent=True)
+        transform.delete(permanent=True)
+        steps_feature.delete(permanent=True)
+        unrelated_feature.delete(permanent=True)
+        unrelated_type.delete(permanent=True)
+        samples_feature.delete(permanent=True)
+        for json_feature in json_features:
+            json_feature.delete(permanent=True)
+        for record in [*steps, step_type, *same_name_samples, *sample_types]:
+            record.delete(permanent=True)
+
+
+def test_to_dataframe_exports_links_of_features_with_same_name():
+    feature_types = [
+        ln.Feature(name=f"same_name_type_{i}", is_type=True).save() for i in range(3)
+    ]
+    chosen, replacement, unrelated = [
+        ln.Feature(name="same_name", dtype=dtype, type=type_).save()
+        for dtype, type_ in zip(
+            [list[ln.ULabel], list[ln.ULabel.uid], ln.Record], feature_types
+        )
+    ]
+    record_feature = ln.Feature(name="same_name_record", dtype=ln.Record).save()
+    labels = [ln.ULabel(name=f"same_name_label_{i}").save() for i in range(3)]
+    linked_record = ln.Record(name="same_name_record").save()
+    first, second = [
+        ln.Artifact(".gitignore", key=f"same_name_{name}", skip_hash_lookup=True).save()
+        for name in ["first", "second"]
+    ]
+
+    try:
+        first.features.set_values({chosen: [labels[1], labels[0]]})
+        first.features.add_values({replacement: [labels[2], labels[1]]})
+        first.features.add_values({unrelated: linked_record})
+        second.features.set_values(
+            {replacement: [labels[2], labels[0]], record_feature: linked_record}
+        )
+
+        artifacts = ln.Artifact.filter(id__in=[first.id, second.id])
+        expected = {
+            first.id: [labels[1].name, labels[0].name, labels[2].name],
+            second.id: [labels[2].name, labels[0].name],
+        }
+        df = artifacts.to_dataframe(include="features")
+        assert df[chosen.name].to_dict() == expected
+
+        for feature, dtype in [(replacement, "cat"), (unrelated, "cat[removed.Type]")]:
+            ln.Feature.filter(id=feature.id).update(_dtype_str=dtype)
+        df = artifacts.to_dataframe(include="features")
+        assert df[chosen.name].to_dict() == expected
+    finally:
+        for record in [first, second, chosen, replacement, unrelated]:
+            record.delete(permanent=True)
+        for record in [record_feature, *feature_types, *labels, linked_record]:
+            record.delete(permanent=True)
+
+
+def test_feature_indexing_ignores_unlinked_list_feature_with_same_name():
+    feature_types = [
+        ln.Feature(name=f"indexing_type_{i}", is_type=True).save() for i in range(2)
+    ]
+    scalar_feature = ln.Feature(
+        name="indexing_status", dtype=ln.ULabel, type=feature_types[0]
+    ).save()
+    list_feature = ln.Feature(
+        name="indexing_status", dtype=list[ln.ULabel], type=feature_types[1]
+    ).save()
+    labels = [ln.ULabel(name=f"indexing_label_{i}").save() for i in range(2)]
+    artifact = ln.Artifact(".gitignore", key="indexing_status").save()
+
+    try:
+        for label in labels:
+            artifact.features.add_values({scalar_feature: label})
+
+        values = artifact.features[scalar_feature.name]
+
+        assert values.filter(name=labels[1].name).one() == labels[1]
+    finally:
+        artifact.delete(permanent=True)
+        for record in [list_feature, scalar_feature, *feature_types, *labels]:
+            record.delete(permanent=True)
+
+
+def test_to_dataframe_included_reverse_links_are_not_feature_values():
+    feature = ln.Feature(name="reverse_link_samples", dtype=list[ln.Record]).save()
+    sample = ln.Record(name="reverse_link_sample").save()
+    host = ln.Record(name="reverse_link_host", features={feature: [sample]}).save()
+
+    try:
+        df = ln.Record.filter(id=sample.id).to_dataframe(
+            features=[feature.name],
+            include=["links_record__feature__name", "links_record__record__name"],
+        )
+
+        assert feature.name not in df.columns
+        assert df["links_record__feature__name"].tolist() == [{feature.name}]
+        assert df["links_record__record__name"].tolist() == [{host.name}]
+    finally:
+        host.delete(permanent=True)
+        sample.delete(permanent=True)
+        feature.delete(permanent=True)
+
+
+@pytest.mark.parametrize("registry", [ln.Artifact, ln.Run])
+def test_to_dataframe_features_linking_artifacts(registry):
+    feature = ln.Feature(name="linked_artifacts", dtype=list[ln.Artifact]).save()
+    first, second, hidden, host_artifact = [
+        ln.Artifact(
+            ".gitignore", key=f"linked_artifacts_{name}", skip_hash_lookup=True
+        ).save()
+        for name in ["first", "second", "hidden", "host"]
+    ]
+    transform = ln.Transform(key="linked_artifacts").save()
+    run = ln.Run(transform=transform).save()
+    host = host_artifact if registry is ln.Artifact else run
+    value_path = "value" if registry is ln.Artifact else "artifact"
+
+    try:
+        host.features.set_values({feature: [second, hidden, first]})
+        first.features.set_values({feature: [host_artifact]})
+        hidden.branch_id = 0
+        hidden.save()
+
+        df = registry.filter(id=host.id).to_dataframe(include="features")
+        assert df[feature.name].tolist() == [[second.key, first.key]]
+
+        included = f"links_artifact__{value_path}__key"
+        df = registry.filter(id=host.id).to_dataframe(include=["features", included])
+        assert df[feature.name].tolist() == [[second.key, first.key]]
+        assert df[included].tolist() == [{first.key, second.key, hidden.key}]
+    finally:
+        run.delete(permanent=True)
+        transform.delete(permanent=True)
+        for artifact in [host_artifact, first, second, hidden]:
+            artifact.delete(permanent=True)
+        feature.delete(permanent=True)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "is_artifact_value_exported"),
+    [("cat[Run.uid|Artifact.uid]", True), ("cat[Artifact.uid|Run.uid]", False)],
+)
+def test_to_dataframe_feature_accepting_runs_and_artifacts(
+    dtype, is_artifact_value_exported
+):
+    either = ln.Feature(name="run_or_artifact", dtype=dtype).save()
+    owner_type = ln.Feature(name="run_or_artifact_owner", is_type=True).save()
+    inputs, owner = [
+        ln.Feature(name="run_or_artifact_link", dtype=dtype, type=type_).save()
+        for dtype, type_ in [(ln.Artifact.uid, None), (ln.Run.uid, owner_type)]
+    ]
+    transform = ln.Transform(key="run_or_artifact").save()
+    run = ln.Run(transform=transform).save()
+    artifact, source = [
+        ln.Artifact(
+            ".gitignore", key=f"run_or_artifact_{name}", skip_hash_lookup=True
+        ).save()
+        for name in ["artifact", "source"]
+    ]
+
+    try:
+        artifact.features.set_values({either: run, owner: run})
+        source.features.set_values({either: artifact})
+        run.features.add_values({inputs: source})
+
+        run_df = ln.Run.filter(id=run.id).to_dataframe(include="features")
+        assert run_df[inputs.name].tolist() == [source.uid]
+        run_df = ln.Run.filter(id=run.id).to_dataframe(features=[either.name])
+        assert either.name not in run_df.columns
+
+        df = ln.Artifact.filter(id__in=[artifact.id, source.id]).to_dataframe(
+            include="features"
+        )
+        assert df.loc[source.id, either.name] == artifact.uid
+        assert df.loc[artifact.id, owner.name] == run.uid
+        assert pd.isna(df.loc[source.id, owner.name])
+        if is_artifact_value_exported:
+            assert df.loc[artifact.id, either.name] == run.uid
+        else:
+            assert pd.isna(df.loc[artifact.id, either.name])
+    finally:
+        for record in [artifact, source, run, transform]:
+            record.delete(permanent=True)
+        for feature in [either, inputs, owner, owner_type]:
+            feature.delete(permanent=True)
+
+
+@pytest.mark.parametrize(
+    ("registry", "dtype"),
+    [
+        (ln.Run, "cat[Run.uid|Artifact.uid]"),
+        (ln.Artifact, "cat[Artifact.uid]"),
+    ],
+)
+def test_to_dataframe_keeps_text_feature_named_like_feature_of_linking_object(
+    registry, dtype
+):
+    feature_type = ln.Feature(name="linking_type", is_type=True).save()
+    text_feature = ln.Feature(name="linking_note", dtype=str).save()
+    linking_feature = ln.Feature(
+        name=text_feature.name, dtype=dtype, type=feature_type
+    ).save()
+    transform = ln.Transform(key="linking_note").save()
+    run = ln.Run(transform=transform).save()
+    artifact = ln.Artifact(".gitignore", key="linking_note").save()
+    host, linking = (run, artifact) if registry is ln.Run else (artifact, run)
+
+    try:
+        host.features.add_values({text_feature: "note"})
+        linking.features.add_values({linking_feature: host})
+
+        df = registry.filter(id=host.id).to_dataframe(include="features")
+
+        assert df[text_feature.name].tolist() == ["note"]
+    finally:
+        for record in [artifact, run, transform]:
+            record.delete(permanent=True)
+        for feature in [text_feature, linking_feature, feature_type]:
+            feature.delete(permanent=True)
+
+
+def test_to_dataframe_skips_linked_feature_with_outdated_dtype():
+    outdated = ln.Feature(name="outdated_dtype", dtype=str).save()
+    ln.Feature.filter(id=outdated.id).update(_dtype_str="cat ? str")
+    feature = ln.Feature(name="outdated_dtype_label", dtype=ln.ULabel).save()
+    label = ln.ULabel(name="outdated_dtype_label").save()
+    artifact = ln.Artifact(".gitignore", key="outdated_dtype").save()
+    transform = ln.Transform(key="outdated_dtype").save()
+    run = ln.Run(transform=transform).save()
+
+    try:
+        artifact.features.set_values({feature: label})
+        artifact.links_ulabel.create(ulabel=label, feature=outdated)
+        artifact.links_run.create(run=run, feature=outdated)
+
+        df = ln.Artifact.filter(id=artifact.id).to_dataframe(include="features")
+
+        assert df[feature.name].tolist() == [label.name]
+        assert outdated.name not in df.columns
+    finally:
+        for record in [artifact, run, transform, feature, outdated, label]:
+            record.delete(permanent=True)
+
+
+def test_to_dataframe_features_accepting_several_registries():
+    status, mixed, phase = [
+        ln.Feature(name=f"several_registries_{name}", dtype=dtype).save()
+        for name, dtype in [
+            ("status", "cat[Collection|Record]"),
+            ("mixed", "list[cat[ULabel|Record]]"),
+            ("phase", "cat[Record]"),
+        ]
+    ]
+    label = ln.ULabel(name="several_registries_label").save()
+    first, second = [
+        ln.Record(name=f"several_registries_{name}").save()
+        for name in ["first", "second"]
+    ]
+    artifact = ln.Artifact(".gitignore", key="several_registries").save()
+
+    try:
+        artifact.features.set_values(
+            {status: first, mixed: [second, label, first], phase: second}
+        )
+
+        df = ln.Artifact.filter(id=artifact.id).to_dataframe(include="features")
+
+        assert df[status.name].tolist() == [first.name]
+        assert df[phase.name].tolist() == [second.name]
+        exported = df[mixed.name].iloc[0]
+        assert sorted(exported) == sorted([second.name, label.name, first.name])
+        assert exported.index(second.name) < exported.index(first.name)
+    finally:
+        for record in [artifact, status, mixed, phase, label, first, second]:
+            record.delete(permanent=True)
 
 
 def test_to_dataframe_include_features_uses_queryset_measured_features():
@@ -798,160 +1135,3 @@ def test_encode_lamindb_fields_as_columns():
 #         login_testuser2(session=None)
 #         login_testuser1(session=None)
 #         ln_setup.connect("lamindb-unit-tests-core")
-
-
-@pytest.mark.parametrize("host_kind", ["artifact", "run"])
-@pytest.mark.parametrize("is_list", [False, True])
-def test_artifact_feature_export_uses_outgoing_values(tmp_path, host_kind, is_list):
-    import pandas as pd
-    from lamindb.errors import ValidationError
-
-    files = []
-    for index in range(4):
-        path = tmp_path / f"outgoing-{index}.txt"
-        path.write_text(f"outgoing artifact content {index}")
-        options = (
-            {"description": "keyless outgoing value"}
-            if index == 2
-            else {"key": path.name}
-        )
-        files.append(ln.Artifact(path, **options).save())
-    artifact_host, keyed, keyless, incoming = files
-    transform = None
-    if host_kind == "run":
-        transform = ln.Transform(key="outgoing-artifact-export").save()
-        host = ln.Run(transform).save()
-    else:
-        host = artifact_host
-    key_feature = ln.Feature(
-        name="outgoing_files", dtype=list[ln.Artifact] if is_list else ln.Artifact.key
-    ).save()
-    uid_feature = ln.Feature(
-        name="outgoing_file_uids",
-        dtype=list[ln.Artifact.uid] if is_list else ln.Artifact.uid,
-    ).save()
-    try:
-        if host_kind == "artifact":
-            incoming.features.set_values({key_feature: [host] if is_list else host})
-            empty = type(host).filter(id=host.id).to_dataframe(include="features")
-            assert key_feature.name not in empty.columns
-        host.features.set_values(
-            {
-                key_feature: [keyed] if is_list else keyed,
-                uid_feature: [keyed] if is_list else keyed,
-            }
-        )
-        connections.close_all()
-        host = type(host).get(host.uid)
-        subset = type(host).filter(id=host.id)
-        valid = subset.to_dataframe(include="features")
-        assert valid[key_feature.name].iloc[0] == (
-            [keyed.key] if is_list else keyed.key
-        )
-        assert valid[uid_feature.name].iloc[0] == (
-            [keyed.uid] if is_list else keyed.uid
-        )
-        values = [keyed, keyless] if is_list else keyless
-        host.features.set_values({key_feature: values, uid_feature: values})
-        connections.close_all()
-        for options in ({"include": "features"}, {"features": [key_feature.name]}):
-            with pytest.raises(ValidationError, match="Artifact.key") as error:
-                subset.to_dataframe(**options)
-            assert key_feature.name in str(error.value)
-            assert str(host.id) in str(error.value)
-        selected = subset.to_dataframe(features=[uid_feature.name])
-        expected_uids = {keyed.uid, keyless.uid} if is_list else {keyless.uid}
-        observed = selected[uid_feature.name].iloc[0]
-        assert (set(observed) if is_list else {observed}) == expected_uids
-        ln.Artifact.objects.filter(id=keyless.id).update(branch_id=-1)
-        filtered = subset.to_dataframe(include="features")
-        observed = filtered[key_feature.name].iloc[0]
-        if is_list:
-            assert observed == [keyed.key]
-        else:
-            assert pd.isna(observed)
-    finally:
-        if host_kind == "run":
-            host.delete(permanent=True)
-            transform.delete(permanent=True)
-        for artifact in files:
-            artifact.delete(permanent=True)
-        key_feature.delete(permanent=True)
-        uid_feature.delete(permanent=True)
-
-
-def test_feature_export_leaves_out_incoming_run_links(tmp_path):
-    import pandas as pd
-
-    artifacts = []
-    for name, options in (
-        ("value", {"key": "incoming/value.txt"}),
-        ("host", {"key": "incoming/host.txt"}),
-        ("keyless", {"description": "keyless incoming host"}),
-    ):
-        path = tmp_path / f"{name}.txt"
-        path.write_text(f"incoming artifact {name}")
-        artifacts.append(ln.Artifact(path, **options).save())
-    value, host, keyless = artifacts
-    transform = ln.Transform(key="incoming-links").save()
-    run_with_value = ln.Run(transform).save()
-    run_as_value = ln.Run(transform).save()
-    source = ln.Feature(name="incoming_source", dtype=ln.Artifact).save()
-    made_by = ln.Feature(name="incoming_made_by", dtype=ln.Run.uid).save()
-    either = ln.Feature(name="incoming_either", dtype=[ln.Artifact, ln.Run]).save()
-    try:
-        run_with_value.features.set_values({source: value})
-        host.features.set_values({made_by: run_as_value})
-        keyless.features.set_values({either: run_as_value})
-        runs = ln.Run.filter(id__in=[run_with_value.id, run_as_value.id])
-        df = runs.to_dataframe(include="features")
-        assert df.loc[run_with_value.id, source.name] == value.key
-        assert pd.isna(df.loc[run_as_value.id, source.name])
-        assert not {made_by.name, either.name} & set(df.columns)
-        df = ln.Artifact.filter(id__in=[value.id, host.id]).to_dataframe(
-            include="features"
-        )
-        assert df.loc[host.id, made_by.name] == run_as_value.uid
-        assert pd.isna(df.loc[value.id, made_by.name])
-        assert source.name not in df.columns
-    finally:
-        for artifact in artifacts:
-            artifact.delete(permanent=True)
-        run_with_value.delete(permanent=True)
-        run_as_value.delete(permanent=True)
-        transform.delete(permanent=True)
-        for feature in (source, made_by, either):
-            feature.delete(permanent=True)
-
-
-def test_keyless_link_under_same_named_feature_does_not_block_export(tmp_path):
-    artifacts = []
-    for name, options in (
-        ("keyed", {"key": "same-name/keyed.txt"}),
-        ("keyless", {"description": "keyless same-named value"}),
-    ):
-        path = tmp_path / f"{name}.txt"
-        path.write_text(f"same-named value {name}")
-        artifacts.append(ln.Artifact(path, **options).save())
-    keyed, keyless = artifacts
-    feature_types = [
-        ln.Feature(name=name, is_type=True).save() for name in ("ByKey", "ByUid")
-    ]
-    by_key, by_uid = (
-        ln.Feature(name="same_name_file", dtype=dtype, type=feature_type).save()
-        for dtype, feature_type in zip(
-            (ln.Artifact.key, ln.Artifact.uid), feature_types, strict=True
-        )
-    )
-    records = [
-        ln.Record(name="by-key", features={by_key: keyed}).save(),
-        ln.Record(name="by-uid", features={by_uid: keyless}).save(),
-    ]
-    try:
-        df = ln.Record.filter(id__in=[record.id for record in records]).to_dataframe(
-            include="features"
-        )
-        assert df[by_key.name].dropna().tolist() == [keyed.key]
-    finally:
-        for item in (*records, *artifacts, by_key, by_uid, *feature_types):
-            item.delete(permanent=True)

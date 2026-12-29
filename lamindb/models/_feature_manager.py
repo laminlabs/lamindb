@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from django.contrib.postgres.aggregates import ArrayAgg
 from django.db import connections, transaction
-from django.db.models import Aggregate, JSONField, Subquery
+from django.db.models import Aggregate, JSONField, Min, Subquery
 from django.db.models.expressions import OrderBy, RawSQL
 from django.db.utils import IntegrityError
 from lamindb_setup import logger
@@ -1813,6 +1813,7 @@ class FeatureManager:
                         .distinct()
                         .values_list("feature___dtype_str", "value")
                     )
+                is_list = any(dtype.startswith("list[") for dtype, _ in dtype_values)
                 feature_values_qs = []
                 for dtype, value in dtype_values:
                     if dtype == "date":
@@ -1836,14 +1837,24 @@ class FeatureManager:
                     f"{links_value_name}__{host_name.lower()}_id": host_id,
                 }
 
-                feature_values_qs = (
-                    registry.objects.using(host_db).filter(**filters).distinct()
+                linked_values = registry.objects.using(host_db).filter(**filters)
+                is_list = any(
+                    dtype.startswith("list[")
+                    for dtype in linked_values.values_list(
+                        f"{links_value_name}__feature___dtype_str", flat=True
+                    )
                 )
+                if is_list:
+                    feature_values_qs = linked_values.alias(
+                        first_link_id=Min(f"{links_value_name}__id")
+                    ).order_by("first_link_id")
+                else:
+                    feature_values_qs = linked_values.distinct()
 
             if len(feature_values_qs) == 1:
                 value_records[registry_name] = feature_values_qs[0]
             elif len(feature_values_qs) > 1:
-                if feature_record.dtype_as_str.startswith("list["):
+                if is_list:
                     value_records[registry_name] = SQLRecordList(feature_values_qs)
                 else:
                     value_records[registry_name] = feature_values_qs
