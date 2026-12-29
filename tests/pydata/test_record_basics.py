@@ -1354,9 +1354,20 @@ def test_reverse_artifact_feature_export_uses_one_identifier(tmp_path, missing_k
         name="reverse-reports", dtype=list[ln.Artifact], values_through=tag
     ).save()
     note = ln.Feature(name="reverse-note", dtype=str).save()
-    schema = ln.Schema(features=[reports.with_config(optional=True), note]).save()
+    description = ln.Feature(
+        name="reverse-description", dtype=str, values_through="description"
+    ).save()
+    schema = ln.Schema(
+        features=[
+            reports.with_config(optional=True),
+            description.with_config(optional=True),
+            note,
+        ]
+    ).save()
     sheet = ln.Record(name="reverse-sheet", is_type=True, schema=schema).save()
-    row = ln.Record(name="sample", type=sheet, features={note: "control"}).save()
+    row = ln.Record(
+        name="sample", type=sheet, description="first", features={note: "control"}
+    ).save()
     source = tmp_path / "report.txt"
     source.write_text("first report")
     keyed = ln.Artifact(source, key="reverse/report.txt").save()
@@ -1380,7 +1391,8 @@ def test_reverse_artifact_feature_export_uses_one_identifier(tmp_path, missing_k
         assert not ln.Artifact.objects.filter(key="rejected-reverse.csv").exists()
         selected = sheet.to_dataframe(features=[note.name])
         assert selected[note.name].tolist() == ["control"]
-        assert selected[reports.name].isna().all()
+        assert selected[description.name].tolist() == ["first"]
+        assert reports.name not in selected.columns
         ln.Artifact.objects.filter(id=keyless.id).update(branch_id=-1)
         assert sheet.to_dataframe()[reports.name].tolist() == [[keyed.key]]
     finally:
@@ -1392,6 +1404,7 @@ def test_reverse_artifact_feature_export_uses_one_identifier(tmp_path, missing_k
         reports.delete(permanent=True)
         tag.delete(permanent=True)
         note.delete(permanent=True)
+        description.delete(permanent=True)
 
 
 def test_set_values_ignores_artifact_label_links(ccaplog):

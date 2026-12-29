@@ -12,6 +12,7 @@ from .query_manager import SEARCH_QUERY_DEFAULT_LIMIT
 if TYPE_CHECKING:
     from pandas import DataFrame
 
+    from .feature import Feature
     from .record import Record
     from .run import Run
 
@@ -47,7 +48,8 @@ class RecordSet(Iterable):
         Args:
             include: Fields to include. Pass `"features"` (or include it in a
               list) for record-frame-style export and optional run-input linking.
-            features: Feature names to include when exporting features.
+            features: Feature names to include when exporting features. Features that
+              read reverse links with `values_through` are left out unless named.
             limit: Maximum number of records to export.
             order_by: Ordering for exported records.
             record_metadata: Whether to include encoded record metadata columns.
@@ -70,6 +72,7 @@ class RecordSet(Iterable):
             drop_record_metadata_columns,
             export_includes_record_metadata,
             fill_values_through_in_export_dataframe,
+            get_feature_values_through_source_uid,
             load_values_through_features,
             rename_export_columns_to_itype,
         )
@@ -182,9 +185,20 @@ class RecordSet(Iterable):
             df = df.rename(columns={"name": encoded_name})
         if not include_record_metadata:
             df = drop_record_metadata_columns(df)
+        selected = _explicit_feature_names(features_arg)
+
+        def is_exported(feature: Feature) -> bool:
+            return (
+                selected is None
+                or feature.name in selected
+                or get_feature_values_through_source_uid(feature) is None
+            )
+
         schema_features: list | None = None
         if record_type.schema is not None:
-            schema_features = list(record_type.schema.members.all())
+            schema_features = list(
+                filter(is_exported, record_type.schema.members.all())
+            )
             index_feature_uid = None if index_feature is None else index_feature.uid
             desired_order = [
                 feature.name
@@ -204,12 +218,9 @@ class RecordSet(Iterable):
         if schema_features is not None:
             fill_features = schema_features
         else:
-            fill_features = load_values_through_features(using=qs.db)
-        selected = _explicit_feature_names(features_arg)
-        if selected is not None:
-            fill_features = [
-                feature for feature in fill_features if feature.name in selected
-            ]
+            fill_features = list(
+                filter(is_exported, load_values_through_features(using=qs.db))
+            )
         df = fill_values_through_in_export_dataframe(
             df,
             qs,
