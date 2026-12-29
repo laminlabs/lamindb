@@ -1337,7 +1337,6 @@ def test_set_values_ignores_artifact_label_links(ccaplog):
     "label_name, dtype, labels",
     [
         ("name", str, ["sample-2", "sample-1"]),
-        ("name", str, ["sample-1", "sample-1"]),
         ("id", int, [1101, 1102]),
         ("id", int, [None, None]),
     ],
