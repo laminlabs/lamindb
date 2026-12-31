@@ -514,9 +514,11 @@ def _unique_rm_empty(idx: pd.Index):
 def _validate_stats(identifiers: Iterable, matches: np.ndarray):
     import pandas as pd
 
-    df_val = pd.DataFrame(data={"__validated__": matches}, index=identifiers)
-    val = _unique_rm_empty(df_val.index[df_val["__validated__"]]).tolist()
-    nonval = _unique_rm_empty(df_val.index[~df_val["__validated__"]]).tolist()
+    matches_bool = np.asarray(matches, dtype=bool)
+    idx = identifiers if isinstance(identifiers, pd.Index) else pd.Index(identifiers)
+    df_val = pd.DataFrame(data={"__validated__": matches_bool}, index=idx)
+    val = _unique_rm_empty(idx[matches_bool]).tolist()
+    nonval = _unique_rm_empty(idx[~matches_bool]).tolist()
 
     n_unique = len(val) + len(nonval)
     if n_unique == 0:

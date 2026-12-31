@@ -497,9 +497,46 @@ class MappedCollection:
             data_s = data[s]
             dtype = data_s.dtype if self._dtype is None else self._dtype
             if join_vars == "outer":
+                if dtype == np.float32 and var_idxs_join is not None:
+                    from ._nytro_accel import csr_scatter_outer_f32
+
+                    nytro_res = csr_scatter_outer_f32(
+                        data_s, indices[s], var_idxs_join, n_vars_out
+                    )
+                    if nytro_res is not None:
+                        return nytro_res
                 lazy_data_idx = np.zeros(n_vars_out, dtype=dtype)
                 lazy_data_idx[var_idxs_join[indices[s]]] = data_s
             else:
+                if (
+                    join_vars == "inner"
+                    and dtype == np.float32
+                    and var_idxs_join is not None
+                ):
+                    from ._nytro_accel import build_inner_inv_map, csr_scatter_inner_f32
+
+                    n_src = int(lazy_data.attrs["shape"][1])  # type: ignore
+                    inv_cache = getattr(self, "_nytro_inner_inv_cache", None)
+                    if inv_cache is None:
+                        inv_cache = {}
+                        self._nytro_inner_inv_cache = inv_cache
+                    cache_key = (id(var_idxs_join), n_src)
+                    inv_map = inv_cache.get(cache_key)
+                    if inv_map is None:
+                        inv_map = build_inner_inv_map(var_idxs_join, n_src)
+                        inv_cache[cache_key] = inv_map
+                    nytro_res = csr_scatter_inner_f32(
+                        data_s, indices[s], inv_map, len(var_idxs_join)
+                    )
+                    if nytro_res is not None:
+                        return nytro_res
+                elif join_vars is None and dtype == np.float32:
+                    from ._nytro_accel import csr_to_dense_f32
+
+                    n_src = int(lazy_data.attrs["shape"][1])  # type: ignore
+                    nytro_res = csr_to_dense_f32(data_s, indices[s], n_src)
+                    if nytro_res is not None:
+                        return nytro_res
                 lazy_data_idx = np.zeros(lazy_data.attrs["shape"][1], dtype=dtype)  # type: ignore
                 lazy_data_idx[indices[s]] = data_s
                 if join_vars == "inner":
@@ -564,6 +601,22 @@ class MappedCollection:
         """
         if isinstance(obs_keys, str):
             obs_keys = [obs_keys]
+        if len(obs_keys) == 1 and not return_categories:
+            from ._nytro_accel import inv_freq_weights_from_codes, is_available
+
+            if is_available():
+                raw_labels = self.get_merged_labels(obs_keys[0])
+                if (
+                    len(raw_labels) >= 64
+                    and np.issubdtype(raw_labels.dtype, np.integer)
+                    and int(raw_labels.min()) >= 0
+                ):
+                    counts = np.bincount(raw_labels)
+                    nytro_weights = inv_freq_weights_from_codes(
+                        raw_labels, counts, scaler
+                    )
+                    if nytro_weights is not None:
+                        return nytro_weights
         labels_list = []
         for label_key in obs_keys:
             labels_to_str = self.get_merged_labels(label_key).astype(str).astype("O")
