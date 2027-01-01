@@ -395,7 +395,11 @@ class Storage(SQLRecord, TracksRun, TracksUpdates):
             self._apply_init_storage()
             self._remember_deferred_space_id()
             # check_is_saved=False so a space change before the first save still updates the hub
-            if self._field_changed("space_id", check_is_saved=False):
+            if (
+                self._field_changed("space_id", check_is_saved=False)
+                and setup_settings.instance.is_on_hub
+                and self.instance_uid == setup_settings.instance.uid
+            ):
                 update_storage_with_space(
                     storage_lnid=self.uid, space_lnid=self.space.uid
                 )

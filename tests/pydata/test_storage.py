@@ -154,11 +154,19 @@ def test_save_uses_fields_edited_before_first_save(tmp_path, monkeypatch):
     storage.delete()
 
 
-def test_deferred_storage_space_change_updates_hub(tmp_path, monkeypatch):
-    root = (tmp_path / "deferred-space").as_posix()
-    storage = ln.Storage(root=root).save()
+@pytest.fixture
+def storage_and_space(tmp_path):
+    storage = ln.Storage(root=(tmp_path / "moved-storage").as_posix()).save()
     space = ln.Space(name=f"storage-space-{storage.uid}").save()
+    yield storage, space
+    ln.Storage.get(id=storage.id).delete()
+    space.delete()
+
+
+def test_deferred_storage_space_change_updates_hub(storage_and_space, monkeypatch):
+    storage, space = storage_and_space
     updates = []
+    monkeypatch.setattr(ln.setup.settings.instance, "_is_on_hub", True)
     monkeypatch.setattr(
         "lamindb.models.storage.update_storage_with_space",
         lambda **kwargs: updates.append(kwargs),
@@ -166,6 +174,48 @@ def test_deferred_storage_space_change_updates_hub(tmp_path, monkeypatch):
     deferred = ln.Storage.objects.only("id", "uid").get(id=storage.id)
     deferred.space = space
     deferred.save()
+    monkeypatch.undo()
     assert updates == [{"storage_lnid": storage.uid, "space_lnid": space.uid}]
-    storage.delete()
-    space.delete()
+
+
+def test_storage_keeps_its_space_if_the_hub_refuses_the_move(
+    storage_and_space, monkeypatch
+):
+    storage, space = storage_and_space
+    original_space_id = storage.space_id
+
+    def refuse(**kwargs):
+        raise PermissionError("not moved")
+
+    monkeypatch.setattr(ln.setup.settings.instance, "_is_on_hub", True)
+    monkeypatch.setattr("lamindb.models.storage.update_storage_with_space", refuse)
+    storage.space = space
+    with pytest.raises(PermissionError, match="not moved"):
+        storage.save()
+    monkeypatch.undo()
+    assert ln.Storage.get(id=storage.id).space_id == original_space_id
+
+
+@pytest.mark.parametrize(
+    ("is_on_hub", "instance_uid"), [(False, None), (True, "otherinst123")]
+)
+def test_space_change_skips_hub_if_instance_does_not_manage_storage_there(
+    storage_and_space, monkeypatch, is_on_hub, instance_uid
+):
+    storage, space = storage_and_space
+    managing_instance_uid = storage.instance_uid
+    updates = []
+    monkeypatch.setattr(ln.setup.settings.instance, "_is_on_hub", is_on_hub)
+    monkeypatch.setattr(
+        "lamindb.models.storage.update_storage_with_space",
+        lambda **kwargs: updates.append(kwargs),
+    )
+    if instance_uid is not None:
+        storage.instance_uid = instance_uid
+    storage.space = space
+    storage.save()
+    monkeypatch.undo()
+    assert updates == []
+    assert ln.Storage.get(id=storage.id).space_id == space.id
+    storage.instance_uid = managing_instance_uid
+    storage.save()
