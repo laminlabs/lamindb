@@ -141,9 +141,9 @@ def artifacts_from_path(artifacts: ArtifactSet, path: AnyPathStr) -> ArtifactSet
 
     path_str = upath.as_posix()
 
-    stem = upath.stem
+    stem, dot, extensions = upath.name.partition(".")
     stem_len = len(stem)
-    suffix = upath.suffix
+    suffix = f"{dot}{extensions}"
 
     if stem_len == 16:
         qs = artifacts.filter(

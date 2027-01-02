@@ -377,6 +377,46 @@ def test_register_managed_path_with_virtual_key(managed_artifact_path, kwargs):
     artifact.delete(permanent=True, storage=True)
 
 
+@pytest.mark.parametrize("suffix", [".csv.gz", ".h5ad.tar.gz"])
+def test_managed_file_path_maps_to_uid(suffix):
+    uid = "abcdefghijklmnop0000"
+    path = lamindb_setup.settings.storage.root / f".lamindb/{uid}{suffix}"
+    path.write_bytes(b"content")
+
+    artifact = ln.Artifact(
+        path, key=f"experiments/results{suffix}", _is_internal_call=True
+    ).save()
+
+    assert artifact.uid == uid
+    assert artifact.suffix == suffix
+    assert artifact.path == path
+    assert ln.Artifact.get(path=path) == artifact
+    artifact.delete(permanent=True, storage=True)
+
+
+@pytest.mark.parametrize("suffix", [".zarr", ".ome.zarr"])
+def test_managed_folder_path_maps_to_uid_across_versions(suffix):
+    stem_uid = "abcdefghijklmnop"
+    path = lamindb_setup.settings.storage.root / f".lamindb/{stem_uid}{suffix}"
+    path.mkdir()
+    (path / "data.txt").write_text("first version")
+
+    artifact = ln.Artifact(
+        path, key=f"experiments/results{suffix}", _is_internal_call=True
+    ).save()
+    assert artifact.uid == f"{stem_uid}0000"
+    assert artifact.suffix == suffix
+    assert artifact.path == path
+    assert ln.Artifact.get(path=path) == artifact
+
+    (path / "data.txt").write_text("second version")
+    new_version = ln.Artifact(path, revises=artifact, _is_internal_call=True).save()
+    assert new_version.uid == f"{stem_uid}0001"
+    assert new_version.path == path
+
+    new_version.delete(permanent=True, storage=True)
+
+
 def test_register_managed_path_rejects_non_virtual_key(managed_artifact_path):
     with pytest.raises(ValueError, match="Do not pass key_is_virtual=False"):
         ln.Artifact(
