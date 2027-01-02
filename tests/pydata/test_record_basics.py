@@ -714,6 +714,10 @@ def test_record_from_dataframe_partial_null_float_and_other_dtypes(minimal_set):
         assert ("from-df-na-empty-float" in values) == minimal_set
 
     exported = sheet.to_dataframe()
+    assert exported["from-df-na-file"].dropna().tolist() == [
+        "folder/first.csv",
+        "s3://bucket/a b/",
+    ]
     assert exported["from-df-na-score"].dtype.name == "float64"
     assert exported["from-df-na-amount"].dtype.name == "float64"
     assert exported["from-df-na-count"].dtype.name == "Int64"
