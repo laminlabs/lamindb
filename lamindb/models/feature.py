@@ -692,6 +692,7 @@ def convert_to_pandas_dtype(lamin_dtype: str) -> str | pd.CategoricalDtype:
 
     dtype_map = {
         "str": "string",  # nullable string dtype
+        "path": "string",  # paths are validated as strings
         "url": "string",  # URLs are validated as strings
         "int": "Int64",  # Nullable integer to handle missing values
         "num": "float64",
