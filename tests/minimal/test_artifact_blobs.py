@@ -394,7 +394,7 @@ def test_managed_file_path_maps_to_uid(suffix):
     artifact.delete(permanent=True, storage=True)
 
 
-@pytest.mark.parametrize("suffix", [".zarr", ".ome.zarr"])
+@pytest.mark.parametrize("suffix", ["", ".anndata.zarr"])
 def test_managed_folder_path_maps_to_uid_across_versions(suffix):
     stem_uid = "abcdefghijklmnop"
     path = lamindb_setup.settings.storage.root / f".lamindb/{stem_uid}{suffix}"
