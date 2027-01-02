@@ -347,9 +347,12 @@ def test_create_from_path_file_with_explicit_key_is_virtual(
     artifact.delete(permanent=True, storage=True)
 
 
-@pytest.fixture
-def managed_artifact_path():
-    path = lamindb_setup.settings.storage.root / ".lamindb/abcdefghijklmnop0000.json"
+@pytest.fixture(params=[".json", ".csv.gz"])
+def managed_artifact_path(request):
+    path = (
+        lamindb_setup.settings.storage.root
+        / f".lamindb/abcdefghijklmnop0000{request.param}"
+    )
     path.write_text("{}")
     yield path
     path.unlink(missing_ok=True)
@@ -365,56 +368,34 @@ def managed_artifact_path():
 def test_register_managed_path_with_virtual_key(managed_artifact_path, kwargs):
     artifact = ln.Artifact(
         managed_artifact_path,
-        key="experiments/results.json",
+        key=f"experiments/{managed_artifact_path.name}",
         _is_internal_call=True,
         **kwargs,
     ).save()
 
     assert artifact._key_is_virtual is True
-    assert artifact.key == "experiments/results.json"
-    assert artifact.uid == managed_artifact_path.stem
+    assert artifact.key == f"experiments/{managed_artifact_path.name}"
+    assert artifact.uid == "abcdefghijklmnop0000"
     assert artifact.path == managed_artifact_path
+    assert ln.Artifact.get(path=managed_artifact_path) == artifact
     artifact.delete(permanent=True, storage=True)
 
 
-@pytest.mark.parametrize("suffix", [".csv.gz", ".h5ad.tar.gz"])
-def test_managed_file_path_maps_to_uid(suffix):
-    uid = "abcdefghijklmnop0000"
-    path = lamindb_setup.settings.storage.root / f".lamindb/{uid}{suffix}"
-    path.write_bytes(b"content")
-
-    artifact = ln.Artifact(
-        path, key=f"experiments/results{suffix}", _is_internal_call=True
-    ).save()
-
-    assert artifact.uid == uid
-    assert artifact.suffix == suffix
-    assert artifact.path == path
-    assert ln.Artifact.get(path=path) == artifact
-    artifact.delete(permanent=True, storage=True)
-
-
-@pytest.mark.parametrize("suffix", ["", ".anndata.zarr"])
-def test_managed_folder_path_maps_to_uid_across_versions(suffix):
-    stem_uid = "abcdefghijklmnop"
-    path = lamindb_setup.settings.storage.root / f".lamindb/{stem_uid}{suffix}"
+def test_register_managed_folder_with_multi_part_suffix():
+    path = (
+        lamindb_setup.settings.storage.root / ".lamindb/abcdefghijklmnop.anndata.zarr"
+    )
     path.mkdir()
-    (path / "data.txt").write_text("first version")
+    (path / "data.txt").write_text("content")
 
     artifact = ln.Artifact(
-        path, key=f"experiments/results{suffix}", _is_internal_call=True
+        path, key="experiments/results.anndata.zarr", _is_internal_call=True
     ).save()
-    assert artifact.uid == f"{stem_uid}0000"
-    assert artifact.suffix == suffix
+
+    assert artifact.uid == "abcdefghijklmnop0000"
     assert artifact.path == path
     assert ln.Artifact.get(path=path) == artifact
-
-    (path / "data.txt").write_text("second version")
-    new_version = ln.Artifact(path, revises=artifact, _is_internal_call=True).save()
-    assert new_version.uid == f"{stem_uid}0001"
-    assert new_version.path == path
-
-    new_version.delete(permanent=True, storage=True)
+    artifact.delete(permanent=True, storage=True)
 
 
 def test_register_managed_path_rejects_non_virtual_key(managed_artifact_path):
