@@ -612,12 +612,13 @@ def test_record_from_dataframe_partial_null_float_and_other_dtypes(minimal_set):
     Plain `None` in a float column is stored as `NaN` on `float64`.
     Rebuilding that column with `pd.NA` raises `TypeError` because numpy
     floats cannot cast `NAType`. `num` uses the same numpy float dtype.
-    `str` / `int` / `bool` use nullable extension dtypes, and
+    `str` / `path` / `int` / `bool` use nullable extension dtypes, and
     `datetime` / `date` / `dict` accept `pd.NA`.
 
     Required nullable features must retain supplied nulls during validation.
     """
     label = ln.Feature(name="from-df-na-label", dtype=str).save()
+    file = ln.Feature(name="from-df-na-file", dtype="path").save()
     score = ln.Feature(name="from-df-na-score", dtype=float).save()
     amount = ln.Feature(name="from-df-na-amount", dtype="num").save()
     count = ln.Feature(name="from-df-na-count", dtype=int).save()
@@ -627,17 +628,19 @@ def test_record_from_dataframe_partial_null_float_and_other_dtypes(minimal_set):
     payload = ln.Feature(name="from-df-na-payload", dtype=dict).save()
     empty_float = ln.Feature(name="from-df-na-empty-float", dtype=float).save()
     schema = ln.Schema(
-        [label, score, amount, count, flag, when, day, payload, empty_float],
+        [label, file, score, amount, count, flag, when, day, payload, empty_float],
         name="from-df-na-schema",
         minimal_set=minimal_set,
     ).save()
     sheet = ln.Record(name="from-df-na-sheet", is_type=True, schema=schema).save()
+    assert sheet.to_dataframe()["from-df-na-file"].dtype.name == "string"
 
     # None, not an explicit nullable dtype: this is the reported float64 failure.
     df = pd.DataFrame(
         {
             "__lamindb_record_name__": ["from-df-na-a", "from-df-na-b", "from-df-na-c"],
             "from-df-na-label": ["a", None, "c"],
+            "from-df-na-file": ["folder/first.csv", None, "s3://bucket/a b/"],
             "from-df-na-score": [1.1, None, None],
             "from-df-na-amount": [1, None, 2.5],
             "from-df-na-count": [1, None, 3],
@@ -661,6 +664,9 @@ def test_record_from_dataframe_partial_null_float_and_other_dtypes(minimal_set):
     assert values_a["from-df-na-label"] == "a"
     assert values_b.get("from-df-na-label") is None
     assert values_c["from-df-na-label"] == "c"
+    assert values_a["from-df-na-file"] == "folder/first.csv"
+    assert values_b.get("from-df-na-file") is None
+    assert values_c["from-df-na-file"] == "s3://bucket/a b/"
     assert values_a["from-df-na-score"] == 1.1
     assert values_b.get("from-df-na-score") is None
     assert values_c.get("from-df-na-score") is None
@@ -688,6 +694,7 @@ def test_record_from_dataframe_partial_null_float_and_other_dtypes(minimal_set):
             feature.name: {} if feature == payload else None
             for feature in (
                 label,
+                file,
                 score,
                 amount,
                 count,
@@ -707,6 +714,10 @@ def test_record_from_dataframe_partial_null_float_and_other_dtypes(minimal_set):
         assert ("from-df-na-empty-float" in values) == minimal_set
 
     exported = sheet.to_dataframe()
+    assert exported["from-df-na-file"].dropna().tolist() == [
+        "folder/first.csv",
+        "s3://bucket/a b/",
+    ]
     assert exported["from-df-na-score"].dtype.name == "float64"
     assert exported["from-df-na-amount"].dtype.name == "float64"
     assert exported["from-df-na-count"].dtype.name == "Int64"
@@ -743,6 +754,7 @@ def test_record_from_dataframe_partial_null_float_and_other_dtypes(minimal_set):
     schema.delete(permanent=True)
     for feature in (
         label,
+        file,
         score,
         amount,
         count,
