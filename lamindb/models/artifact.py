@@ -2447,7 +2447,7 @@ class Artifact(SQLRecord, IsVersioned, TracksRun, TracksUpdates):
         if is_automanaged_path and _is_internal_call:
             kwargs["_key_is_virtual"] = True
             assert _s().AUTO_KEY_PREFIX in kwargs["key"]  # noqa: S101
-            uid = PurePosixPath(kwargs["key"]).stem
+            uid = PurePosixPath(kwargs["key"]).name.removesuffix(kwargs["suffix"])
             kwargs["key"] = user_provided_key
             if revises is not None:
                 assert uid.startswith(revises.stem_uid)  # noqa: S101
